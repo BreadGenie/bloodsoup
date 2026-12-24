@@ -1,0 +1,200 @@
+namespace soup
+
+/// The transport-wide number of a sent packet whose extension has id 5, if it carries one.
+priv fn number_of(b: [u8]) -> Option<u16> {
+    let .Some(h) = rtp_parse(b) else { return .None }
+    let got: Option<u16> = .None
+    h.each_ext(b) { id, from_, to => if id == 5 && to - from_ == 2 { got = .Some(std.bytes.load_u16_be(b, from_)) } }
+    got
+}
+
+/// A room whose first subscriber has an estimate and numbers its packets.
+priv fn numbered_room(rtx: bool) -> Engine fails { std.crypto.AeadError } {
+    let e = test_room(1, rtx)?
+    e.transports[1].limits.bwe = true
+    e.transports[1].estimate()
+    e.consumers[0].twcc_id = 5
+    e
+}
+
+priv fn publish(mut e: Engine, mut tx: Tx, first: u64, n: u64) fails { std.crypto.AeadError } {
+    let k = test_key()?
+    for seq in first..first + n { e.receive(0, test_addr(1000), test_packet(k, seq, 300), 1000, mut tx) }
+    test_deliver(mut e, mut tx)
+}
+
+test "packets are numbered in a row, repeats too, and the numbers do not break encryption" {
+    let e = numbered_room(true)?
+    let tx = Tx.new()
+    publish(mut e, mut tx, 100, 4)?
+    assert tx.runs.len() == 1
+    let size = tx.runs[0].seg.to_u64()
+    for i in 0..4u64 { assert number_of(tx.buf[i * size..(i + 1) * size]) == .Some(i.to_u16() + 1) }
+    let k = test_key()?
+    let seq = std.bytes.load_u16_be(tx.buf, 2).to_u64()
+    let out = std.bytes.Bytes.new()
+    assert k.open_rtp(tx.buf[..20], 900, seq, tx.buf[20..size], mut out) && out.len() == 300
+    tx.clear()
+    e.receive(1, test_addr(1001), test_nack(k, 1, 900, seq), 2000, mut tx)
+    assert number_of(tx.buf[..tx.at]) == .Some(5)
+}
+
+test "without RTX a stream that may be repeated carries nothing that changes" {
+    let e = numbered_room(false)?
+    let tx = Tx.new()
+    publish(mut e, mut tx, 100, 1)?
+    let sent = tx.buf.slice(0, tx.at)
+    assert number_of(sent) is .None
+    let k = test_key()?
+    tx.clear()
+    e.receive(1, test_addr(1001), test_nack(k, 1, 900, std.bytes.load_u16_be(sent, 2).to_u64()), 2000, mut tx)
+    assert tx.buf[..tx.at] == sent[..]
+}
+
+test "a stream that is never repeated may be numbered, and is not repeated" {
+    let e = numbered_room(false)?
+    e.consumers[0].repeats = false
+    let tx = Tx.new()
+    publish(mut e, mut tx, 100, 1)?
+    let seq = std.bytes.load_u16_be(tx.buf, 2).to_u64()
+    assert number_of(tx.buf[..tx.at]) == .Some(1)
+    tx.clear()
+    let k = test_key()?
+    e.receive(1, test_addr(1001), test_nack(k, 1, 900, seq), 2000, mut tx)
+    assert tx.at == 0
+}
+
+test "the publisher is told when its packets arrived" {
+    let e = test_room(1, false)?
+    e.transports[0].srtp = false
+    e.transports[0].arrivals.push(Arrivals.new())
+    e.producers[0].params.exts[5] = EXT_TWCC.to_u8() + 1
+    let tx = Tx.new()
+    for i in 0..3u8 {
+        let b = Vec.zeroed_u8(60)
+        b[0] = 0x90
+        b[1] = 96
+        b[3] = i
+        b[11] = 7
+        b[12] = 0xbe
+        b[13] = 0xde
+        b[15] = 1
+        b[16] = 0x51
+        b[18] = 40 + i
+        e.receive(0, test_addr(1000), b, 1000, mut tx)
+    }
+    e.finish()
+    tx.clear()
+    e.tick(200_000, mut tx)
+    let seen: Vec<u16> = []
+    rtcp_each(tx.buf[..tx.at]) { item =>
+        if item is .Arrivals { at, len } {
+            let _ = twcc_each(tx.buf[at..at + len]) { f => if f is .Arrived { seq, .. } { seen.push(seq) } }
+        }
+    }
+    assert seen == [40u16, 41, 42]
+}
+
+test "a probe repeats real packets first and pads the rest, all numbered" {
+    let e = numbered_room(true)?
+    let tx = Tx.new()
+    publish(mut e, mut tx, 100, 3)?
+    e.transports[1].bwe[0].wants(3_000_000, 1000)
+    tx.clear()
+    // The probe is due right away, but never sooner than a millisecond after it was planned.
+    e.wake(1, 2000)
+    e.tick(2000, mut tx)
+    e.tick(10_000, mut tx)
+    assert tx.runs.len() > 0 && e.transports[1].probe_sent.total == tx.at
+    let last: u16 = 3
+    let repeats: u64 = 0
+    let padding: u64 = 0
+    for r in tx.runs {
+        let at = r.off.to_u64()
+        let end = at + r.len.to_u64()
+        while at < end {
+            let b = tx.buf[at..std.num.min(at + r.seg.to_u64(), end)]
+            let n = number_of(b)
+            assert n == .Some(last + 1)
+            last += 1
+            if std.bytes.load_u32_be(b, 8) == 1900 { repeats += 1 }
+            if std.bytes.load_u32_be(b, 8) == 1234 { padding += 1 }
+            at += r.seg.to_u64()
+        }
+    }
+    assert repeats >= 3 && padding > 0
+}
+
+test "however many reports a packet holds, the bitrate is divided once" {
+    let e = numbered_room(true)?
+    let tx = Tx.new()
+    e.transports[1].srtp = false
+    e.transports[1].traces = TRACE_BWE
+    let b = std.bytes.Bytes.new()
+    put_empty_rr(mut b, 1)
+    for i in 0..30u64 { put_remb(mut b, 1, 500_000 + i * 1000, [900u32]) }
+    e.receive(1, test_addr(1001), b, 1000, mut tx)
+    e.tick(1000, mut tx)
+    let divided: u64 = 0
+    for x in e.events { if x is .Traced(_) { divided += 1 } }
+    assert divided == 1 && e.transports[1].bwe[0].bitrate() < 600_000
+}
+
+test "a layer that was too much is not tried again at once" {
+    let e = numbered_room(true)?
+    let tx = Tx.new()
+    for t in 0..2u64 { without_srtp(mut e.transports[t]) }
+    e.producers[0].shape = TYPE_SIMULCAST
+    e.producers[0].feeds = [Feed.new(.Vp8, 1, 1), Feed.new(.Vp8, 1, 1)]
+    e.producers[0].streams.push(Stream.new(8, 0, 71))
+    let _ = add_route(mut e.transports[0].routes, Route { ssrc: 8, producer: 0, stream: 1, rtx: false })
+    e.consumers[0].shape = TYPE_SIMULCAST
+    e.consumers[0].outs[0] = Out.new(900, 0, Selector.new(.Streams, .Vp8, 2, 2, 1, 90000, 1))
+    let climbed: Vec<u64> = []
+    let layer: u8 = 1
+    for ms in 0..8000u64 {
+        let now = 1000 + ms * 1000
+        if ms % 30 == 0 {
+            for s in 0..2u64 {
+                // Every frame is a key frame, so changes of layer happen at once.
+                let b = bare_packet(ms / 30, 400 + 800 * s)
+                b[11] = 7 + s.to_u8()
+                b.put_u32_be(4, (ms * 90).to_u32())
+                let head: [u8; 7] = [0x10, 0, 0, 0, 0x9d, 1, 0x2a]
+                for i in 0..7u64 { b[12 + i] = head[i] }
+                e.receive(0, test_addr(1000), b, now, mut tx)
+            }
+            test_deliver(mut e, mut tx)
+        }
+        if ms % 100 == 0 {
+            // A bad moment at 2 s and one at 5 s.
+            let bps: u64 = if ms == 2000 || ms == 5000 { 200_000 } else { 1_000_000 }
+            let r = std.bytes.Bytes.new()
+            put_empty_rr(mut r, 1)
+            put_remb(mut r, 1, bps, [900u32])
+            e.receive(1, test_addr(1001), r, now, mut tx)
+        }
+        e.tick(now, mut tx)
+        tx.clear()
+        let on = (e.consumers[0].outs[0].sel.layers() ?? (layer, 0u8)).0
+        if on > layer { climbed.push(ms) }
+        layer = on
+    }
+    assert climbed.len() == 1
+    assert climbed[0] >= 4000 && climbed[0] < 5000
+}
+
+test "only a new bitrate is traced, with the limits that hold" {
+    let e = numbered_room(false)?
+    e.transports[1].traces = TRACE_BWE
+    for now in 1..4u64 { e.share(1, now * 1000) }
+    e.transports[1].limits.max_out = .Some(100_000)
+    e.transports[1].limits.min_out = .Some(50_000)
+    e.transports[1].limit_out()
+    e.share(1, 5000)
+    let told: Vec<(u64, u64, u64)> = []
+    for x in e.events {
+        if x is .Traced(trace) && trace.info is .Bitrates { min, max, available, .. } { told.push((min, max, available)) }
+    }
+    assert told == [(BWE_LEAST, BWE_MOST, BWE_INITIAL), (50_000, 100_000, 100_000)]
+}

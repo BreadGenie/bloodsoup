@@ -1,0 +1,614 @@
+namespace soup
+
+const DTLS_T_MTU: u32 = 1200
+
+/// A client and a server, each knowing the other's fingerprint.
+struct DtlsPair { client: Dtls, server: Dtls, print: str }
+
+fn dtls_t_context(suites: [Suite]) -> DtlsContext needs { Ssl } fails { DtlsError } { DtlsContext.new("", "", suites)? }
+
+/// Both ends share a context, and so a certificate.
+fn DtlsPair.new(c: DtlsContext, mtu: u32) -> DtlsPair needs { Ssl } {
+    let p = DtlsPair { client: Dtls.new(c), server: Dtls.new(c), print: c.fingerprint(.Sha256) }
+    let _ = p.client.expect(.Sha256, p.print)
+    let _ = p.server.expect(.Sha256, p.print)
+    let _ = p.server.start(.Server, mtu)
+    let _ = p.client.start(.Client, mtu)
+    p
+}
+
+fn DtlsPair.free(mut p: DtlsPair) needs { Ssl } {
+    p.client.free()
+    p.server.free()
+}
+
+/// Everything `d` has to send.
+fn dtls_t_take(mut d: Dtls) -> Vec<Vec<u8>> needs { Ssl } {
+    let all: Vec<Vec<u8>> = []
+    let buf: [u8; 4096] = [0; 4096]
+    while d.next_datagram(mut buf) is .Some(n) { all.push(buf[..n].to_vec()) }
+    all
+}
+
+/// Carries datagrams both ways until neither side has more to say.
+fn DtlsPair.settle(mut p: DtlsPair) needs { Ssl } {
+    loop {
+        let up = dtls_t_take(mut p.client)
+        for d in up { let _ = p.server.feed(d) }
+        let down = dtls_t_take(mut p.server)
+        for d in down { let _ = p.client.feed(d) }
+        if up.is_empty() && down.is_empty() { break }
+    }
+}
+
+fn DtlsPair.both(p: DtlsPair, s: DtlsState) -> bool needs { Ssl } { p.client.state() == s && p.server.state() == s }
+
+/// Whether both ends chose `suite` and hold the same keys, each for the right direction.
+fn DtlsPair.keys_agree(p: DtlsPair, suite: Suite) -> bool needs { Ssl } {
+    let .Some(c) = p.client.srtp_keys() else { return false }
+    let .Some(s) = p.server.srtp_keys() else { return false }
+    if c.suite != suite || s.suite != suite || c.local() == c.remote() { return false }
+    if c.local() != s.remote() || c.remote() != s.local() { return false }
+    dtls_t_srtp(suite, c.local(), s.remote()) && dtls_t_srtp(suite, s.local(), c.remote())
+}
+
+/// Whether a packet sealed with `seal` opens with `open`.
+fn dtls_t_srtp(suite: Suite, seal: [u8], open: [u8]) -> bool {
+    let ok = false
+    let header: [u8; 12] = [0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9]
+    let plain: [u8; 50] = [42; 50]
+    try {
+        let tx = Srtp.with_suite(suite, seal)?
+        let rx = Srtp.with_suite(suite, open)?
+        let sealed = Vec.zeroed_u8(plain.len + tx.tag)
+        let out = std.bytes.Bytes.new()
+        ok = tx.seal_rtp(header, 9, 1, plain, mut sealed) && rx.open_rtp(header, 9, 1, sealed, mut out) && out.view_of() == plain[..]
+    } catch { _ => ok = false }
+    ok
+}
+
+test "dtls agrees keys for every srtp profile" {
+    provide { Ssl } {
+        for suite in DTLS_SUITES {
+            let c = dtls_t_context([suite])?
+            let p = DtlsPair.new(c, DTLS_T_MTU)
+            assert p.both(.Connecting)
+            assert p.client.srtp_keys() is .None
+            p.settle()
+            assert p.both(.Connected)
+            assert p.keys_agree(suite)
+            p.free()
+            c.free()
+        }
+    }
+}
+
+test "dtls server's order of profiles decides" {
+    provide { Ssl } {
+        let ours = dtls_t_context(DTLS_SUITES)?
+        let theirs = dtls_t_context([.AesCmSha1_80, .Aes256Gcm, .Aes128Gcm])?
+        let p = DtlsPair { client: Dtls.new(theirs), server: Dtls.new(ours), print: "" }
+        assert p.client.expect(.Sha1, ours.fingerprint(.Sha1))
+        assert p.server.expect(.Sha512, theirs.fingerprint(.Sha512))
+        assert p.server.start(.Server, DTLS_T_MTU)
+        assert p.client.start(.Client, DTLS_T_MTU)
+        // Sessions keep the context alive.
+        ours.free()
+        theirs.free()
+        p.settle()
+        assert p.keys_agree(.Aes128Gcm)
+        p.free()
+    }
+}
+
+test "dtls without a common profile connects without keys" {
+    provide { Ssl } {
+        let a = dtls_t_context([.Aes128Gcm])?
+        let b = dtls_t_context([.AesCmSha1_80])?
+        let p = DtlsPair { client: Dtls.new(a), server: Dtls.new(b), print: "" }
+        assert p.client.expect(.Sha256, b.fingerprint(.Sha256))
+        assert p.server.expect(.Sha256, a.fingerprint(.Sha256))
+        assert p.server.start(.Server, DTLS_T_MTU)
+        assert p.client.start(.Client, DTLS_T_MTU)
+        p.settle()
+        assert p.both(.Connected)
+        assert p.client.srtp_keys() is .None
+        assert p.server.srtp_keys() is .None
+        p.free()
+        a.free()
+        b.free()
+    }
+}
+
+test "dtls fingerprints" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        let hashes: [DtlsHash; 5] = [.Sha1, .Sha224, .Sha256, .Sha384, .Sha512]
+        for h in hashes {
+            let print = c.fingerprint(h)
+            assert print.len() == h.len() * 3 - 1
+            assert DtlsHash.from_fbs(h.to_fbs()) == .Some(h)
+            let d = Dtls.new(c)
+            assert d.expect(h, print)
+            assert d.expect(h, std.text.lower(print))
+            assert !d.expect(h, "")
+            assert !d.expect(h, print[..print.len() - 1])
+            assert !d.expect(h, print[..print.len() - 3])
+            assert !d.expect(h, "${print}:00")
+            assert !d.expect(h, "G${print[1..]}")
+            assert !d.expect(h, "${print[..2]}-${print[3..]}")
+            let rng = std.rand.seeded(5)
+            for _ in 0..100 {
+                let noise: Vec<u8> = b"${print}".to_vec()
+                for _ in 0..rng.below(3) + 1 { noise[rng.below(noise.len())] = 128 + rng.below(128).to_u8() }
+                assert !d.expect(h, std.text.from_utf8_lossy(noise))
+            }
+            d.free()
+        }
+        c.free()
+    }
+}
+
+test "dtls refuses the wrong certificate" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        let other = dtls_t_context(DTLS_SUITES)?
+        // Each end in turn is told to expect someone else.
+        for client in [true, false] {
+            let p = DtlsPair.new(c, DTLS_T_MTU)
+            let wrong = other.fingerprint(.Sha256)
+            assert if client { p.client.expect(.Sha256, wrong) } else { p.server.expect(.Sha256, wrong) }
+            p.settle()
+            assert p.both(.Failed)
+            assert p.client.srtp_keys() is .None
+            assert p.server.srtp_keys() is .None
+            assert (if client { p.client.reason() } else { p.server.reason() }) == "fingerprint mismatch"
+            p.free()
+        }
+        c.free()
+        other.free()
+    }
+}
+
+test "dtls gives nothing away before the fingerprint is known" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        let buf: [u8; 2048] = [0; 2048]
+        for right in [true, false] {
+            let p = DtlsPair { client: Dtls.new(c), server: Dtls.new(c), print: c.fingerprint(.Sha256) }
+            assert p.client.expect(.Sha256, p.print)
+            assert p.server.start(.Server, DTLS_T_MTU)
+            assert p.client.start(.Client, DTLS_T_MTU)
+            p.settle()
+            assert p.client.state() == .Connected
+            assert p.server.state() == .Connecting
+            assert p.server.srtp_keys() is .None
+            assert p.server.peer_certificate() == ""
+            assert !p.server.write(b"early")
+            assert p.client.write(b"early")
+            p.settle()
+            assert p.server.read(mut buf) is .None
+            if right {
+                assert p.server.expect(.Sha256, p.print)
+                assert p.server.state() == .Connected
+                assert p.keys_agree(.Aes128Gcm)
+                assert p.server.read(mut buf) is .None
+                assert p.server.peer_certificate().starts_with("-----BEGIN CERTIFICATE-----")
+            } else {
+                assert p.server.expect(.Sha1, "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00")
+                assert p.server.state() == .Failed
+                assert p.server.srtp_keys() is .None
+                assert p.server.reason() == "fingerprint mismatch"
+                p.settle()
+                assert p.client.state() == .Closed
+            }
+            p.free()
+        }
+        c.free()
+    }
+}
+
+test "dtls recovers any lost flight with its timer" {
+    provide { std.sys.Host, Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        // Flight 0 is the ClientHello, 1 the server's certificate, 2 the client's, 3 the last word.
+        let pairs: Vec<DtlsPair> = []
+        for lost in 0..4u64 {
+            let p = DtlsPair.new(c, DTLS_T_MTU)
+            assert p.client.due(1000) <= 201_000
+            assert p.server.due(1000) == std.u64.MAX
+            for flight in 0..lost + 1 {
+                let sent = if flight % 2 == 0 { dtls_t_take(mut p.client) } else { dtls_t_take(mut p.server) }
+                assert !sent.is_empty()
+                if flight == lost { break }
+                for d in sent { let _ = if flight % 2 == 0 { p.server.feed(d) } else { p.client.feed(d) } }
+            }
+            assert !p.both(.Connected)
+            // It is too early to resend.
+            assert p.client.tick() == .Connecting
+            p.settle()
+            assert !p.both(.Connected)
+            pairs.push(move p)
+        }
+        std.time.sleep(std.time.millis(200))
+        for p in mut pairs {
+            assert p.client.due(5) == 5
+            let _ = p.client.tick()
+            let _ = p.server.tick()
+            p.settle()
+            assert p.both(.Connected)
+            assert p.keys_agree(.Aes128Gcm)
+            assert p.client.due(5) == std.u64.MAX
+            assert p.server.due(5) == std.u64.MAX
+            p.free()
+        }
+        c.free()
+    }
+}
+
+test "dtls fits every datagram in the mtu" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        for mtu in [256u32, 300, 577, 1200, 1472, 4096] {
+            let p = DtlsPair.new(c, mtu)
+            let count: u64 = 0
+            loop {
+                let up = dtls_t_take(mut p.client)
+                let down = dtls_t_take(mut p.server)
+                if up.is_empty() && down.is_empty() { break }
+                count += up.len() + down.len()
+                for d in up {
+                    assert d.len() <= mtu.to_u64() && is_dtls(d)
+                    let _ = p.server.feed(d)
+                }
+                // Reversed, because fragments may arrive in any order. The client's are not: OpenSSL
+                // drops a ChangeCipherSpec that overtakes them, and then waits for a resend.
+                for i in 0..down.len() {
+                    let d = down[down.len() - 1 - i]
+                    assert d.len() <= mtu.to_u64() && is_dtls(d)
+                    let _ = p.client.feed(d)
+                }
+            }
+            assert p.both(.Connected)
+            assert p.keys_agree(.Aes128Gcm)
+            assert if mtu == 256 { count >= 8 } else { count >= 4 }
+            p.free()
+        }
+        let d = Dtls.new(c)
+        assert !d.start(.Client, 255)
+        assert !d.start(.Client, 4097)
+        assert d.state() == .New
+        assert d.start(.Client, 256)
+        assert !d.start(.Client, 256)
+        d.free()
+        c.free()
+    }
+}
+
+/// Cuts bytes `a..b` of the one handshake message in `d` into a datagram of its own.
+fn dtls_t_fragment(d: [u8], a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = d[..25].to_vec()
+    for x in d[25 + a..25 + b] { out.push(x) }
+    out.put_u16_be(9, a.to_u16())  // A record number of its own, or it would be a replay.
+    out.put_u16_be(11, (12 + b - a).to_u16())
+    out.put_u16_be(20, a.to_u16())
+    out.put_u16_be(23, (b - a).to_u16())
+    out
+}
+
+// Chrome's ClientHello outgrows a datagram once it offers post-quantum keys for DTLS 1.3.
+test "dtls server joins a fragmented client hello" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        for reversed in [false, true] {
+            let p = DtlsPair.new(c, DTLS_T_MTU)
+            let hello = dtls_t_take(mut p.client)
+            assert hello.len() == 1
+            let len = hello[0].len() - 25
+            let first = dtls_t_fragment(hello[0], 0, 50)
+            let second = dtls_t_fragment(hello[0], 50, len)
+            assert is_dtls(first) && is_dtls(second)
+            let _ = p.server.feed(if reversed { second } else { first })
+            assert dtls_t_take(mut p.server).is_empty()
+            let _ = p.server.feed(if reversed { first } else { second })
+            p.settle()
+            assert p.keys_agree(.Aes128Gcm)
+            p.free()
+        }
+        c.free()
+    }
+}
+
+test "dtls carries application data" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        let p = DtlsPair.new(c, DTLS_T_MTU)
+        assert !p.client.write(b"too soon")
+        p.settle()
+        let buf: [u8; 2048] = [0; 2048]
+        let data = Vec.zeroed_u8(2049)
+        for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+        for len in [1u64, 100, 1200, 2048] {
+            assert p.client.write(data[..len])
+            assert p.server.write(data[1..len + 1])
+            let up = dtls_t_take(mut p.client)
+            let down = dtls_t_take(mut p.server)
+            assert up.len() == 1 && down.len() == 1
+            assert up[0].len() == len + 37
+            assert p.server.feed(up[0]) == .Connected
+            assert p.client.feed(down[0]) == .Connected
+            assert p.server.read(mut buf) == .Some(len)
+            assert buf[..len] == data[..len]
+            assert p.client.read(mut buf) == .Some(len)
+            assert buf[..len] == data[1..len + 1]
+            assert p.server.read(mut buf) is .None
+            // A replay is not data.
+            assert p.server.feed(up[0]) == .Connected
+            assert p.server.read(mut buf) is .None
+        }
+        assert !p.client.write(data)
+        assert !p.client.write(data[..0])
+        assert p.both(.Connected)
+
+        // Two records in one datagram, then one that is never read, then one too long for `read`.
+        assert p.client.write(b"one")
+        assert p.client.write(b"two")
+        let sent = dtls_t_take(mut p.client)
+        let joined = sent[0].clone()
+        joined.append_copy(sent[1])
+        let _ = p.server.feed(joined)
+        assert p.server.read(mut buf) is .Some(3) && buf[..3] == b"one"[..]
+        assert p.server.read(mut buf) is .Some(3) && buf[..3] == b"two"[..]
+        assert p.server.read(mut buf) is .None
+        for text in ["unread", "read"] {
+            assert p.client.write(text)
+            p.settle()
+        }
+        assert p.server.read(mut buf) is .Some(4) && buf[..4] == b"read"[..]
+        assert p.client.write(data[..100])
+        p.settle()
+        assert p.server.read(mut buf[..99]) is .None
+        assert p.server.read(mut buf) is .None
+        p.free()
+        c.free()
+    }
+}
+
+test "dtls close reaches the peer" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        for by_client in [true, false] {
+            let p = DtlsPair.new(c, DTLS_T_MTU)
+            p.settle()
+            assert p.both(.Connected)
+            if by_client { p.client.close() } else { p.server.close() }
+            p.settle()
+            assert p.both(.Closed)
+            assert p.client.srtp_keys() is .None
+            assert p.server.srtp_keys() is .None
+            assert !p.client.write(b"late")
+            p.free()
+        }
+        // Closing at every other moment is quiet, and a freed session is a closed one.
+        let d = Dtls.new(c)
+        d.close()
+        assert d.state() == .Closed
+        assert !d.start(.Client, DTLS_T_MTU)
+        d.free()
+        let e = Dtls.new(c)
+        assert e.start(.Client, DTLS_T_MTU)
+        e.close()
+        assert e.state() == .Closed
+        e.free()
+        e.free()
+        let buf: [u8; 64] = [0; 64]
+        assert e.state() == .Closed
+        assert e.feed(b"x") == .Closed && e.tick() == .Closed
+        assert !e.expect(.Sha256, c.fingerprint(.Sha256))
+        assert e.read(mut buf) is .None && e.next_datagram(mut buf) is .None
+        assert e.srtp_keys() is .None && e.due(1) == std.u64.MAX
+        assert e.peer_certificate() == "" && e.reason() == ""
+        e.close()
+        c.free()
+    }
+}
+
+/// Damages `d` in one of the ways a network or an attacker might.
+fn dtls_t_damage(mut d: Vec<u8>, mut rng: std.rand.Rng, kind: u64) {
+    let len = d.len()
+    match kind {
+        0 => d.truncate(rng.below(len)),
+        1 => { for _ in 0..rng.below(4) + 1 {
+            let at = rng.below(len)
+            d[at] = d[at] ^ (1u8 << rng.below(8).to_u8())
+        } }
+        2 => { for i in 0..len { d[i] = rng.below(256).to_u8() } }
+        // Believable records and handshake headers with something else inside.
+        3 => { for i in 13..len { d[i] = rng.below(256).to_u8() } }
+        _ => { for i in 14..std.num.min(len, 25) { if rng.below(3) == 0 { d[i] = rng.below(256).to_u8() } } }
+    }
+}
+
+test "dtls survives damaged datagrams at every stage" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        let rng = std.rand.seeded(7)
+        let bystander = DtlsPair.new(c, DTLS_T_MTU)
+        let connected: u64 = 0
+        for round in 0..150u64 {
+            let kind = round % 5
+            let p = DtlsPair.new(c, 500)
+            loop {
+                let up = dtls_t_take(mut p.client)
+                let down = dtls_t_take(mut p.server)
+                if up.is_empty() && down.is_empty() { break }
+                for d in up {
+                    let bad = d.clone()
+                    dtls_t_damage(mut bad, mut rng, kind)
+                    let _ = p.server.feed(bad)
+                    let _ = p.server.feed(d)
+                }
+                for d in down {
+                    let bad = d.clone()
+                    dtls_t_damage(mut bad, mut rng, kind)
+                    let _ = p.client.feed(bad)
+                    let _ = p.client.feed(d)
+                }
+            }
+            if p.both(.Connected) {
+                connected += 1
+                assert p.keys_agree(.Aes128Gcm)
+            }
+            // Cut short or pure noise, a datagram is only a lost one: the good copy still counts.
+            if kind == 0 || kind == 2 { assert p.both(.Connected) }
+            p.free()
+        }
+        assert connected >= 60
+        // The session next door never noticed, and an established one shrugs all of it off.
+        bystander.settle()
+        assert bystander.both(.Connected)
+        let buf: [u8; 2048] = [0; 2048]
+        for round in 0..500u64 {
+            assert bystander.client.write(b"payload")
+            let sent = dtls_t_take(mut bystander.client)
+            let bad = sent[0].clone()
+            dtls_t_damage(mut bad, mut rng, round % 5)
+            if bad != sent[0] {
+                assert bystander.server.feed(bad) == .Connected
+                assert bystander.server.read(mut buf) is .None
+            }
+            assert bystander.server.feed(sent[0]) == .Connected
+            assert bystander.server.read(mut buf) is .Some(7)
+        }
+        // Without the keys nobody can end it: this is a close_notify in the clear.
+        assert bystander.server.feed([21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 1, 0]) == .Connected
+        bystander.free()
+        c.free()
+    }
+}
+
+test "is_dtls tells it from its neighbours" {
+    provide { Ssl } {
+        let c = dtls_t_context(DTLS_SUITES)?
+        let p = DtlsPair.new(c, DTLS_T_MTU)
+        for d in dtls_t_take(mut p.client) {
+            assert is_dtls(d)
+            for n in 0..d.len() { assert !is_dtls(d[..n]) }
+        }
+        p.free()
+        c.free()
+    }
+    let stun: [u8; 20] = [0; 20]
+    assert !is_dtls(stun)
+    let rtp: [u8; 100] = [0x80; 100]
+    assert !is_dtls(rtp)
+    let record: [u8; 14] = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 9]
+    assert is_dtls(record)
+    record[0] = 19
+    assert !is_dtls(record)
+    record[0] = 64
+    assert !is_dtls(record)
+    let rng = std.rand.seeded(3)
+    for _ in 0..2000 {
+        let noise = Vec.zeroed_u8(rng.below(40))
+        for i in 0..noise.len() { noise[i] = rng.below(256).to_u8() }
+        let _ = is_dtls(noise)
+    }
+}
+
+test "dtls loads an rsa certificate from files" {
+    provide { std.sys.Host, Ssl } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir)?
+        let cert = dir.join("cert.pem")?
+        let key = dir.join("key.pem")?
+        std.sys.Fs.write_atomic(cert, DTLS_T_CERT)?
+        std.sys.Fs.write_atomic(key, DTLS_T_KEY)?
+        let rsa = DtlsContext.new(cert, key, DTLS_SUITES)?
+        assert rsa.fingerprint(.Sha1) == "A4:EC:F7:66:C8:8D:21:7E:DC:F8:BD:65:11:9C:29:D0:17:5E:15:D3"
+        assert rsa.fingerprint(.Sha256) == "D9:BB:DA:E3:78:ED:43:34:B3:B1:9A:5E:27:9E:A9:54:1F:8E:B2:40:D3:5C:3B:0A:45:12:B4:1D:36:90:A9:9E"
+        let c = dtls_t_context(DTLS_SUITES)?
+        for client in [true, false] {
+            let p = if client { DtlsPair { client: Dtls.new(rsa), server: Dtls.new(c), print: "" } } else { DtlsPair { client: Dtls.new(c), server: Dtls.new(rsa), print: "" } }
+            assert p.client.expect(.Sha256, if client { c.fingerprint(.Sha256) } else { rsa.fingerprint(.Sha256) })
+            assert p.server.expect(.Sha256, if client { rsa.fingerprint(.Sha256) } else { c.fingerprint(.Sha256) })
+            assert p.server.start(.Server, 600)
+            assert p.client.start(.Client, 600)
+            p.settle()
+            assert p.keys_agree(.Aes128Gcm)
+            assert (if client { p.server.peer_certificate() } else { p.client.peer_certificate() }) == DTLS_T_CERT
+            p.free()
+        }
+        c.free()
+        rsa.free()
+
+        assert dtls_t_refusal(cert, "").contains("give both")
+        assert dtls_t_refusal("", key).contains("give both")
+        assert dtls_t_refusal("/notfound/cert.pem", key).contains("/notfound/cert.pem: No such file")
+        assert dtls_t_refusal(cert, "/notfound/key.pem").contains("/notfound/key.pem: No such file")
+        assert dtls_t_refusal(key, key).contains("no start line")
+        assert dtls_t_refusal(cert, cert).contains(cert)
+        assert dtls_t_refusal("a\0b", key).contains("file name")
+        std.sys.Fs.write_atomic(key, DTLS_T_KEY[..900])?
+        assert dtls_t_refusal(cert, key).contains(key)
+    }
+}
+
+fn dtls_t_refusal(cert: str, key: str) -> str needs { Ssl } {
+    try {
+        let c = DtlsContext.new(cert, key, DTLS_SUITES)?
+        c.free()
+        "accepted"
+    } catch { DtlsError { reason } => reason }
+}
+
+/// Only these tests use this key.
+const DTLS_T_CERT: str = r#"-----BEGIN CERTIFICATE-----
+MIIC+zCCAeOgAwIBAgIUe2yz7RGR3JR2HT5wa5KkrXw1cxwwDQYJKoZIhvcNAQEL
+BQAwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMjMwOTM3MTBaGA8yMTI2MTEyOTA5Mzcx
+MFowDDEKMAgGA1UEAwwBdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEB
+ALdjI4FhNgX0OZUciJTrIDtiJRq0ms7otAE6DJPTSP51Vt0nVNam8Qy3q98LdIbJ
+W1MRfzb7f4WvEX1JLkQx+sc+BVkaJxc6fXhs7jl+rbadYR0h55fhuRnhoP/XIooU
+Akm77E4hXpTz3FENy+LFRx+4irHzRN6cNuHMCcUQ+W3aqxPJmK7J5kxs344v0Lha
+e5PIKSbsFSwhagxcv1hKz1nB2DwLdufZcZFJI0fMCScQuspG4RbYu/SLmHZ0oJ75
+i9O5xfzQPJL8Um2s8C78YBtTiKHsoh5/QKfD7604s/alhXBMfqbHhUud72vJUWUA
+nn/Y8JrMdZxBNMPtrkV3CNUCAwEAAaNTMFEwHQYDVR0OBBYEFOsiFZghW9jbbpO9
+pWLJxt81lfSjMB8GA1UdIwQYMBaAFOsiFZghW9jbbpO9pWLJxt81lfSjMA8GA1Ud
+EwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAEgS7a5i2NKKzRb9woKzmDqm
+QeUZvBfgJNnfIkSbk3/0iE3TR6TlPpd8B7Cv+8dKzV1BdjslAWCJLQuNAtVwj9ZL
+3jyTlJjOgeTgy5NNflm1hhzKVhkeul2YxSc/btPtIoYVxiu9Kb9nxb1dEBin9tnY
+gC9s3cxnPn1OWvpV432c9lwf8B3pvVmjh/f1aZNCBFH7qLpTRomlh+bBt3hikJ7O
+BkQ7V/EdZTCZEUIzMio9ZAjcCaDz4053/ps6GG0TU5MpjSppu8NV4aICN5AsKYeZ
+iSiw8HON77qD9/gXAjZpJHIdpWyvdAW2ThSsbSjG+T+ul+6M1I5DF69HQff8c7A=
+-----END CERTIFICATE-----
+"#
+
+const DTLS_T_KEY: str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC3YyOBYTYF9DmV
+HIiU6yA7YiUatJrO6LQBOgyT00j+dVbdJ1TWpvEMt6vfC3SGyVtTEX82+3+FrxF9
+SS5EMfrHPgVZGicXOn14bO45fq22nWEdIeeX4bkZ4aD/1yKKFAJJu+xOIV6U89xR
+DcvixUcfuIqx80TenDbhzAnFEPlt2qsTyZiuyeZMbN+OL9C4WnuTyCkm7BUsIWoM
+XL9YSs9Zwdg8C3bn2XGRSSNHzAknELrKRuEW2Lv0i5h2dKCe+YvTucX80DyS/FJt
+rPAu/GAbU4ih7KIef0Cnw++tOLP2pYVwTH6mx4VLne9ryVFlAJ5/2PCazHWcQTTD
+7a5FdwjVAgMBAAECggEACbfO9JxNvtSG7aQuB7LgXyKPuUx7TKjPtdCZRIckiIQi
+0YQz+SOub+sBcwfPdGoSCm2fBRn1k28SzpsUwNKONHCQsNH+OCX7v/3eb5JgixC9
+dKFXPWOd3xAna49UulDzoGvSiqm23PlW7Oj91jCimNIlxWbRDjk506Qv8K8PggxG
+szyHgruFtXnHOexBQBthDgvfrHS21be6MFpyhqV+jlXi8uPnOiWLCWFr6/sO+No+
+QfApnK7OWWd6DZD6g0YzLPaTuau3//mUF4JymB7wM1d/yLUKWU8d/dtYnsWHT/am
+/+/mEK6S1zadJqy4h+ZbQxCYBzj9Id89F9QRRVDN6QKBgQDe6D/o3/GzJMd08kr4
+0N/h23HEOxOBmtcYEPyLvAeHMSIOLeXCDTmGp5pdBMu5GhmEZ4f8VsmsMlik5G4J
+5j6BNm9wCCOTwaKb4JfR5mF19U3qIzquXuEzdExM2CTInyPR8puHUNvfuqge9Y5h
+gwgym9tXl08lVK4/RPeLivxdmQKBgQDSnOd5jEqTj0aRx2RsD0MhsI2/uuow3tm6
+6beyI3BsJkHesvsllq8jYGzx1V3SSkRWz/UvkXv24h+hIyvD3uq2i3IHW/HYXfJR
+tgVqdhJQBJ14sHoPoq/8FtXmCbEku/yPLKnPRc3NsbqmprsPYt9aaG1XFA+7KWqa
+gRftBk/ynQKBgQCWzQbXlBGfQYWSr4xa8mxUDzLTL6hNqSRVSsCgBDAPnQTOFOz4
+MBw35dF/lowAiRC0S5pq84fycAkaXNO47MRihCI157ux7XEGBZaQUUykEbWJbhX3
++4ZdWhN4dU3FUCxaj8f6bpChtlSgxT1y6MO2AU0N3/aSacyMTystg3SiGQKBgQCZ
+l9evasJQTmKWmaUAsTix7wHQ201DCqIaj6tpfDLWjCfpcvl49iUPVZjd3E6pt4OT
+E+GpKR4Qc+PBLdcS5xSgv50PBNyggBLhyC627xh3xoXYqEq78FcLLtQbCOJo+bc7
+6sSD5lIqOfz24Az3MZHVauaiZHz8bz3RI2gBcWMIeQKBgAXAX+ZD0/RRX6zSf8Vh
+fwL9YQ7HxrBChKgQygXAyCQW8UDXRkyXqm24MtdvD9XEt1Wz2U5kYi4VYTFwSSfz
+jKnNAgIC3xRdN3L/CoBa0vPSAbvF/o15PaOtfNZjKVvatUOsbNySIo9KBiFXgDXu
+yQFd0owTxyEw6AqOxxybwtWx
+-----END PRIVATE KEY-----
+"#

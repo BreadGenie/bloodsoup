@@ -1,0 +1,1198 @@
+/// Two associations joined by a simulated network with its own clock.
+namespace soup
+
+struct SctpFlying {
+    at: u64
+    to: u64
+    bytes: Vec<u8>
+}
+
+struct SctpGot {
+    stream: u16
+    ppid: u32
+    data: Vec<u8>
+}
+
+struct SctpNet {
+    ends: Vec<Sctp>
+    /// What each end received, its state changes, and each stream its peer reset with the number
+    /// of messages that had arrived by then.
+    got: Vec<Vec<SctpGot>>
+    states: Vec<Vec<SctpState>>
+    resets: Vec<Vec<(u16, u64)>>
+    lows: Vec<Vec<u16>>
+    restarts: Vec<u64>
+    io: SctpIo
+    /// Packets under way, latest first.
+    air: Vec<SctpFlying>
+    now: u64
+    rng: std.rand.Rng
+    /// Per thousand packets.
+    loss: u64
+    duplicates: u64
+    delay: u64
+    /// Packets take up to this much longer, so they overtake each other.
+    jitter: u64
+    sent: u64
+    /// Every packet is lost.
+    cut: bool
+    /// Copies of what was sent, when wanted.
+    taping: bool
+    tape: Vec<SctpFlying>
+}
+
+fn sctp_seed(n: u64) -> Vec<u8> { std.rand.stream_bytes(n, 32) }
+
+fn SctpNet.new(seed: u64, a: SctpOptions, b: SctpOptions) -> SctpNet {
+    SctpNet {
+        ends: [Sctp.new(a, sctp_seed(2 * seed)), Sctp.new(b, sctp_seed(2 * seed + 1))], got: [[], []], states: [[], []],
+        resets: [[], []], lows: [[], []], restarts: [0, 0], io: SctpIo.new(), air: [], now: 1_000_000,
+        rng: std.rand.seeded(seed), loss: 0, duplicates: 0, delay: 10_000, jitter: 0, sent: 0, cut: false, taping: false,
+        tape: [],
+    }
+}
+
+fn SctpNet.throw(mut n: SctpNet, to: u64, bytes: [u8]) {
+    n.sent += 1
+    if n.taping { n.tape.push(SctpFlying { at: n.now, to, bytes: bytes.to_vec() }) }
+    if n.cut || n.rng.below(1000) < n.loss { return }
+    let copies: u64 = if n.rng.below(1000) < n.duplicates { 2 } else { 1 }
+    for _ in 0..copies {
+        let at = n.now + n.delay + n.rng.below(n.jitter + 1)
+        let i = n.air.len()
+        while i > 0 && n.air[i - 1].at <= at { i -= 1 }
+        let _ = try { n.air.insert(i, SctpFlying { at, to, bytes: bytes.to_vec() })? }
+    }
+}
+
+/// Takes what end `i` just produced.
+fn SctpNet.collect(mut n: SctpNet, i: u64) {
+    let io = std.mem.replace(mut n.io, SctpIo.new())
+    let at: u64 = 0
+    for len in io.lens {
+        n.throw(1 - i, io.buf.view_of()[at..at + len.to_u64()])
+        at += len.to_u64()
+    }
+    assert at == io.buf.len()
+    for e in io.events {
+        match e {
+            .State(s) => n.states[i].push(s)
+            .Message { stream, ppid, at, len } => n.got[i].push(SctpGot { stream, ppid, data: io.data.slice(at, at + len) })
+            .Restarted => n.restarts[i] += 1
+            .PeerReset(id) => {
+                let so_far = n.got[i].len()
+                n.resets[i].push((id, so_far))
+            }
+            .BufferedLow(id) => n.lows[i].push(id)
+        }
+    }
+    io.clear()
+    n.io = io
+}
+
+fn SctpNet.connect(mut n: SctpNet, i: u64) {
+    n.ends[i].connect(n.now, mut n.io)
+    n.collect(i)
+}
+
+fn SctpNet.send(mut n: SctpNet, i: u64, stream: u16, data: [u8], how: SctpDelivery) -> SctpSend {
+    n.ends[i].send(stream, 53, data, how, n.now)
+}
+
+fn SctpNet.flush(mut n: SctpNet) {
+    for i in 0..2u64 {
+        let more = true
+        while more {
+            more = n.ends[i].flush(n.now, mut n.io)
+            n.collect(i)
+        }
+    }
+}
+
+/// Lets both ends speak, then moves the clock to the next thing that happens.
+fn SctpNet.step(mut n: SctpNet, until: u64) -> bool {
+    n.flush()
+    let next = std.num.min(n.ends[0].due(), n.ends[1].due())
+    if !n.air.is_empty() { next = std.num.min(next, n.air[n.air.len() - 1].at) }
+    if next > until {
+        n.now = until
+        return false
+    }
+    n.now = std.num.max(n.now, next)
+    while !n.air.is_empty() && n.air[n.air.len() - 1].at <= n.now {
+        if n.air.try_pop() is .Some(p) {
+            n.ends[p.to].receive(p.bytes, n.now, mut n.io)
+            n.collect(p.to)
+        }
+    }
+    true
+}
+
+fn SctpNet.run(mut n: SctpNet, us: u64) {
+    let until = n.now + us
+    while n.step(until) {}
+}
+
+fn SctpNet.up(n: SctpNet) -> bool { n.ends[0].state == .Connected && n.ends[1].state == .Connected }
+
+/// A connected pair on a perfect network.
+fn sctp_pair_with(seed: u64, o: SctpOptions) -> SctpNet {
+    let n = SctpNet.new(seed, o, o)
+    n.connect(0)
+    n.run(100_000)
+    n
+}
+
+fn sctp_pair(seed: u64) -> SctpNet { sctp_pair_with(seed, SctpOptions {}) }
+
+fn sctp_body(seed: u64, len: u64) -> Vec<u8> { std.rand.stream_bytes(seed, len) }
+
+/// A body that says which message it is, so that what arrives can be checked against it.
+fn sctp_numbered(id: u64, len: u64) -> Vec<u8> {
+    let b = sctp_body(id, std.num.max(len, 8))
+    b.put_u64_be(0, id)
+    b
+}
+
+fn sctp_is_numbered(d: [u8]) -> Option<u64> {
+    if d.len < 8 { return .None }
+    let id = std.bytes.load_u64_be(d, 0)
+    if sctp_numbered(id, d.len) == d { .Some(id) } else { .None }
+}
+
+test "a handshake connects both ends, whichever starts" {
+    let n = SctpNet.new(1, SctpOptions {}, SctpOptions { out_streams: 100, in_streams: 200 })
+    assert n.ends[0].state == .New
+    n.connect(0)
+    n.run(100_000)
+    assert n.up()
+    assert n.states[0] == [SctpState.Connecting, .Connected] && n.states[1] == [SctpState.Connected]
+    assert n.ends[0].out_streams == 200 && n.ends[0].in_streams == 100
+    assert n.ends[1].out_streams == 100 && n.ends[1].in_streams == 200
+    assert n.send(0, 200, [1], SctpDelivery {}) == .BadStream
+}
+
+test "both ends may connect at once, over a bad network" {
+    for seed in 0..60u64 {
+        let n = SctpNet.new(seed, SctpOptions {}, SctpOptions {})
+        n.loss = 50 * (seed % 5)
+        n.duplicates = 100
+        n.jitter = 30_000
+        n.connect(0)
+        n.run(n.rng.below(40_000))
+        n.connect(1)
+        // Queued before the association is up.
+        assert n.send(0, 1, sctp_numbered(1, 3000), SctpDelivery {}) == .Queued
+        assert n.send(1, 1, sctp_numbered(2, 3000), SctpDelivery {}) == .Queued
+        n.run(60_000_000)
+        assert n.up() && n.got[0].len() == 1 && n.got[1].len() == 1
+        assert sctp_is_numbered(n.got[0][0].data) is .Some(2) && sctp_is_numbered(n.got[1][0].data) is .Some(1)
+        assert n.restarts == [0u64, 0]
+    }
+}
+
+test "any one lost handshake packet is recovered" {
+    for lost in 0..4u64 {
+        let n = SctpNet.new(lost, SctpOptions {}, SctpOptions {})
+        n.connect(0)
+        while n.sent < 4 {
+            n.cut = n.sent == lost
+            if !n.step(n.now + 5_000_000) { break }
+        }
+        n.cut = false
+        n.run(5_000_000)
+        assert n.up()
+    }
+}
+
+test "with nobody answering it goes on trying, and a peer that turns up later gets what was sent" {
+    let n = SctpNet.new(5, SctpOptions {}, SctpOptions {})
+    n.cut = true
+    n.connect(0)
+    n.run(200_000_000)
+    assert n.states[0] == [SctpState.Connecting] && n.sent < 30
+    assert n.send(0, 1, [1], SctpDelivery {}) == .Queued
+    n.cut = false
+    n.run(12_000_000)
+    assert n.up() && n.got[1].len() == 1
+}
+
+test "a peer that stops answering halfway ends in failure, and can start over" {
+    let n = SctpNet.new(5, SctpOptions {}, SctpOptions {})
+    n.connect(0)
+    while n.sent < 2 { assert n.step(n.now + 5_000_000) }
+    while n.ends[0].phase != .CookieEchoed { assert n.step(n.now + 5_000_000) }
+    n.air.clear()
+    n.cut = true
+    n.run(200_000_000)
+    assert n.states[0] == [SctpState.Connecting, .Failed] && n.ends[0].due() == std.u64.MAX
+    assert n.send(0, 1, [1], SctpDelivery {}) == .Closed
+    n.cut = false
+    n.connect(1)
+    n.run(1_000_000)
+    assert n.up()
+}
+
+test "messages of every size arrive intact and in order" {
+    for mode in 0..2u64 {
+        let n = sctp_pair_with(3, SctpOptions { interleave: mode == 0 })
+        let sizes: [u64; 16] = [0, 1, 2, 3, 4, 5, 1100, 1124, 1128, 1129, 1132, 1133, 5000, 65536, 262143, 262144]
+        for i in 0..sizes.len { assert n.send(0, 7, sctp_body(i, sizes[i]), SctpDelivery {}) == .Queued }
+        n.run(3_000_000)
+        assert n.got[1].len() == sizes.len && n.ends[0].buffered(7) == 0
+        for i in 0..sizes.len {
+            let g = n.got[1][i]
+            assert g.stream == 7 && g.ppid == 53
+            if sizes[i] == 0 { assert g.data == [0u8] } else { assert g.data == sctp_body(i, sizes[i]) }
+        }
+        assert n.send(0, 7, sctp_body(0, 262145), SctpDelivery {}) == .TooBig
+    }
+}
+
+/// Sends numbered messages both ways over a bad network and checks that each arrives once, and in
+/// order where that was asked for.
+fn sctp_torture(seed: u64) {
+    let n = SctpNet.new(seed, SctpOptions { interleave: seed % 2 == 0 }, SctpOptions { receive_window: 200_000 })
+    n.loss = 100
+    n.duplicates = 50
+    n.jitter = 20_000
+    // Sequence numbers wrap early on.
+    n.ends[0].tsn = 0xffff_fff0
+    n.ends[1].tsn = 0
+    n.connect(0)
+    n.connect(1)
+    let count: u64 = 150
+    for i in 0..count {
+        let len = if n.rng.below(10) == 0 { n.rng.below(60_000) } else { n.rng.below(3000) }
+        let stream = (i % 6).to_u16()
+        for e in 0..2u64 { assert n.send(e, stream, sctp_numbered(i, len), SctpDelivery { ordered: stream < 4 }) == .Queued }
+        if n.rng.below(4) == 0 { n.run(n.rng.below(30_000)) }
+    }
+    n.run(120_000_000)
+    assert n.up()
+    for e in 0..2u64 {
+        assert n.got[e].len() == count
+        let seen = Vec.filled(count, false)
+        let last = Vec.filled(6, 0u64)
+        for g in n.got[e] {
+            let id = sctp_is_numbered(g.data) ?? 9999
+            assert id % 6 == g.stream.to_u64() && !seen[id]
+            seen[id] = true
+            if g.stream < 4 {
+                assert id >= last[g.stream.to_u64()]
+                last[g.stream.to_u64()] = id
+            }
+        }
+        assert n.ends[e].outbox.idle() && n.ends[e].inbox.count == 0 && n.ends[e].outbox.opened == 0
+        assert n.ends[e].outbox.flight == 0 && n.ends[e].outbox.unsent == 0 && n.ends[e].outbox.parked.is_empty()
+    }
+}
+
+test "reliable messages survive loss, duplication and reordering" { for seed in 0..24u64 { sctp_torture(seed) } }
+
+/// As above with messages that may be given up. What arrives must be whole and in order, and the
+/// association must not get stuck behind what does not.
+fn sctp_torture_partial(seed: u64) {
+    let n = sctp_pair_with(seed, SctpOptions { interleave: seed % 2 == 0 })
+    n.loss = 150
+    n.duplicates = 50
+    n.jitter = 20_000
+    let count: u64 = 300
+    for i in 0..count {
+        let how = match i % 4 {
+            0 => SctpDelivery { max_retransmits: .Some(0) }
+            1 => SctpDelivery { ordered: false, max_retransmits: .Some(1) }
+            2 => SctpDelivery { lifetime_ms: .Some(30) }
+            _ => SctpDelivery { ordered: false, lifetime_ms: .Some(200) }
+        }
+        let len = if n.rng.below(10) == 0 { n.rng.below(40_000) } else { n.rng.below(3000) }
+        assert n.send(0, (i % 4).to_u16(), sctp_numbered(i, len), how) == .Queued
+        if n.rng.below(3) == 0 { n.run(n.rng.below(30_000)) }
+    }
+    n.loss = 100
+    for s in 0..4u16 { assert n.send(0, s, sctp_numbered(1000 + s.to_u64(), 5000), SctpDelivery {}) == .Queued }
+    n.run(120_000_000)
+    assert n.up()
+    let seen = Vec.filled(1004, false)
+    let last = Vec.filled(4, 0u64)
+    for g in n.got[1] {
+        let id = sctp_is_numbered(g.data) ?? 9999
+        assert id % 4 == g.stream.to_u64() && !seen[id]
+        seen[id] = true
+        if g.stream % 2 == 0 {
+            assert id >= last[g.stream.to_u64()]
+            last[g.stream.to_u64()] = id
+        }
+    }
+    // Everything reliable arrived, and something was given up.
+    for i in 1000..1004u64 { assert seen[i] }
+    assert n.got[1].len() < count + 4 && n.got[1].len() > count / 4
+    assert n.ends[0].outbox.idle() && n.ends[1].inbox.count == 0
+    assert n.ends[0].outbox.unsent == 0 && n.ends[0].outbox.opened == 0 && n.ends[0].outbox.parked.is_empty()
+}
+
+test "unreliable messages are given up without holding up the rest" { for seed in 0..24u64 { sctp_torture_partial(seed) } }
+
+test "what a burst lost at its end is sent again within a few round trips" {
+    for first in [true, false] {
+        let n = SctpNet.new(1, SctpOptions {}, SctpOptions {})
+        n.connect(0)
+        while !n.up() { let _ = n.step(n.now + 1_000_000) }
+        // The first messages have only the handshake to tell them how long an answer takes.
+        if !first {
+            for i in 0..20u64 { assert n.send(0, 1, sctp_numbered(i, 1000), SctpDelivery {}) == .Queued }
+            n.run(1_000_000)
+        }
+        let had = n.got[1].len()
+        for i in 0..5u64 { assert n.send(0, 1, sctp_numbered(i, 1000), SctpDelivery {}) == .Queued }
+        n.cut = true
+        n.flush()
+        n.cut = false
+        n.run(150_000)
+        assert n.got[1].len() == had + 5
+    }
+}
+
+test "a short path carries a megabyte quickly, whatever it loses" {
+    let took: u64 = 0
+    for seed in 0..20u64 {
+        let n = sctp_pair_with(seed, SctpOptions {})
+        n.delay = 1000
+        n.loss = 100
+        let began = n.now
+        for i in 0..64u64 { assert n.send(0, 1, sctp_numbered(i, 16384), SctpDelivery {}) == .Queued }
+        while n.got[1].len() < 64 && n.now < began + 60_000_000 { let _ = n.step(n.now + 1_000_000) }
+        assert n.got[1].len() == 64
+        took += n.now - began
+    }
+    assert took / 20 < 1_000_000
+}
+
+test "a batch of packets is answered more than once, in case an answer is lost" {
+    for count in 3..9u64 {
+        let n = sctp_pair(count)
+        for i in 0..count { assert n.send(0, 1, sctp_numbered(i, 1000), SctpDelivery {}) == .Queued }
+        n.flush()
+        n.taping = true
+        n.run(100_000)
+        // At once for every second packet and the last one, and again within the time a SACK may take.
+        let answers = n.tape.filter({ x => x.to == 0 && x.bytes[12] == 3 })
+        let last = answers[answers.len() - 1].bytes[16..20].to_vec()
+        let same = answers.filter({ x => x.bytes[16..20] == last })
+        assert answers.len() >= count / 2 && answers.len() <= count / 2 + 2
+        assert answers[answers.len() - same.len()].at == answers[0].at
+        if count % 2 == 1 { assert same.len() == 2 && same[1].at <= answers[0].at + 50_000 }
+    }
+}
+
+test "silence is not mistaken for loss while the peer may be holding its answer back" {
+    let n = sctp_pair(1)
+    // Two packets at a time are answered at once, so the path is known to be quick.
+    for i in 0..60u64 {
+        assert n.send(0, 1, sctp_numbered(i, 1000), SctpDelivery {}) == .Queued
+        if i % 2 == 1 { n.run(100_000) }
+    }
+    let before = n.sent
+    assert n.send(0, 1, sctp_numbered(60, 1000), SctpDelivery {}) == .Queued
+    n.run(1_000_000)
+    // The message and its answer.
+    assert n.sent == before + 2 && n.got[1].len() == 61
+}
+
+test "a message that expires half sent is dropped by both ends" {
+    for mode in 0..2u64 {
+        let n = sctp_pair_with(1, SctpOptions { interleave: mode == 0 })
+        assert n.send(0, 1, sctp_numbered(1, 200_000), SctpDelivery { lifetime_ms: .Some(50) }) == .Queued
+        assert n.send(0, 1, sctp_numbered(2, 100), SctpDelivery {}) == .Queued
+        // The first window arrives and is acknowledged, but too late for the rest.
+        n.delay = 40_000
+        n.run(2_000_000)
+        assert n.got[1].len() == 1 && sctp_is_numbered(n.got[1][0].data) is .Some(2)
+        assert n.ends[1].inbox.count == 0 && n.ends[0].outbox.idle()
+    }
+}
+
+test "a reset stream starts again, and later messages wait for that" {
+    for seed in 0..20u64 {
+        let n = sctp_pair_with(seed, SctpOptions { interleave: seed % 2 == 0 })
+        n.loss = 20 * (seed % 10)
+        n.jitter = 10_000
+        for round in 0..3u64 {
+            for i in 0..5u64 { assert n.send(0, 9, sctp_numbered(10 * round + i, 2000), SctpDelivery {}) == .Queued }
+            assert n.send(0, 8, sctp_numbered(100 + round, 2000), SctpDelivery {}) == .Queued
+            n.ends[0].reset(9)
+        }
+        n.run(60_000_000)
+        // The second and third resets came before the first was done, so what they closed was
+        // never sent.
+        assert n.resets[1].len() == 1 && n.resets[1][0].0 == 9
+        assert n.got[1].len() == 8
+        assert n.send(0, 9, sctp_numbered(50, 10), SctpDelivery {}) == .Queued
+        n.ends[0].reset(9)
+        n.run(60_000_000)
+        assert n.got[1].len() == 9 && n.resets[1].len() == 2 && n.resets[1][1].1 == 9
+        assert n.ends[0].outbox.slot(9) is .None
+        // A stream that was never used can be reset too, and the peer hears of it once.
+        n.ends[0].reset(77)
+        n.ends[0].reset(77)
+        assert n.send(0, 77, sctp_numbered(51, 10), SctpDelivery {}) == .Queued
+        n.run(60_000_000)
+        assert n.resets[1].len() == 3 && n.resets[1][2] == (77u16, 9u64) && n.got[1].len() == 10
+    }
+}
+
+test "a stream used again before the answer to its reset came is reset again" {
+    let n = sctp_pair(3)
+    n.ends[0].reset(9)
+    n.flush()
+    let _ = n.step(n.now + 20_000)
+    // The peer has done it, but its answer is lost.
+    n.cut = true
+    n.flush()
+    n.cut = false
+    assert n.resets[1].len() == 1
+    n.ends[0].reset(9)
+    // The next user's message is not for the channel that ends here.
+    assert n.send(0, 9, [1], SctpDelivery {}) == .Queued
+    n.run(5_000_000)
+    assert n.resets[1] == [(9u16, 0u64), (9u16, 0u64)]
+    assert n.got[1].len() == 1
+}
+
+test "a peer without stream reset is left alone" {
+    let n = sctp_pair(4)
+    n.ends[0].peer.abilities = 0
+    assert n.send(0, 1, [1], SctpDelivery {}) == .Queued
+    n.ends[0].reset(1)
+    assert n.send(0, 1, [2], SctpDelivery {}) == .Queued
+    n.run(1_000_000)
+    assert n.got[1].len() == 2 && n.resets[1].is_empty()
+}
+
+/// Hands end `to` a packet with one chunk, as if its peer had written it.
+fn SctpNet.tell(mut n: SctpNet, to: u64, kind: u8, flags: u8, body: [u8]) {
+    let b: Vec<u8> = []
+    b.push_u32_be(0x1388_1388)
+    b.push_u32_be(n.ends[to].tag)
+    b.push_u32_be(0)
+    b.push(kind)
+    b.push(flags)
+    b.push_u16_be((4 + body.len).to_u16())
+    b.push_bytes(body)
+    sctp_pad(mut b)
+    sctp_sign(mut b)
+    n.ends[to].receive(b, n.now, mut n.io)
+    n.collect(to)
+}
+
+/// The number of each request to reset streams that end 0 has sent since `seen`, which moves on.
+fn SctpNet.asked(mut n: SctpNet, mut seen: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while seen < n.tape.len() {
+        let b = n.tape[seen].bytes
+        if n.tape[seen].to == 1 && b[12] == 130 && std.bytes.load_u16_be(b, 16) == 13 { out.push(std.bytes.load_u32_be(b, 20)) }
+        seen += 1
+    }
+    out
+}
+
+test "a peer that is not ready for a reset is asked again until it is" {
+    // Browsers answer a number they have seen before as they did the first time, so each question
+    // needs a new one. Waiting for data that got lost is no sign of a dead peer.
+    let n = sctp_pair(30)
+    n.cut = true
+    n.taping = true
+    n.ends[0].reset(5)
+    let seen: u64 = 0
+    let known: Vec<u32> = []
+    for _ in 0..50 {
+        n.run(500_000)
+        for seq in n.asked(mut seen) {
+            if !known.contains(seq) { known.push(seq) }
+            let body: Vec<u8> = []
+            body.push_u32_be(0x0010_000c)
+            body.push_u32_be(seq)
+            body.push_u32_be(if seq == known[known.len() - 1] && known.len() == 20 { 1 } else { 6 })
+            n.tell(0, 130, 0, body)
+        }
+    }
+    assert n.ends[0].state == .Connected && known.len() == 20
+    assert n.ends[0].request.is_empty() && n.ends[0].outbox.slot(5) is .None
+}
+
+test "a lost reset or answer is repeated within a few round trips" {
+    for answer in 0..2u64 {
+        let n = sctp_pair(33)
+        n.run(1_000_000)
+        n.ends[0].reset(5)
+        n.cut = answer == 0
+        n.flush()
+        n.cut = answer == 1
+        n.run(2 * n.delay)
+        assert n.resets[1].len() == answer
+        n.cut = false
+        n.run(8 * n.delay)
+        assert n.resets[1].len() == 1 && n.ends[0].request.is_empty()
+    }
+}
+
+test "a repeated reset brings along the answer that was lost with it" {
+    let n = sctp_pair_with(34, SctpOptions { interleave: false })
+    n.run(1_000_000)
+    let first = n.ends[0].peer_seq
+    let last = n.ends[0].inbox.cum.to_u32()
+    n.tell(0, 130, 0, sctp_ask_reset(first, last))
+    n.ends[0].reset(4)
+    n.cut = true
+    n.flush()
+    n.cut = false
+    n.taping = true
+    n.run(100_000)
+    let answered = false
+    for p in n.tape {
+        let at: u64 = 12
+        while p.to == 1 && at < p.bytes.len() {
+            if p.bytes[at] == 130 && p.bytes[at + 5] == 16 && std.bytes.load_u32_be(p.bytes, at + 8) == first { answered = true }
+            at += (std.bytes.load_u16_be(p.bytes, at + 2).to_u64() + 3) & ~3
+        }
+    }
+    assert answered && n.resets[0].len() == 1 && n.resets[1].len() == 1
+}
+
+test "an outage while a stream is being reset does not end the association" {
+    for busy in 0..2u64 {
+        let n = sctp_pair(31)
+        n.run(1_000_000)
+        n.cut = true
+        n.ends[0].reset(5)
+        if busy == 1 { assert n.send(0, 1, [1], SctpDelivery {}) == .Queued }
+        n.run(30_000_000)
+        n.cut = false
+        n.run(30_000_000)
+        assert n.up() && n.restarts == [0u64, 0] && n.resets[1].len() == 1
+        assert n.ends[0].request.is_empty() && n.ends[0].outbox.rto < 1_000_000
+    }
+}
+
+/// A request to reset stream 4 once everything up to `last` has arrived.
+fn sctp_ask_reset(seq: u32, last: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_be(0x000d_0012)
+    b.push_u32_be(seq)
+    b.push_u32_be(0)
+    b.push_u32_be(last)
+    b.push_u16_be(4)
+    b
+}
+
+test "a reset that must wait for data is done once, whichever way the peer asks again" {
+    for way in 0..4u64 {
+        let n = sctp_pair_with(32, SctpOptions { interleave: false })
+        let first = n.ends[0].peer_seq
+        let last = n.ends[0].inbox.cum.to_u32().wrapping_add(1)
+        let data: Vec<u8> = []
+        data.push_u32_be(last)
+        data.push_bytes([0, 4, 0, 0, 0, 0, 0, 53, 1])
+        n.taping = true
+        n.tell(0, 130, 0, sctp_ask_reset(first, last))
+        if way == 1 { n.tell(0, 130, 0, sctp_ask_reset(first, last)) }
+        if way == 2 { n.tell(0, 130, 0, sctp_ask_reset(first.wrapping_add(1), last)) }
+        n.flush()
+        assert n.resets[0].is_empty()
+        n.tell(0, 0, 3, data)
+        if way == 3 { n.tell(0, 130, 0, sctp_ask_reset(first.wrapping_add(1), last)) }
+        n.flush()
+        // The last answer is to the number asked last, and says that it is done.
+        let results: Vec<(u32, u32)> = []
+        for p in n.tape {
+            let at: u64 = 12
+            while p.to == 1 && at < p.bytes.len() {
+                if p.bytes[at] == 130 && p.bytes[at + 5] == 16 { results.push((std.bytes.load_u32_be(p.bytes, at + 8), std.bytes.load_u32_be(p.bytes, at + 12))) }
+                at += (std.bytes.load_u16_be(p.bytes, at + 2).to_u64() + 3) & ~3
+            }
+        }
+        assert results.len() >= 2 && results[0] == (first, 6u32)
+        assert results[results.len() - 1] == (if way >= 2 { first.wrapping_add(1) } else { first }, 1u32)
+        for r in results { assert r.1 == 1 || r.1 == 6 }
+        assert n.resets[0] == [(4u16, 1u64)] && n.got[0].len() == 1
+    }
+}
+
+/// A message as it was sent, in the `life`th use of its stream.
+@derive(Copy)
+struct SctpSaid {
+    id: u64
+    stream: u16
+    life: u64
+    reliable: bool
+    ordered: bool
+}
+
+/// Everything at once, both ways: all kinds of messages, streams that end and begin again, a bad
+/// network with outages, and windows of any size.
+fn sctp_everything(seed: u64) {
+    let r = std.rand.seeded(seed)
+    let windows: [u32; 3] = [65536, 300_000, 5_242_880]
+    let n = SctpNet.new(
+        seed, SctpOptions { interleave: seed % 3 != 0, receive_window: windows[r.below(3)] }, SctpOptions { receive_window: windows[r.below(3)] },
+    )
+    n.ends[0].tsn = 0xffff_ff00
+    n.connect(0)
+    n.run(1_000_000)
+    n.loss = 40 * (seed % 4)
+    n.duplicates = 50
+    n.delay = 500 + r.below(50_000)
+    n.jitter = r.below(40_000)
+    let said: Vec<Vec<SctpSaid>> = [[], []]
+    let lives: Vec<Vec<u64>> = [Vec.filled(8, 0u64), Vec.filled(8, 0u64)]
+    let id: u64 = 0
+    for _ in 0..200u64 {
+        let e = r.below(2)
+        let stream = r.below(8).to_u16()
+        let life = lives[e][stream.to_u64()]
+        for _ in 0..r.below(4) + 1 {
+            let how = SctpDelivery { ordered: r.below(3) != 0 }
+            let kind = r.below(4)
+            if kind == 0 { how.max_retransmits = .Some(r.below(3).to_u16()) }
+            if kind == 1 { how.lifetime_ms = .Some(r.below(300).to_u16()) }
+            let len = if r.below(10) == 0 { r.below(100_000) } else { r.below(2500) }
+            if n.send(e, stream, sctp_numbered(id, len), how) == .Queued { said[e].push(SctpSaid { id, stream, life, reliable: kind > 1, ordered: how.ordered }) }
+            id += 1
+        }
+        // Only a stream that is not being reset already.
+        let closing = if n.ends[e].outbox.slot(stream) is .Some(i) { n.ends[e].outbox.streams[i].closing } else { true }
+        if r.below(4) == 0 && !closing {
+            n.ends[e].reset(stream)
+            lives[e][stream.to_u64()] = life + 1
+        }
+        if r.below(2) == 0 { n.run(r.below(100_000)) }
+        if r.below(100) == 0 {
+            n.cut = true
+            n.run(r.below(12_000_000))
+            n.cut = false
+        }
+    }
+    n.run(120_000_000)
+    assert n.up() && n.restarts == [0u64, 0]
+    for e in 0..2u64 {
+        let place = Vec.filled(id, 0u64)
+        for g in 0..n.got[1 - e].len() {
+            let got = sctp_is_numbered(n.got[1 - e][g].data) ?? id
+            assert got < id && place[got] == 0
+            place[got] = g + 1
+        }
+        let resets: Vec<Vec<u64>> = [[], [], [], [], [], [], [], []]
+        for x in n.resets[1 - e] { resets[x.0.to_u64()].push(x.1) }
+        for s in 0..8u64 { assert resets[s].len() == lives[e][s] }
+        let last = Vec.filled(8, 0u64)
+        for m in said[e] {
+            let at = place[m.id]
+            if at == 0 {
+                assert !m.reliable
+                continue
+            }
+            let s = m.stream.to_u64()
+            assert n.got[1 - e][at - 1].stream == m.stream && (!m.ordered || at > last[s])
+            if m.ordered { last[s] = at }
+            // Between the reset that began this life of its stream and the one that ended it.
+            assert (m.life == 0 || at > resets[s][m.life - 1]) && (m.life == resets[s].len() || at <= resets[s][m.life])
+        }
+        assert n.ends[e].outbox.idle() && n.ends[e].outbox.flight == 0 && n.ends[e].outbox.unsent == 0 && n.ends[e].outbox.opened == 0
+        assert n.ends[e].inbox.count == 0 && n.ends[e].request.is_empty() && n.ends[e].outbox.resets.is_empty()
+    }
+}
+
+test "everything at once leaves nothing behind" { for seed in 0..24u64 { sctp_everything(seed) } }
+
+test "sequence numbers of short streams wrap" {
+    for mode in 0..2u64 {
+        let n = sctp_pair_with(6, SctpOptions { interleave: mode == 0, send_buffer: 4_000_000 })
+        let next: u64 = 0
+        while next < 70_000 {
+            while next < 70_000 && n.send(0, 1, [next.to_u8(), (next >> 8).to_u8()], SctpDelivery {}) == .Queued { next += 1 }
+            n.run(50_000)
+        }
+        n.run(1_000_000)
+        assert n.got[1].len() == 70_000
+        for i in 0..70_000u64 { assert n.got[1][i].data[0] == i.to_u8() && n.got[1][i].data[1] == (i >> 8).to_u8() }
+    }
+}
+
+test "a full buffer refuses, and draining it is announced once" {
+    let o = SctpOptions { send_buffer: 100_000, stream_buffer: 60_000 }
+    let n = sctp_pair_with(8, o)
+    n.ends[0].set_low_threshold(1, 5000)
+    let body = sctp_body(1, 10_000)
+    let taken: u64 = 0
+    while n.send(0, 1, body, SctpDelivery {}) == .Queued { taken += 1 }
+    assert taken == 6 && n.ends[0].buffered(1) == 60_000 && n.send(0, 1, body, SctpDelivery {}) == .Full
+    assert n.send(0, 2, body, SctpDelivery {}) == .Queued
+    while n.send(0, 3, body, SctpDelivery {}) == .Queued {}
+    assert n.send(0, 4, body, SctpDelivery {}) == .Full
+    n.run(2_000_000)
+    assert n.ends[0].buffered(1) == 0
+    let ones: u64 = 0
+    for id in n.lows[0] { if id == 1 { ones += 1 } }
+    assert ones == 1 && n.lows[0].len() == 3
+    // Below the threshold all along, so there is nothing to announce.
+    assert n.send(0, 1, [1, 2, 3], SctpDelivery {}) == .Queued
+    n.run(100_000)
+    assert n.lows[0].len() == 3
+}
+
+test "a threshold set while the stream is being reset holds for its next user" {
+    let n = sctp_pair_with(8, SctpOptions { send_buffer: 1_000_000 })
+    let body = sctp_body(1, 200_000)
+    n.ends[0].set_low_threshold(1, 100_000)
+    for round in 0..3u64 {
+        n.ends[0].reset(1)
+        if round == 1 { n.ends[0].set_low_threshold(1, 50_000) }
+        n.run(1_000_000)
+        assert n.send(0, 1, body, SctpDelivery {}) == .Queued
+        while n.lows[0].len() == round { assert n.step(n.now + 1_000_000) }
+        // The default is far smaller.
+        let left = n.ends[0].buffered(1)
+        if round == 1 { assert left > 1024 && left <= 50_000 } else { assert left <= 1024 }
+        n.run(1_000_000)
+    }
+}
+
+test "small messages overtake a bulky stream" {
+    let n = sctp_pair(9)
+    for i in 0..6u64 { assert n.send(0, 1, sctp_numbered(i, 262_144), SctpDelivery {}) == .Queued }
+    n.run(30_000)
+    assert n.send(0, 2, sctp_numbered(100, 50), SctpDelivery {}) == .Queued
+    let at = n.now
+    let place: u64 = 0
+    while place == n.got[1].len() || n.got[1][place].stream != 2 {
+        if place < n.got[1].len() { place += 1 } else { let _ = n.step(n.now + 1_000_000) }
+        assert n.now - at < 1_000_000
+    }
+    assert place < 6 && n.now - at < 200_000
+}
+
+test "a small receive window is respected and does not deadlock" {
+    for seed in 0..6u64 {
+        let n = SctpNet.new(seed, SctpOptions {}, SctpOptions { receive_window: 65536 })
+        n.connect(0)
+        n.run(100_000)
+        n.loss = 30 * seed
+        for i in 0..60u64 { assert n.send(0, (i % 20).to_u16(), sctp_numbered(i, 30_000), SctpDelivery {}) == .Queued }
+        let until = n.now + 300_000_000
+        while n.step(until) && n.got[1].len() < 60 { assert n.ends[1].inbox.held() <= 2 * 65536 }
+        assert n.got[1].len() == 60
+    }
+}
+
+test "a message over the limit is skipped, and those around it arrive" {
+    for seed in 0..8u64 {
+        let n = SctpNet.new(seed, SctpOptions { interleave: seed % 2 == 0 }, SctpOptions { max_receive: 20_000 })
+        n.connect(0)
+        n.run(100_000)
+        n.loss = 100 * (seed / 2)
+        n.jitter = 5000
+        assert n.send(0, 1, sctp_numbered(1, 20_000), SctpDelivery {}) == .Queued
+        assert n.send(0, 1, sctp_numbered(2, 20_001), SctpDelivery {}) == .Queued
+        assert n.send(0, 1, sctp_numbered(3, 200_000), SctpDelivery { ordered: false }) == .Queued
+        assert n.send(0, 1, sctp_numbered(4, 10), SctpDelivery {}) == .Queued
+        n.run(60_000_000)
+        assert n.got[1].len() == 2 && n.ends[1].inbox.count == 0 && n.ends[1].inbox.live == 0
+        assert sctp_is_numbered(n.got[1][0].data) is .Some(1) && sctp_is_numbered(n.got[1][1].data) is .Some(4)
+    }
+}
+
+test "a peer that restarts is taken back" {
+    let n = sctp_pair(11)
+    assert n.send(0, 1, sctp_numbered(1, 100), SctpDelivery {}) == .Queued
+    n.run(100_000)
+    n.ends[1] = Sctp.new(SctpOptions {}, sctp_seed(999))
+    // Still meant for the peer that is gone.
+    assert n.send(0, 1, sctp_numbered(2, 100_000), SctpDelivery {}) == .Queued
+    n.connect(1)
+    n.run(3_000_000)
+    assert n.up() && n.restarts == [1u64, 0] && n.got[1].len() == 1
+    assert n.send(0, 1, sctp_numbered(3, 5000), SctpDelivery {}) == .Queued
+    assert n.send(1, 1, sctp_numbered(4, 5000), SctpDelivery {}) == .Queued
+    n.run(1_000_000)
+    assert n.got[1].len() == 2 && sctp_is_numbered(n.got[1][1].data) is .Some(3)
+    assert n.got[0].len() == 1 && sctp_is_numbered(n.got[0][0].data) is .Some(4)
+}
+
+test "abort tells the peer" {
+    let n = sctp_pair(12)
+    assert n.send(0, 1, sctp_numbered(1, 100_000), SctpDelivery {}) == .Queued
+    n.run(5_000)
+    n.ends[0].abort(mut n.io)
+    n.collect(0)
+    n.run(1_000_000)
+    assert n.ends[0].state == .Closed && n.ends[1].state == .Closed
+    assert n.ends[0].due() == std.u64.MAX && n.ends[1].due() == std.u64.MAX
+    assert n.send(0, 1, [1], SctpDelivery {}) == .Closed
+}
+
+test "close delivers what is queued first" {
+    for seed in 0..12u64 {
+        let n = sctp_pair(20 + seed)
+        n.loss = 25 * seed
+        n.jitter = 5000
+        for i in 0..2u64 { assert n.send(i, 1, sctp_numbered(i, 100_000), SctpDelivery {}) == .Queued }
+        n.run(1000)
+        n.ends[0].close(mut n.io)
+        if seed % 3 == 0 { n.ends[1].close(mut n.io) }
+        assert n.send(0, 1, [1], SctpDelivery {}) == .Closed
+        n.run(100_000_000)
+        assert n.got[0].len() == 1 && n.got[1].len() == 1
+        assert n.ends[0].state == .Closed && n.ends[1].state == .Closed
+    }
+}
+
+test "a silent peer is noticed, with or without data under way" {
+    for busy in 0..2u64 {
+        let n = sctp_pair(13)
+        n.cut = true
+        if busy == 1 { assert n.send(0, 1, [1], SctpDelivery {}) == .Queued }
+        n.run(150_000_000)
+        assert n.ends[0].state == .Closed && n.ends[1].state == .Closed
+        // Backing off, not flooding.
+        assert n.sent < 60
+    }
+}
+
+test "an idle association stays up on heartbeats alone, and gives its buffers back" {
+    let n = sctp_pair(14)
+    assert n.send(0, 1, sctp_body(1, 200_000), SctpDelivery {}) == .Queued
+    n.run(2_000_000)
+    let before = n.sent
+    n.run(600_000_000)
+    assert n.up() && n.sent - before < 100
+    assert n.ends[0].outbox.chunks.is_empty() && n.ends[1].inbox.store.cap() == 0
+}
+
+test "full packets of a burst are all the same size" {
+    let n = sctp_pair(15)
+    // Neither fits a whole number of packets.
+    for i in 0..20u64 { assert n.send(0, (i % 3).to_u16(), sctp_body(i, 7001 + i), SctpDelivery {}) == .Queued }
+    let io = SctpIo.new()
+    let _ = n.ends[0].flush(n.now, mut io)
+    assert io.lens.len() >= 10
+    for len in io.lens { assert len == 1160 }
+}
+
+test "checksums are left out only when both ends agree, and never in the handshake" {
+    for mode in 0..3u64 {
+        let n = SctpNet.new(16, SctpOptions { zero_checksum: 1 }, SctpOptions { zero_checksum: mode.to_u32() })
+        n.taping = true
+        n.connect(0)
+        n.run(100_000)
+        assert n.up()
+        for i in 0..2u64 { assert n.send(i, 1, sctp_body(1, 5000), SctpDelivery {}) == .Queued }
+        n.run(1_000_000)
+        assert n.got[0].len() == 1 && n.got[1].len() == 1
+        for p in n.tape {
+            let zero = std.bytes.load_u32_le(p.bytes, 8) == 0
+            let opening = p.bytes[12] == 1 || p.bytes[12] == 2 || p.bytes[12] == 10
+            assert zero == (mode == 1 && !opening)
+        }
+    }
+}
+
+test "damaged, misdirected and forged packets change nothing" {
+    let n = sctp_pair(17)
+    n.taping = true
+    assert n.send(0, 1, sctp_body(1, 500), SctpDelivery {}) == .Queued
+    n.flush()
+    let good = n.tape[0].bytes.clone()
+    let io = SctpIo.new()
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 0x10
+        n.ends[1].receive(bad, n.now, mut io)
+    }
+    let forged = good.clone()
+    forged[4] = forged[4] ^ 1
+    sctp_sign(mut forged)
+    n.ends[1].receive(forged, n.now, mut io)
+    // An ABORT must know the tag as well.
+    forged.truncate(16)
+    let _ = std.slice.copy_bytes(mut forged[12..16], b"\x06\x00\x00\x04")
+    sctp_sign(mut forged)
+    n.ends[1].receive(forged, n.now, mut io)
+    assert io.events.is_empty() && io.lens.is_empty() && n.up()
+    n.ends[1].receive(good, n.now, mut io)
+    assert io.events.len() == 1
+}
+
+/// Makes a packet's checksum right again after changing it.
+fn sctp_sign(mut b: Vec<u8>) {
+    if b.len() < 12 { return }
+    b.put_u32_le(8, 0)
+    let sum = std.hash.crc32c(b)
+    b.put_u32_le(8, sum)
+}
+
+/// An association in one of the states a packet can find it in.
+fn sctp_in_state(which: u64, seed: u64) -> SctpNet {
+    let o = SctpOptions { interleave: seed % 2 == 0, receive_window: 100_000, max_receive: 50_000, zero_checksum: (seed % 3 % 2).to_u32() }
+    let n = SctpNet.new(seed, o, o)
+    if which == 0 { return n }
+    n.connect(0)
+    if which == 1 { return n }
+    if which == 2 {
+        // Up to the COOKIE ECHO, which is lost.
+        while n.ends[0].phase == .CookieWait { let _ = n.step(n.now + 1_000_000) }
+        return n
+    }
+    n.run(100_000)
+    for i in 0..4u64 {
+        let _ = n.send(0, i.to_u16(), sctp_numbered(i, 40_000), SctpDelivery { max_retransmits: if i % 2 == 0 { .Some(1) } else { .None } })
+        let _ = n.send(1, i.to_u16(), sctp_numbered(i, 40_000), SctpDelivery {})
+    }
+    n.loss = 200
+    n.run(30_000)
+    if which == 4 { n.ends[0].close(mut n.io) }
+    if which == 5 { n.ends[1].close(mut n.io) }
+    if which == 6 { n.ends[0].abort(mut n.io) }
+    n.ends[0].reset(1)
+    n.run(15_000)
+    n
+}
+
+/// A chunk with plausible numbers for `s`, or not.
+fn sctp_nasty_chunk(s: Sctp, mut rng: std.rand.Rng, mut b: Vec<u8>) {
+    let kinds: [u8; 24] = [0, 0, 0, 64, 64, 64, 3, 3, 3, 192, 194, 130, 130, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 14]
+    let kind = kinds[rng.below(24)]
+    // Mostly keep it alive, or the interesting states are never reached.
+    if (kind == 6 || kind == 14 || kind == 7) && rng.below(40) != 0 { kind = 0 }
+    if (kind == 0 || kind == 64) && rng.below(200) != 0 { kind = if s.inbox.interleaved { 64 } else { 0 } }
+    if rng.below(200) == 0 { kind = rng.next().to_u8() }
+    let body: Vec<u8> = []
+    let near = rng.below(if rng.below(10) == 0 { 100_000 } else { 12 }).to_u32()
+    match kind {
+        0 | 64 => {
+            body.push_u32_be(s.inbox.cum.to_u32().wrapping_add(near))
+            body.push_u16_be(if rng.below(20) == 0 { rng.next().to_u16() } else { rng.below(6).to_u16() })
+            body.push_u16_be(rng.below(4).to_u16())
+            body.push_u32_be(rng.below(4).to_u32())
+            if kind == 64 { body.push_u32_be(rng.below(4).to_u32()) }
+            body.push_bytes(sctp_body(near.to_u64(), if rng.below(10) == 0 { rng.below(3000) } else { rng.below(30) + 1 }))
+        }
+        3 => {
+            body.push_u32_be(s.outbox.acked.to_u32().wrapping_add(near))
+            body.push_u32_be(if rng.below(2) == 0 { rng.next().to_u32() } else { 0 })
+            let blocks = rng.below(8)
+            body.push_u16_be(blocks.to_u16())
+            body.push_u16_be(rng.below(2).to_u16())
+            let at: u64 = 0
+            for _ in 0..blocks {
+                at += rng.below(5)
+                body.push_u16_be(at.to_u16())
+                at += rng.below(5)
+                body.push_u16_be(at.to_u16())
+            }
+        }
+        192 | 194 => {
+            body.push_u32_be(s.inbox.cum.to_u32().wrapping_add(near))
+            for _ in 0..rng.below(6) {
+                body.push_u16_be(rng.below(6).to_u16())
+                body.push_u16_be(rng.below(3).to_u16())
+                if kind == 194 { body.push_u32_be(rng.below(5).to_u32()) }
+            }
+        }
+        130 => {
+            for _ in 0..rng.below(4) {
+                let p: Vec<u8> = []
+                p.push_u32_be(if rng.below(3) == 0 { s.request_seq } else { s.peer_seq.wrapping_sub(rng.below(3).to_u32()) })
+                p.push_u32_be(rng.below(8).to_u32())
+                if rng.below(3) != 0 { p.push_u32_be(s.inbox.cum.to_u32().wrapping_add(near)) }
+                for _ in 0..rng.below(5) { p.push_u16_be(rng.below(7).to_u16()) }
+                body.push_u16_be(12 + rng.below(8).to_u16())
+                body.push_u16_be((4 + p.len()).to_u16())
+                body.push_bytes(p)
+                sctp_pad(mut body)
+            }
+        }
+        _ => body = sctp_body(rng.next(), rng.below(80))
+    }
+    let len = 4 + body.len()
+    if rng.below(30) == 0 { len = rng.below(3000) }
+    b.push(kind)
+    b.push(rng.next().to_u8())
+    b.push_u16_be(len.to_u16())
+    b.push_bytes(body)
+    sctp_pad(mut b)
+}
+
+/// Feeds one association bad packets until it gives up or `rounds` are over. Returns how many
+/// messages it took for real.
+fn sctp_harass(which: u64, seed: u64, rounds: u64) -> u64 {
+    let n = sctp_in_state(which, seed)
+    let rng = std.rand.seeded(seed)
+    let io = SctpIo.new()
+    // What the peer really sent serves as material to damage.
+    n.taping = true
+    let _ = n.send(1, 3, sctp_numbered(9, 20_000), SctpDelivery {})
+    n.ends[1].connect(n.now, mut n.io)
+    n.collect(1)
+    n.flush()
+    let real: Vec<Vec<u8>> = []
+    for p in n.tape { if p.to == 0 { real.push(p.bytes.clone()) } }
+    for p in n.air { if p.to == 0 { real.push(p.bytes.clone()) } }
+    let s = std.mem.replace(mut n.ends[0], Sctp.new(SctpOptions {}, [1u8]))
+    let now = n.now
+    let taken: u64 = 0
+    for round in 0..rounds {
+        let b: Vec<u8> = []
+        let way = rng.below(8)
+        if way == 0 {
+            b = sctp_body(rng.next(), rng.below(100))
+        } else if way == 1 && !real.is_empty() {
+            b = real[rng.below(real.len())].clone()
+            for _ in 0..rng.below(4) {
+                let i = rng.below(b.len())
+                b[i] = rng.next().to_u8()
+            }
+            if rng.below(3) == 0 { b.truncate(rng.below(b.len())) }
+        } else {
+            b.push_u32_be(0x1388_1388)
+            b.push_u32_be(if rng.below(20) == 0 { 0 } else { s.tag })
+            b.push_u32_be(0)
+            for _ in 0..rng.below(5) + 1 { sctp_nasty_chunk(s, mut rng, mut b) }
+            if rng.below(20) == 0 { b.truncate(rng.below(b.len())) }
+        }
+        if rng.below(10) != 0 { sctp_sign(mut b) }
+        if rng.below(60) == 0 {
+            // A peer that restarts, whose packets may or may not get through.
+            let p = Sctp.new(SctpOptions {}, sctp_seed(rng.next()))
+            p.connect(now, mut io)
+            io.clear()
+            let _ = p.flush(now, mut io)
+            real.push(io.buf.clone())
+            io.clear()
+            s.receive(real[real.len() - 1], now, mut io)
+            if !io.lens.is_empty() {
+                let answer = io.buf.slice(0, io.lens[0].to_u64())
+                io.clear()
+                p.receive(answer, now, mut io)
+                let _ = p.flush(now, mut io)
+                b = io.buf.clone()
+                real.push(b.clone())
+            }
+            io.clear()
+        }
+        let up = s.is_up()
+        s.receive(b, now, mut io)
+        // One answer at most, and to strangers a small one.
+        assert io.lens.len() <= 2 && (up || io.buf.len() <= b.len() + 100) && io.events.len() < 1000
+        assert s.inbox.held() <= 200_000 && s.control.len() <= SCTP_CONTROL_MAX + 1200 && s.inbox.ranges.len() <= SCTP_RANGES_MAX + 1
+        assert s.outbox.chunks.len() <= 1024 && s.outbox.resent.len() < 1024
+        taken += io.events.len()
+        io.clear()
+        if rng.below(4) == 0 {
+            now += rng.below(100_000)
+            if rng.below(50) == 0 { now += rng.below(5_000_000) }
+            while s.flush(now, mut io) {}
+            for len in io.lens { assert len <= 1160 }
+            io.clear()
+        }
+        if s.phase == .Closed && round > 20 { break }
+        if s.is_up() && rng.below(10) == 0 {
+            let r = s.send(rng.below(8).to_u16(), 53, sctp_body(round, rng.below(5000)), SctpDelivery { ordered: rng.below(2) == 0 }, now)
+            assert r != .TooBig
+            if rng.below(20) == 0 { s.reset(rng.below(8).to_u16()) }
+        }
+    }
+    taken
+}
+
+test "no packet traps, floods or fills memory, in any state" {
+    let taken: u64 = 0
+    for seed in 0..420u64 { taken += sctp_harass(seed % 7, seed, 300) }
+    // Enough of it was believed to have reached past the first checks.
+    assert taken > 3000
+}
+
+test "a reset of all streams is announced for those that were used, once" {
+    for mode in 0..2u64 {
+        let q = SctpInbox.new(5_000_000, 262_144, 12345, 6789)
+        q.start(1, 65535, mode == 0)
+        let io = SctpIo.new()
+        for x in [(1u32, 65000u16, false), (2, 3, true), (3, 9, false), (4, 65000, false)] {
+            let c = SctpData { tsn: x.0, stream: x.1, unordered: x.2, first: true, last: true, mid: x.0 / 4, part: 0, ppid: 53 }
+            assert q.accept(c, [1u8], mut io) == .Taken
+        }
+        // This one the peer has reset by itself.
+        q.reset(9)
+        io.clear()
+        q.reset_all(mut io)
+        q.reset_all(mut io)
+        let told: Vec<u16> = []
+        for e in io.events { if e is .PeerReset(id) { told.push(id) } }
+        assert told == [65000u16, 3]
+        // Numbering has begun again, and the stream counts as used again.
+        io.clear()
+        assert q.accept(SctpData { tsn: 5, stream: 65000, unordered: false, first: true, last: true, mid: 0, part: 0, ppid: 53 }, [1u8], mut io) == .Taken
+        q.reset(65000)
+        assert q.accept(SctpData { tsn: 6, stream: 65000, unordered: false, first: true, last: true, mid: 0, part: 0, ppid: 53 }, [1u8], mut io) == .Taken
+        q.reset_all(mut io)
+        assert io.events.len() == 3 && q.used.is_empty()
+    }
+}
+
+test "messages can be skipped as fast as they are sent, but not to keep us busy" {
+    for held in [100u32, 16_000] {
+        let q = SctpInbox.new(5_000_000, 262_144, 12345, 6789)
+        q.start(1, 10, false)
+        let io = SctpIo.new()
+        // These wait for one that never comes.
+        for i in 0..held {
+            let c = SctpData { tsn: 1000 + i, stream: 1, unordered: false, first: true, last: true, mid: 1 + i, part: 0, ppid: 53 }
+            assert q.accept(c, [1u8], mut io) == .Taken
+        }
+        let start = q.cum
+        for i in 1..101u32 { q.forward(i, [], 1_000_000, mut io) }
+        let done = q.cum - start
+        assert if held == 100 { done >= 40 } else { done <= 2 }
+        // The peer repeats what was passed over.
+        for ms in 1..100u64 { q.forward(100, [], 1_000_000 + 1000 * ms, mut io) }
+        assert q.cum == start + 100 && q.count == held.to_u64()
+        q.forward(999, [0u8, 1, 0, 0], 2_000_000, mut io)
+        assert q.count == 0 && io.events.len() == held.to_u64()
+    }
+}
+
+test "what is left of a skipped message takes no room for ever" {
+    let q = SctpInbox.new(5_000_000, 262_144, 12345, 6789)
+    q.start(1, 10, true)
+    let io = SctpIo.new()
+    let half = SctpData { tsn: 3, stream: 2, unordered: true, first: false, last: true, mid: 0, part: 1, ppid: 0 }
+    // The first half is lost and given up. The other comes behind a message of another stream.
+    q.forward(1, [0u8, 2, 0, 1, 0, 0, 0, 0], 1_000_000, mut io)
+    assert q.accept(half, [1u8], mut io) == .Taken && q.count == 0
+    assert q.accept(SctpData { tsn: 2, stream: 1, unordered: false, first: true, last: true, mid: 0, part: 0, ppid: 53 }, [1u8], mut io) == .Taken
+    assert q.cum.to_u32() == 3 && io.events.len() == 1
+    // The next message is another matter, and so is the first after a reset.
+    for x in [(4u32, 1u32), (6, 0)] {
+        for part in 0..2u32 {
+            assert q.accept(SctpData { tsn: x.0 + part, mid: x.1, first: part == 0, last: part == 1, part, ..half }, [1u8], mut io) == .Taken
+        }
+        q.reset(2)
+    }
+    assert io.events.len() == 3 && q.count == 0
+}
+
+test "chunks sent in the worst order are placed as fast as any" {
+    // One byte each, newest first: a list kept in order would be walked from end to end each time.
+    let q = SctpInbox.new(5_000_000, 262_144, 12345, 6789)
+    q.start(1, 10, true)
+    let io = SctpIo.new()
+    let count: u64 = 4000
+    for i in 0..count {
+        let part = count - i
+        let c = SctpData { tsn: part.to_u32() + 1, stream: 1, unordered: false, first: false, last: part == count, mid: 0, part: part.to_u32(), ppid: 53 }
+        assert q.accept(c, [part.to_u8()], mut io) == .Taken
+    }
+    assert q.ranges.len() == 1 && io.events.is_empty()
+    assert q.accept(SctpData { tsn: 1, stream: 1, unordered: false, first: true, last: false, mid: 0, part: 0, ppid: 53 }, [0u8], mut io) == .Taken
+    assert io.data.len() == count + 1 && q.count == 0
+    for i in 0..io.data.len() { assert io.data[i] == i.to_u8() }
+}

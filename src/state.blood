@@ -1,0 +1,585 @@
+/// Everything the worker knows, as plain data. Entities refer to each other by their index in the
+/// engine's tables; a closed entity's slot is reused.
+namespace soup
+
+/// An index that refers to nothing.
+pub const NONE: u32 = 0xffff_ffff
+
+/// Bytes counted since the start, and their rate over the last second or so.
+@derive(Copy)
+pub struct Meter {
+    pub total: u64
+    mark: u64
+    since: u64
+    bps: u64
+}
+
+const METER_WINDOW_US: u64 = 1_000_000
+
+pub fn Meter.new() -> Meter { Meter { total: 0, mark: 0, since: 0, bps: 0 } }
+
+@inline
+pub fn Meter.add(mut m: Meter, bytes: u64, now: u64) {
+    if now >= m.since + METER_WINDOW_US {
+        // After a silence the old window says nothing about the present.
+        m.bps = if now < m.since + 2 * METER_WINDOW_US { (m.total - m.mark) * 8_000_000 / (now - m.since) } else { 0 }
+        m.mark = m.total
+        m.since = now
+    }
+    m.total += bytes
+}
+
+pub fn Meter.rate(m: Meter, now: u64) -> u64 {
+    if m.since == 0 || now >= m.since + 3 * METER_WINDOW_US { return 0 }
+    if now >= m.since + METER_WINDOW_US { return (m.total - m.mark) * 8_000_000 / (now - m.since) }
+    if m.bps == 0 && now > m.since + METER_WINDOW_US / 4 { return (m.total - m.mark) * 8_000_000 / (now - m.since) }
+    // The second that ends now takes in the last part of the window before.
+    (m.total - m.mark) * 8 + m.bps * (m.since + METER_WINDOW_US - now) / METER_WINDOW_US
+}
+
+pub const SOCKET_UDP: u8 = 0
+pub const SOCKET_LISTENER: u8 = 1
+pub const SOCKET_STREAM: u8 = 2
+
+/// A UDP socket, a TCP listener or one TCP connection.
+pub struct Socket {
+    pub live: bool
+    pub kind: u8
+    pub fd: i32
+    pub local: Addr
+    /// The address applications are told, when it differs from the one bound.
+    pub announced: str
+    /// Whether the bound address is offered as a candidate beside the announced one.
+    pub internal: bool
+    /// The transport or the server it belongs to, `NONE` for the other.
+    pub transport: u32
+    pub server: u32
+    /// Carries only RTCP, for plain transports without `rtcpMux`.
+    pub rtcp: bool
+    /// Peer of a TCP connection, with what it sent so far and what it could not take yet.
+    pub remote: Addr
+    pub inbox: std.bytes.Bytes
+    pub unsent: std.bytes.Bytes
+    pub opened: u64
+    /// Whether a peer proved it is behind this TCP connection.
+    pub known: bool
+}
+
+pub fn Socket.new(kind: u8, fd: i32, local: Addr) -> Socket {
+    Socket {
+        live: true, kind, fd, local, announced: "", internal: false, transport: NONE, server: NONE, rtcp: false,
+        remote: Addr.none(), inbox: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), opened: 0, known: false,
+    }
+}
+
+pub struct Router {
+    pub live: bool
+    pub id: str
+    pub transports: Vec<u32>
+    pub observers: Vec<u32>
+}
+
+@derive(Copy)
+pub struct Missing {
+    pub seq: u64
+    pub sent_us: u64
+    pub tries: u32
+}
+
+/// One incoming RTP stream: an encoding of a producer.
+pub struct Stream {
+    pub ssrc: u32
+    pub rtx_ssrc: u32
+    pub mapped_ssrc: u32
+    pub rid: Vec<u8>
+    /// Set by the first packet.
+    pub started: bool
+    pub pt: u8
+    pub log: Log
+    pub window: Window
+    pub rtx_window: Window
+    pub missing: Vec<Missing>
+    pub first: u64
+    pub packets: u64
+    pub meter: Meter
+    pub jitter: u64
+    pub transit: u64
+    pub last_us: u64
+    pub prior_expected: u64
+    pub prior_packets: u64
+    pub lost: u64
+    pub fraction: u8
+    pub sr_ntp: u64
+    pub sr_rtp: u32
+    pub sr_at: u64
+    /// When a key frame was last asked for, and when to ask again; 0 for never.
+    pub asked_us: u64
+    pub ask_at: u64
+    /// Requests since the last key frame.
+    pub unanswered: u64
+    pub score: u8
+    pub repaired: u64
+    prior_repaired: u64
+    pub nacks: u64
+    pub nacked: u64
+    pub plis: u64
+    pub firs: u64
+    pub discarded: u64
+    pub rtx_discarded: u64
+}
+
+pub fn Stream.new(ssrc: u32, rtx_ssrc: u32, mapped_ssrc: u32) -> Stream {
+    Stream {
+        ssrc, rtx_ssrc, mapped_ssrc, rid: [], started: false, pt: 0, log: Log.new(), window: Window.new(),
+        rtx_window: Window.new(), missing: [], first: 0, packets: 0, meter: Meter.new(), jitter: 0, transit: 0,
+        last_us: 0, prior_expected: 0, prior_packets: 0, lost: 0, fraction: 0, sr_ntp: 0, sr_rtp: 0, sr_at: 0,
+        asked_us: 0, ask_at: 0, unanswered: 0, score: 0, repaired: 0, prior_repaired: 0, nacks: 0, nacked: 0, plis: 0, firs: 0, discarded: 0,
+        rtx_discarded: 0,
+    }
+}
+
+pub struct Producer {
+    pub live: bool
+    pub id: str
+    pub transport: u32
+    pub router: u32
+    pub kind: u8
+    pub shape: u8
+    pub paused: bool
+    pub params: Params
+    /// The request that made it, kept for dumps.
+    pub request: Vec<u8>
+    pub streams: Vec<Stream>
+    /// What each stream's packets mean to consumers, beside `streams`.
+    pub feeds: Vec<Feed>
+    /// `(stream, sequence number)` of what arrived in the current batch, in arrival order.
+    pub fresh: Vec<(u32, u64)>
+    pub consumers: Vec<u32>
+    pub observers: Vec<u32>
+    /// Consumer payload type by producer payload type; 255 drops the packet.
+    pub pts: Vec<u8>
+    /// Primary payload type by RTX payload type; 255 when it is not RTX.
+    pub rtx_pts: Vec<u8>
+    /// Least time between two requests for a key frame.
+    pub key_frame_gap: u64
+    /// Whether to number its packets for debugging.
+    pub tagged: bool
+    pub traces: u8
+    pub orientation: u8
+}
+
+/// How many repeated packets an outgoing stream remembers.
+const REPEATS: u64 = 256
+/// Stands for the time of one that has yet to go out.
+const REPEAT_WAITS: u64 = std.u64.MAX
+/// The round trip to assume before a receiver's first report.
+const RTT_GUESS_US: u64 = 100_000
+
+/// Whether anything of it has arrived.
+pub fn Producer.is_started(p: Producer) -> bool { p.streams.any({ s => s.started }) }
+
+/// One outgoing RTP stream of a consumer.
+pub struct Out {
+    pub ssrc: u32
+    pub rtx_ssrc: u32
+    /// Which packets go out, and as what.
+    pub sel: Selector
+    pub rtx_seq: u64
+    pub packets: u64
+    /// Bytes of payload, for sender reports.
+    pub octets: u64
+    pub meter: Meter
+    pub resent: u64
+    pub score: u8
+    /// From the receiver's last report.
+    pub fraction: u8
+    pub lost: u32
+    pub jitter: u32
+    pub rtt_us: u64
+    pub nacks: u64
+    pub nacked: u64
+    pub plis: u64
+    pub firs: u64
+    /// As of the receiver's last report: the highest number it had, and how many numbers up to then
+    /// were never sent because the packets did not reach us.
+    reported: u32
+    unsent: u64
+    /// `(number, time)` of what was sent again lately, at the number's remainder.
+    repeated: Vec<(u64, u64)>
+}
+
+/// The number before a stream's first. Below 2^15, so a receiver can assume a rollover counter of 0.
+pub fn first_seq(ssrc: u32) -> u64 { (ssrc & 0x3fff).to_u64() + 1 }
+
+pub fn Out.new(ssrc: u32, rtx_ssrc: u32, move sel: Selector) -> Out {
+    Out {
+        ssrc, rtx_ssrc, sel, rtx_seq: first_seq(rtx_ssrc), packets: 0, octets: 0, meter: Meter.new(), resent: 0, score: 10, fraction: 0,
+        lost: 0, jitter: 0, rtt_us: 0, nacks: 0, nacked: 0, plis: 0, firs: 0, reported: first_seq(ssrc).to_u32(), unsent: 0, repeated: [],
+    }
+}
+
+/// Takes what is lost before it gets here out of a receiver's report. That is the publisher's
+/// network, and must not make this receiver's look bad. Returns the fraction lost and sets `lost`.
+pub fn Out.own_loss(mut o: Out, fraction: u8, total: u32, top: u32) -> u8 {
+    let unsent = (o.sel.top_out - first_seq(o.ssrc)).saturating_sub(o.packets)
+    let fresh = unsent.saturating_sub(o.unsent)
+    let expected = top.wrapping_sub(o.reported).to_u64()
+    o.unsent = unsent
+    o.reported = top
+    // The total is a signed number of 24 bits, below zero when packets arrive twice.
+    o.lost = if total > 0x7f_ffff { 0 } else { total.to_u64().saturating_sub(unsent).to_u32() }
+    // A receiver that starts over sends nonsense once.
+    if fresh == 0 || expected == 0 || expected > 1 << 20 { return fraction }
+    let lost = (fraction.to_u64() * expected / 256).saturating_sub(fresh)
+    (lost * 256 / expected).to_u8()
+}
+
+/// Whether to send a packet again now. While it waits for its turn or may still be on its way,
+/// another request for it says nothing.
+fn Out.may_repeat(mut o: Out, out: u64, now: u64) -> bool {
+    if o.repeated.is_empty() { o.repeated = Vec.filled(REPEATS, (0u64, 0u64)) }
+    let was = o.repeated[out % REPEATS]
+    was.0 != out || (was.1 != REPEAT_WAITS && now >= was.1 + if o.rtt_us == 0 { RTT_GUESS_US } else { o.rtt_us })
+}
+
+fn Out.note_repeat(mut o: Out, out: u64, at: u64) { o.repeated[out % REPEATS] = (out, at) }
+
+fn Out.forget_repeat(mut o: Out, out: u64) { o.repeated[out % REPEATS] = (0, 0) }
+
+pub struct Consumer {
+    pub live: bool
+    pub id: str
+    pub producer: u32
+    pub transport: u32
+    pub kind: u8
+    pub shape: u8
+    pub paused: bool
+    pub priority: u8
+    /// `(payload type, its RTX payload type)`; 255 for no RTX.
+    pub codecs: Vec<(u8, u8)>
+    pub mid: Vec<u8>
+    pub mid_id: u8
+    pub cname: Vec<u8>
+    pub request: Vec<u8>
+    /// Ids of the extensions stamped at every send, 0 when not wanted.
+    pub time_id: u8
+    pub twcc_id: u8
+    /// Whether its receiver may ask for packets again.
+    pub repeats: bool
+    pub climb: Climb = Climb {}
+    pub outs: Vec<Out>
+    pub traces: u8
+}
+
+/// Whether it chooses among layers.
+pub fn Consumer.is_layered(c: Consumer) -> bool { c.shape == TYPE_SIMULCAST || c.shape == TYPE_SVC }
+
+/// Notes that it goes to spatial layer `next`, of layers up to `top` that are being sent, because
+/// of the bandwidth there is.
+pub fn Consumer.move_to(mut c: Consumer, next: u8, top: u8, now: u64) {
+    let on = (c.outs[0].sel.layers() ?? (0u8, 0u8)).0
+    let aimed = (c.outs[0].sel.target() ?? (0u8, 0u8)).0
+    if next < on && on <= top {
+        c.climb.fell(now)
+    } else if next > on && next != aimed {
+        c.climb.rose(now)
+    }
+}
+
+/// The producer stream it is on, or would be.
+pub fn Consumer.source(c: Consumer) -> u64 {
+    if c.shape != TYPE_SIMULCAST { return 0 }
+    if c.outs[0].sel.layers() is .Some(l) { l.0.to_u64() } else { 0 }
+}
+
+pub struct DataProducer {
+    pub live: bool
+    pub id: str
+    pub transport: u32
+    pub router: u32
+    pub direct: bool
+    pub params: StreamParams
+    pub label: str
+    pub protocol: str
+    pub paused: bool
+    pub consumers: Vec<u32>
+    pub messages: u64
+    pub bytes: u64
+    /// The browser closed its data channel, and we have answered that.
+    pub ended: bool = false
+}
+
+pub struct DataConsumer {
+    pub live: bool
+    pub id: str
+    pub producer: u32
+    pub transport: u32
+    pub direct: bool
+    pub params: StreamParams
+    pub label: str
+    pub protocol: str
+    pub paused: bool
+    pub subchannels: Vec<u16>
+    pub low_threshold: u32
+    pub messages: u64
+    pub bytes: u64
+    /// The browser closed its data channel, and we have answered that.
+    pub ended: bool = false
+}
+
+/// How messages of one data channel are delivered. `-1` means unset.
+@derive(Copy)
+pub struct StreamParams {
+    pub stream: u16
+    pub ordered: bool
+    pub lifetime: i32
+    pub retransmits: i32
+}
+
+/// What a transport was asked to allow.
+@derive(Copy)
+pub struct Limits {
+    pub bwe: bool
+    pub initial_out: Option<u64>
+    pub max_in: Option<u64>
+    pub max_out: Option<u64>
+    pub min_out: Option<u64>
+    pub max_send_message: u32
+    pub max_receive_message: u32
+}
+
+/// What was asked of a transport's SCTP association.
+@derive(Copy)
+pub struct SctpParams {
+    pub send_buffer: u32
+    pub per_stream: u32
+    pub window: u32
+    pub low_threshold: u32
+    pub zero_checksum: u32
+    pub data_channel: bool
+}
+
+pub const TRANSPORT_WEBRTC: u8 = 0
+pub const TRANSPORT_PLAIN: u8 = 1
+pub const TRANSPORT_PIPE: u8 = 2
+pub const TRANSPORT_DIRECT: u8 = 3
+
+/// Where packets with one SSRC go.
+@derive(Copy)
+pub struct Route {
+    pub ssrc: u32
+    pub producer: u32
+    pub stream: u16
+    pub rtx: bool
+}
+
+pub struct Transport {
+    pub live: bool
+    pub kind: u8
+    pub id: str
+    pub router: u32
+    pub sockets: Vec<u32>
+    /// Where media goes: a UDP socket and address, or a TCP connection.
+    pub fd: i32
+    pub remote: Addr
+    pub stream: u32
+    /// The socket or connection behind `fd`.
+    pub path: u32
+    pub rtcp_fd: i32
+    pub remote_rtcp: Addr
+    /// Where its ICE and DTLS are, `NONE` unless it is a WebRTC transport.
+    pub rtc: u32
+    pub mux: bool
+    pub comedia: bool
+    /// Whether the application has called connect(). A comedia transport may know its peer before.
+    pub connected: bool
+    pub rtx: bool
+    pub srtp: bool
+    pub suite: u8
+    pub master: Vec<u8>
+    pub tx_key: Option<Box<Srtp>>
+    pub rx_key: Option<Box<Srtp>>
+    pub rtcp_out: u32
+    /// Replay windows of what the peer reports, by the SSRC it reports under.
+    rtcp_windows: Vec<(u32, Window)>
+    pub producers: Vec<u32>
+    pub consumers: Vec<u32>
+    pub data_producers: Vec<u32>
+    pub data_consumers: Vec<u32>
+    /// Sorted by SSRC, so routing a packet is a short binary search.
+    pub routes: Vec<Route>
+    pub outs: Vec<Route>
+    /// SSRCs of closed consumers. Their numbers begin at the same place, so with SRTP a second
+    /// stream under one of them would encrypt other packets with the same nonces.
+    pub spent: Vec<u32>
+    /// Producers reached by MID or RID until their SSRCs are known.
+    pub mids: Vec<(str, u32)>
+    pub rids: Vec<(str, u32)>
+    /// Extension URI plus one, by id.
+    pub exts: Vec<u8>
+    pub received: Meter
+    pub sent: Meter
+    pub rtp_received: Meter
+    pub rtp_sent: Meter
+    pub rtx_received: Meter
+    pub rtx_sent: Meter
+    pub probe_sent: Meter
+    pub rejected: u64
+    pub limits: Limits
+    pub sctp_params: Option<SctpParams>
+    /// Its association, or nothing when SCTP is off.
+    pub sctp: Vec<Sctp>
+    pub sctp_state: u8
+    /// Packets can leave, so the association may start once there is something to carry.
+    pub sctp_ready: bool
+    /// Streams agreed on, outbound and inbound.
+    pub sctp_streams: (u16, u16)
+    /// Data channels we have closed and the browser has not yet: streams reset in one direction.
+    pub half_closed: Vec<u16>
+    /// Whether it is among the associations to flush.
+    pub stirred: bool
+    /// Data producers and data consumers by stream number, which takes the place of the SSRC.
+    pub data_in: Vec<Route>
+    pub data_out: Vec<Route>
+    pub traces: u8
+    /// The estimate of what it can be sent, once it has video whose receiver helps to make one, and
+    /// what went out for it: the last transport-wide number and the last number of the padding stream.
+    pub bwe: Vec<Bwe>
+    /// The estimate last traced.
+    pub traced: u64
+    numbered: u16
+    padded: u64
+    /// When to divide the bitrate anew.
+    share_at: u64
+    pacer: Pacer
+    pub rtt_us: u64
+    /// A receiver's clock that is to be answered: its SSRC, the middle of its NTP time, and when it came.
+    peer_clock: (u32, u32, u64)
+    /// Reports on what arrives, of either kind, and an SSRC to put in them.
+    arrivals: Vec<Arrivals>
+    pub inflow: Vec<Inflow>
+    timed: bool
+    heard: u32
+    /// Consumers owed packets of the current batch.
+    pending: Vec<u32>
+    /// When its timers next have something to do.
+    due: u64
+    pub next_rtcp: u64
+    /// When ICE or DTLS next has something to do.
+    pub link_due: u64
+}
+
+pub fn Transport.new(kind: u8, move id: str, router: u32, limits: Limits) -> Transport {
+    Transport {
+        live: true, kind, id, router, sockets: [], fd: -1, remote: Addr.none(), stream: NONE, path: NONE, rtc: NONE, rtcp_fd: -1, remote_rtcp: Addr.none(),
+        mux: true, comedia: false, connected: false, rtx: false, srtp: false, suite: 0, master: [], tx_key: .None, rx_key: .None, rtcp_out: 0,
+        rtcp_windows: [], producers: [], consumers: [], data_producers: [], data_consumers: [], routes: [],
+        outs: [], spent: [], mids: [], rids: [], exts: [], received: Meter.new(), sent: Meter.new(), rtp_received: Meter.new(),
+        rtp_sent: Meter.new(), rtx_received: Meter.new(), rtx_sent: Meter.new(), probe_sent: Meter.new(), rejected: 0, limits,
+        sctp_params: .None, sctp: [], sctp_state: 0, sctp_ready: false, sctp_streams: (0, 0), half_closed: [], stirred: false, data_in: [], data_out: [], traces: 0, bwe: [], traced: 0, numbered: 0, padded: 0,
+        share_at: std.u64.MAX, pacer: Pacer.new(), rtt_us: 0, peer_clock: (0, 0, 0), arrivals: [], inflow: [], timed: false, heard: 0, pending: [], due: std.u64.MAX, next_rtcp: 0, link_due: std.u64.MAX,
+    }
+}
+
+/// Index of the route for `ssrc`, or of where it would go.
+@inline
+priv fn route_at(routes: [Route], ssrc: u32) -> u64 {
+    let low: u64 = 0
+    let high = routes.len
+    while low < high {
+        let mid = (low + high) / 2
+        if routes[mid].ssrc < ssrc { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+@inline
+pub fn find_route(routes: [Route], ssrc: u32) -> Option<Route> {
+    let at = route_at(routes, ssrc)
+    if at < routes.len && routes[at].ssrc == ssrc { .Some(routes[at]) } else { .None }
+}
+
+/// Adds a route unless the SSRC is taken.
+pub fn add_route(mut routes: Vec<Route>, r: Route) -> bool {
+    let at = route_at(routes, r.ssrc)
+    if at < routes.len() && routes[at].ssrc == r.ssrc { return false }
+    let _ = try routes.insert(at, r)
+    true
+}
+
+/// Something the application must hear about. Numbers are slots in the engine's tables, and states
+/// are mediasoup's enum values.
+pub enum Event {
+    Tuple(u32)
+    RtcpTuple(u32)
+    IceTuple(u32)
+    IceState(u32, u8)
+    DtlsState(u32, u8)
+    SctpState(u32, u8)
+    SctpStreams(u32)
+    ProducerScore(u32)
+    ConsumerScore(u32)
+    Orientation(u32)
+    LayersChanged(u32)
+    /// To each consumer when its producer pauses, resumes or closes. A closed consumer has only its id.
+    ProducerPaused(u32, bool)
+    ProducerClosed(str)
+    DataProducerPaused(u32, bool)
+    DataProducerClosed(str)
+    Rtp { consumer: u32, data: Vec<u8> }
+    Rtcp { transport: u32, data: Vec<u8> }
+    Message { consumer: u32, ppid: u32, data: Vec<u8> }
+    BufferedLow { consumer: u32, amount: u32 }
+    BufferFull(u32)
+    Dominant { observer: u32, producer: u32 }
+    Silence(u32)
+    Volumes { observer: u32, levels: Vec<(u32, i32)> }
+    Traced(Trace)
+    /// For the worker's log, if its level and tags let it through.
+    Log { level: u8, tag: str, text: str }
+}
+
+/// Where a transport's packets go.
+@derive(Copy)
+pub struct Dest {
+    pub fd: i32
+    pub to: Addr
+    pub stream: u32
+    /// Tells runs of different transports apart, plus one.
+    pub owner: u32
+}
+
+pub struct Engine {
+    pub routers: Vec<Router>
+    pub servers: Vec<Server>
+    pub sockets: Vec<Socket>
+    pub transports: Vec<Transport>
+    pub producers: Vec<Producer>
+    pub consumers: Vec<Consumer>
+    pub data_producers: Vec<DataProducer>
+    pub data_consumers: Vec<DataConsumer>
+    pub observers: Vec<Observer>
+    /// Producers with packets in the current batch, and the transports they are owed to.
+    touched: Vec<u32>
+    dirty: Vec<u32>
+    plain: std.bytes.Bytes
+    ext: std.bytes.Bytes
+    /// The dependency descriptor consumers will be sent.
+    descriptor: std.bytes.Bytes
+    rtcp: std.bytes.Bytes
+    sealed: std.bytes.Bytes
+    /// Deadlines, soonest first. An entry counts only while its transport's `due` still equals it.
+    timers: std.BinaryHeap<std.Reverse<(u64, u32)>>
+    /// Transports whose ICE or DTLS timers ran out, which [[Control.tick]] deals with.
+    pub links: Vec<u32>
+    pub channels: Channels
+    shares: Shares
+    pub events: Vec<Event>
+    /// When the datagram being handled reached this machine, or 0 for just now. A busy worker reads
+    /// late, and publishers must not take that for a slow network.
+    pub arrived: u64
+    /// Unix time minus the engine's clock, in microseconds.
+    pub epoch: u64
+    /// The last number given to a packet of a producer that wants them.
+    pub tag: u32
+}

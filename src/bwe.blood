@@ -1,0 +1,1031 @@
+/// How much a transport can send, and how much a browser can send us.
+///
+/// The usual estimator (draft-ietf-rmcat-gcc-02) watches the trend of the delay between groups of
+/// packets. Our packets leave in bursts, and the varying size of the bursts swamps that trend. So
+/// we use the delay itself: the smallest one-way delay in the last 100 ms, above the smallest ever
+/// seen, is the queue that never emptied. A burst queueing behind itself does not count, because
+/// its first packet does not wait.
+///
+/// The link, the browser and we ourselves may also stand still for a moment. That delays packets
+/// just like a narrow link, but what was held up then comes out at once. So nothing is concluded
+/// from packets that have not arrived, only from how fast they arrive while a queue stands.
+///
+/// Neither delay nor loss is always our doing, so each has a baseline. Whether it is ours is
+/// settled by experiment: slow down twice, and what did not improve becomes the baseline.
+///
+/// Times are ticks of 250 µs modulo 2^32, as feedback carries them. Only differences are used.
+namespace soup
+
+const BWE_SECOND: u64 = 4_000
+/// How long each look at the queue lasts.
+const BWE_WINDOW: i32 = 400
+/// A queue of 25 ms that never empties is congestion.
+const BWE_LATE: i64 = 100
+/// After congestion the estimate falls far enough to empty the queue in about this long.
+const BWE_DRAIN: i64 = 1_600
+/// The cubic's growth: `t` ticks past its flat part the rate is up by `t^3` over this. That makes
+/// 360 kbit/s in 3 s, alike for every flow, which is what lets flows on one link even out.
+const BWE_CUBIC: i64 = 4_800_000
+/// No path is taken to be worse than this, or better than that.
+const BWE_LEAST: u64 = 30_000
+const BWE_MOST: u64 = 100_000_000_000
+/// Stands for the queue until the first window after a cut.
+const BWE_UNKNOWN: i64 = 1 << 40
+/// A queue of 100 ms that grows is acted on without waiting for two windows.
+const BWE_STUCK: i64 = 400
+/// How far apart the marks are by which we tell what gets through, in ticks and bytes. A few
+/// packets that share a queue with others arrive too irregularly to tell anything.
+const BWE_MARK: i32 = 400
+const BWE_MARK_BYTES: u32 = 4_800
+/// Nothing for 50 ms while packets were waiting: either the link is that slow or it stood still.
+const BWE_PAUSE: i32 = 200
+/// 1,800 bytes, in bits times ticks a second.
+const BWE_PACKETS: u64 = 57_600_000
+const BWE_SLOTS: u64 = 32
+/// A quarter of a second, in such slots.
+const BWE_LATELY: u64 = 15
+/// How far back `usual_got` reaches.
+const BWE_USUAL: u64 = 3_200
+
+/// The rate of a flow over the last half second. It is fed running totals and not sizes, so
+/// packets whose feedback was lost still count once a later one is reported.
+struct BweRate {
+    /// The total when each slot of 16 ms began.
+    marks: [u32; 32]
+    total: u32
+    newest: u32
+    oldest: u32
+    started: bool
+}
+
+priv fn BweRate.new() -> BweRate { BweRate { marks: [0; 32], total: 0, newest: 0, oldest: 0, started: false } }
+
+/// Notes that by `tick`, `total` bytes modulo 2^32 had passed.
+@inline
+priv fn BweRate.reach(mut r: BweRate, tick: u32, total: u32) {
+    if (tick ^ r.newest) >> 6 != 0 || !r.started {
+        r.advance(tick, total)
+    } else if tick.wrapping_sub(r.newest).to_i32() > 0 {
+        r.newest = tick
+    }
+    if total.wrapping_sub(r.total).to_i32() > 0 { r.total = total }
+}
+
+priv fn BweRate.advance(mut r: BweRate, tick: u32, total: u32) {
+    let steps = ((tick >> 6).wrapping_sub(r.newest >> 6) & 0x3ff_ffff).to_u64()
+    let back = tick.wrapping_sub(r.newest).to_i32()
+    // A packet overtaken on the way changes nothing.
+    if r.started && back < 0 && back > -20_000 { return }
+    let more = total.wrapping_sub(r.total)
+    if !r.started || steps >= BWE_SLOTS || more > 0x7fff_ffff {
+        r.marks = [total; 32]
+        r.oldest = tick
+        r.started = true
+    } else {
+        // Spread evenly over the slots passed, since nothing says when it came.
+        for i in 1..steps + 1 {
+            r.marks[((r.newest >> 6).to_u64() + i) & 31] = r.total.wrapping_add((more.to_u64() * (i - 1) / steps).to_u32())
+        }
+        if tick.wrapping_sub(r.oldest) > 4_096 { r.oldest = tick.wrapping_sub(4_096) }
+    }
+    r.newest = tick
+}
+
+/// Bits per second over the last `slots` full slots, at most 31, and the one being filled.
+priv fn BweRate.bps(r: BweRate, slots: u64) -> u64 {
+    let from_ = ((r.newest >> 6).to_u64() + BWE_SLOTS - slots) & 31
+    let span = slots * 64 + (r.newest & 63).to_u64() + 1
+    let age = r.newest.wrapping_sub(r.oldest).to_u64() + 1
+    if age < span { span = std.num.max(age, 200) }
+    r.total.wrapping_sub(r.marks[from_]).to_u64() * 8 * BWE_SECOND / span
+}
+
+/// A moment on the clock of `BweLink.got`, the bytes through by then, and the queue at the time.
+@derive(Copy)
+struct BweMark {
+    tick: u32 = 0
+    total: u32 = 0
+    delay: i64 = 0
+}
+
+/// The part both directions share: it watches packets arrive and sets a rate.
+struct BweLink {
+    /// Its clock stops while the link or the receiver stands still, see `pause`.
+    got: BweRate
+    stopped: u32
+    /// The newest packet's arrival, and the queue it met.
+    at: u32
+    delay: i64
+    /// A gap that may have been a pause: its length, zero for none, when it ended, and the total
+    /// with the packet that ended it.
+    gap: u32
+    gap_at: u32
+    gap_total: u32
+    /// While there is a queue, set every 100 ms, so that the one before is at least that old. When
+    /// there is none, nothing can be said about the link, and both are moved along.
+    mark: BweMark
+    mark_before: BweMark
+    /// The rate at which the link delivered while this queue stood. Zero as long as nobody can say,
+    /// which is also when we send too little to fill it.
+    through: u64
+    /// A queue up to this is none. Half of `limit`.
+    calm: i64
+    /// What got through of what was sent in a second or so, by the sender's clock, which does not
+    /// care how unevenly it arrived.
+    usual_got: u64
+    /// Clock offset between the two ends, so that delays start near zero.
+    origin: u32
+    started: bool
+    floor: i64
+    windows: u64
+    /// The window being filled: when it began, and the smallest delay in it.
+    window: u32
+    window_total: u32
+    low: i64
+    /// The standing queue in the last window and in the one before.
+    queue: i64
+    queue_before: i64
+    /// Packets sent before this say nothing about the current rate.
+    since: u32
+    rate: u64
+    /// What the link delivered when it was last full, and how long ago in ticks. Zero until known.
+    full: u64
+    full_age: i64
+    /// The age at which the rate is meant to be back at `full`.
+    full_again: i64
+    /// How often we slowed down since the queue was last gone, and the rate before that.
+    cuts: u64
+    rate_before: u64
+    /// The rate before the last cut, the queue it was for until that is gone, and the moment.
+    rate_last: u64
+    cut_queue: i64
+    cut_mark: BweMark
+    /// Counts cuts in a row that did nothing for the queue, by how much each says. Four is enough.
+    vain: u64
+    /// What got through when a queue last stood, zero if none ever did. Loss alone does not count.
+    narrow: u64
+    /// Windows spent waiting for a queue too short to act on.
+    held: u64
+    /// Extra queue to put up with, after finding that another flow keeps one.
+    slack: i64
+    least: u64
+    most: u64
+}
+
+priv fn BweLink.new(rate: u64) -> BweLink {
+    BweLink {
+        got: BweRate.new(), stopped: 0, at: 0, delay: 0, gap: 0, gap_at: 0, gap_total: 0, mark: BweMark {}, mark_before: BweMark {},
+        through: 0, calm: BWE_LATE / 2, usual_got: 0, origin: 0, started: false, floor: 0, windows: 0, window: 0, window_total: 0,
+        low: std.i64.MAX, queue: 0, queue_before: 0, since: 0, rate, full: 0, full_age: 0, full_again: 0, cuts: 0, rate_before: 0,
+        rate_last: 0, cut_queue: 0, cut_mark: BweMark {}, vain: 0, narrow: 0, held: 0, slack: 0, least: BWE_LEAST, most: BWE_MOST,
+    }
+}
+
+priv fn BweLink.set_rate(mut l: BweLink, bps: u64) { l.rate = std.num.min(std.num.max(bps, l.least), l.most) }
+
+/// Notes a delivered packet, and how many bytes the link has delivered with it, modulo 2^32.
+/// Returns whether that completed a window.
+@inline
+priv fn BweLink.packet(mut l: BweLink, sent: u32, arrived: u32, total: u32) -> bool {
+    if !l.started {
+        l.started = true
+        l.origin = arrived.wrapping_sub(sent)
+        l.since = sent
+        l.at = arrived
+    }
+    let delay = arrived.wrapping_sub(sent).wrapping_sub(l.origin).to_i32().to_i64()
+    if delay < l.floor { l.floor = delay }
+    l.delay = delay - l.floor
+    let step = arrived.wrapping_sub(l.at).to_i32()
+    if step >= BWE_PAUSE || l.gap > 0 { l.pause(step, arrived, total) }
+    if step > 0 { l.at = arrived }
+    // A packet sent after the one before it arrived finds the queue empty, whatever delays it.
+    if l.gap == 0 { l.pass(arrived.wrapping_sub(l.stopped), total, step.to_i64() > l.delay) }
+    if sent.wrapping_sub(l.since).to_i32() < 0 { return false }
+    let closed = l.low != std.i64.MAX && sent.wrapping_sub(l.window).to_i32() >= BWE_WINDOW
+    if closed { l.close(sent, total) }
+    if l.low == std.i64.MAX {
+        l.window = sent
+        l.window_total = total
+    }
+    if delay < l.low { l.low = delay }
+    closed
+}
+
+priv fn BweLink.here(l: BweLink) -> BweMark { BweMark { tick: l.got.newest, total: l.got.total, delay: l.delay } }
+
+/// Says that nothing seen so far tells how fast the link is.
+priv fn BweLink.forget(mut l: BweLink) {
+    l.mark = l.here()
+    l.mark_before = l.mark
+    l.through = 0
+}
+
+/// Counts bytes that got through by `tick`, on the clock that skips pauses. `idle` says that the
+/// link had nothing to do before this packet.
+@inline
+priv fn BweLink.pass(mut l: BweLink, tick: u32, total: u32, idle: bool) {
+    l.got.reach(tick, total)
+    if idle || l.delay <= l.calm {
+        if l.cut_queue > 0 { l.recover() }
+        l.forget()
+    } else if tick.wrapping_sub(l.mark.tick).to_i32() >= BWE_MARK && total.wrapping_sub(l.mark.total) >= BWE_MARK_BYTES {
+        let _ = l.weigh()
+        l.mark_before = l.mark
+        l.mark = l.here()
+    }
+}
+
+/// Tells a pause from a slow link when packets had to wait and none came for a while. After a
+/// pause, what was held up comes out at once. A slow link needs as long again for as much again.
+/// Until that is known the gap counts as nothing, because half of a backlog looks like a slow link.
+@cold
+priv fn BweLink.pause(mut l: BweLink, step: i32, arrived: u32, total: u32) {
+    if l.gap > 0 {
+        if total.wrapping_sub(l.gap_total).to_i32() >= l.gap_total.wrapping_sub(l.got.total).to_i32() {
+            l.stopped = l.stopped.wrapping_add(l.gap)
+            l.gap = 0
+            l.forget()
+        } else if arrived.wrapping_sub(l.gap_at) > l.gap / 4 {
+            l.gap = 0
+        }
+    }
+    if step >= BWE_PAUSE && 2 * l.delay > step.to_i64() {
+        l.gap = step.to_u32()
+        l.gap_at = arrived
+        l.gap_total = total
+    }
+}
+
+/// What the link was seen to carry lately. It can do at least that.
+priv fn BweLink.carried(l: BweLink) -> u64 { if l.through > 0 { l.through } else { l.got.bps(BWE_LATELY) } }
+
+/// Sets `through` to the rate since the older mark. Returns whether the queue grew a lot since.
+priv fn BweLink.weigh(mut l: BweLink) -> bool {
+    let span = l.got.newest.wrapping_sub(l.mark_before.tick).to_i32().to_i64()
+    let bytes = l.got.total.wrapping_sub(l.mark_before.total)
+    if span < BWE_MARK.to_i64() || bytes < BWE_MARK_BYTES { return false }
+    let bits = bytes.to_u64() * 8 * BWE_SECOND
+    let more = l.delay - l.mark_before.delay
+    let grew = more > span / 4
+    // They were sent in that much less time than they took to arrive. A trickle on top of someone
+    // else's queue tells nothing about the link.
+    let sent = bits / std.num.max(span - more, 1).to_u64()
+    l.through = if grew || sent >= l.rate / 2 { bits / span.to_u64() } else { 0 }
+    grew
+}
+
+/// Climbs back when the queue we made way for is gone. The link was busy all that time, so what it
+/// delivered since the cut is what it can do. If that is far more than it seemed, it was only slow
+/// for a moment, and we are back where we were. A few packets cannot say that, as they may have
+/// come in a bunch.
+@cold
+priv fn BweLink.recover(mut l: BweLink) {
+    l.cut_queue = 0
+    let span = l.got.newest.wrapping_sub(l.cut_mark.tick).to_i32()
+    let bytes = l.got.total.wrapping_sub(l.cut_mark.total)
+    let seen = if span < BWE_MARK || bytes < BWE_MARK_BYTES { 0 } else { bytes.to_u64() * 8 * BWE_SECOND / span.to_u64() }
+    let full = std.num.min(std.num.max(seen, l.full), std.num.max(l.rate_before, l.full))
+    let rate = std.num.min(std.num.max(seen, l.full) / 8 * 7, l.rate_before)
+    if rate > l.rate { l.set_rate(rate) }
+    l.narrow = full
+    l.climb_to(full)
+}
+
+/// Whether the packets coming out are still those from before the last cut.
+priv fn BweLink.is_making_room(l: BweLink) -> bool { l.queue == BWE_UNKNOWN && l.cut_queue > 0 }
+
+/// Whether the link has become much too narrow: the queue is long and grows, and less gets
+/// through than we want to send. That is known long before a window's packets are through.
+priv fn BweLink.is_narrow(mut l: BweLink) -> bool {
+    if l.delay <= std.num.max(BWE_STUCK, 2 * l.limit()) || l.gap > 0 || l.is_making_room() { return false }
+    l.weigh() && l.through < l.rate * 7 / 8
+}
+
+/// Corrects the last cut by the packets from before it, as long as those come out.
+priv fn BweLink.revise(mut l: BweLink) {
+    if !l.is_making_room() || l.gap > 0 { return }
+    let _ = l.weigh()
+    if l.through > 0 {
+        l.rate = l.rate_last
+        l.cut(l.through, bwe_keep(std.num.max(l.cut_queue, l.delay)))
+    }
+}
+
+/// Ends the window at a packet that belongs to the next.
+priv fn BweLink.close(mut l: BweLink, sent: u32, total: u32) {
+    let age = sent.wrapping_sub(l.window).to_u64()
+    l.queue_before = l.queue
+    l.queue = l.low - l.floor
+    l.low = std.i64.MAX
+    l.full_age += std.num.min(age, 2_000).to_i64()
+    l.windows += 1
+    l.calm = l.limit() / 2
+    // Weighing by time, because one window may have had to wait for the bytes that the next has.
+    let bits = std.num.min(total.wrapping_sub(l.window_total).to_u64(), 0x7fff_ffff) * 8 * BWE_SECOND
+    l.usual_got = (l.usual_got * BWE_USUAL + bits) / (BWE_USUAL + age)
+    // Clocks drift apart by up to 100 millionths, so the floor may rise that fast.
+    if l.windows % 24 == 0 {
+        l.floor += 1
+        l.slack -= l.slack / 8
+    }
+}
+
+/// The standing queue that counts as congestion. A slow link takes that long over a packet, and
+/// one we share with a flow that likes a queue will always have one.
+priv fn BweLink.limit(l: BweLink) -> i64 {
+    std.num.max(std.num.max(BWE_LATE, (BWE_PACKETS / l.rate).to_i64()), l.slack)
+}
+
+/// Whether a queue is standing that is not already on its way out.
+priv fn BweLink.is_late(l: BweLink) -> bool {
+    let limit = l.limit()
+    // A backlog that comes out all at once falls by as long as it took to send.
+    let least_fall = std.num.min(l.queue / 12, BWE_WINDOW.to_i64() * 3 / 4)
+    l.queue > limit && l.queue_before > limit / 2 && l.queue_before - l.queue < least_fall
+}
+
+/// Acts on the last window. `sent` is how fast packets leave us, in bits per second, or zero if
+/// nobody knows.
+priv fn BweLink.judge(mut l: BweLink, sent: u64) {
+    if l.is_late() {
+        if l.through == 0 && l.held < 10 {
+            // Nothing says yet that it is ours.
+            l.held += 1
+            return
+        }
+        // If what we send gets through and the queue is no shorter, it is not made of our packets. An
+        // application that cannot send less has to show that for longer, because it looks the same
+        // while a key frame or repeats are still on their way out.
+        let same = l.cuts > 0 && l.queue > l.cut_queue * 3 / 4
+        let slower = l.through > l.rate * 3 / 4 && l.through < l.rate * 5 / 4
+        let steady = l.through > sent * 7 / 8 && l.through < sent * 5 / 4
+        l.vain = if !same { 0 } else if slower { l.vain + 2 } else if steady { l.vain + 1 } else { 0 }
+        if l.through > 0 && l.vain < 4 {
+            l.cut_for_queue(l.queue)
+            return
+        }
+        l.floor += l.queue
+        l.slack = std.num.min(l.queue / 2, BWE_STUCK)
+        l.queue = 0
+        if l.vain >= 4 { l.forgive() }
+    }
+    if l.queue > l.limit() / 2 && l.held < 10 {
+        l.held += 1
+        return
+    }
+    if l.queue <= l.limit() / 2 { l.settle() }
+    l.grow()
+}
+
+/// Notes that the queue is gone.
+priv fn BweLink.settle(mut l: BweLink) {
+    l.queue = std.num.min(l.queue, l.limit() / 2)
+    l.held = 0
+    l.cuts = 0
+    l.vain = 0
+}
+
+/// The share of a full link, in 1/1024, that lets a queue empty in `BWE_DRAIN` or so.
+priv fn bwe_keep(queue: i64) -> i64 { std.num.max(960 - queue * 1024 / BWE_DRAIN, 512) }
+
+/// Makes room for a queue of `queue` ticks to empty.
+priv fn BweLink.cut_for_queue(mut l: BweLink, queue: i64) {
+    if l.cuts == 0 { l.rate_before = l.rate }
+    l.cuts += 1
+    l.rate_last = l.rate
+    l.cut_queue = queue
+    l.cut_mark = l.here()
+    l.held = 0
+    l.narrow = l.through
+    l.cut(l.through, bwe_keep(queue))
+}
+
+/// Falls to `keep`/1024 of `full`, the rate the link was seen to deliver.
+priv fn BweLink.cut(mut l: BweLink, full: u64, keep: i64) {
+    l.set_rate(std.num.min(l.rate, full * keep.to_u64() / 1024))
+    l.climb_to(full)
+}
+
+/// Climbs back to the rate from before the cuts, which turned out to be for nothing.
+priv fn BweLink.forgive(mut l: BweLink) {
+    l.cuts = 0
+    l.vain = 0
+    l.cut_queue = 0
+    l.narrow = 0
+    l.climb_to(l.rate_before)
+}
+
+/// Starts a new cubic from the present rate, flat around `full`.
+priv fn BweLink.climb_to(mut l: BweLink, full: u64) {
+    l.full = full
+    l.full_age = 0
+    let short = (full.saturating_sub(l.rate) * BWE_CUBIC.to_u64()).to_i64()
+    let low: i64 = 0
+    let high: i64 = 400_000
+    while low < high {
+        let mid = (low + high) / 2
+        if mid * mid * mid < short { low = mid + 1 } else { high = mid }
+    }
+    l.full_again = low
+}
+
+/// Makes the next windows count only packets sent from now on, whose first look sets the
+/// reference for whether the queue is falling.
+priv fn BweLink.restart(mut l: BweLink, tick: u32) {
+    l.since = tick
+    l.low = std.i64.MAX
+    l.queue = BWE_UNKNOWN
+}
+
+/// Climbs along a cubic (RFC 9438): quickly back towards `full`, slowly around it, and then
+/// faster and faster. Before `full` is known, it follows 1.5 times what gets through.
+priv fn BweLink.grow(mut l: BweLink) {
+    let got = l.got.bps(BWE_SLOTS - 2)
+    let cap = if l.full == 0 { got * 3 / 2 } else { l.usual_got * 5 / 4 }
+    if l.rate >= cap {
+        // The application is not using what it has, so there is nothing to learn.
+        l.full_age -= BWE_WINDOW.to_i64()
+        return
+    }
+    let next = cap
+    if l.full > 0 {
+        let t = std.num.min(l.full_age - l.full_again, 400_000)
+        next = std.num.max(l.full.to_i64() + t * t * t / BWE_CUBIC, 0).to_u64()
+    }
+    if next > l.rate { l.set_rate(std.num.min(next, cap)) }
+}
+
+@derive(Copy)
+struct BweSent {
+    tick: u32
+    /// Bytes sent up to and including this packet, modulo 2^32.
+    total: u32
+    size: u16
+    state: u8
+}
+
+/// Never sent, or already known to have arrived.
+const BWE_DONE: u8 = 0
+const BWE_FLYING: u8 = 1
+const BWE_MISSING: u8 = 2
+/// Counting starts here, so that looking back over the history never goes below zero.
+const BWE_FIRST: u64 = 0x1_0000
+const BWE_HISTORY_MIN: u64 = 512
+const BWE_HISTORY_MAX: u64 = 1 << 14
+/// How often, on average, a packet's entry may be looked up for being called missing.
+const BWE_LOOKS: u64 = 4
+
+/// A short run of traffic faster than the estimate, to see whether the link delivers it.
+struct BweProbe {
+    bps: u64
+    /// The estimate when it began.
+    base: u64
+    /// Bytes to send in all. Zero when there is no probe.
+    goal: u64
+    sending: bool
+    began: u64
+    first: u64
+    last: u64
+    sent: u64
+    got: u64
+    /// Its first burst shows when the clock starts, on both sides, and does not count as traffic.
+    head_tick: u32
+    head_sent: u64
+    head_got: u64
+    tail_tick: u32
+    head_at: u32
+    tail_at: u32
+}
+
+priv fn BweProbe.none() -> BweProbe {
+    BweProbe {
+        bps: 0, base: 0, goal: 0, sending: false, began: 0, first: 0, last: 0, sent: 0, got: 0, head_tick: 0, head_sent: 0,
+        head_got: 0, tail_tick: 0, head_at: 0, tail_at: 0,
+    }
+}
+
+const BWE_PROBE_US: u64 = 40_000
+const BWE_PROBE_STEP_US: u64 = 5_000
+const BWE_PROBE_BYTES: u64 = 3_600
+const BWE_PROBE_WAIT_US: u64 = 2_000_000
+const BWE_PUT_OFF_US: u64 = 200_000
+/// Half the wait after a failed first probe, doubling like the others.
+const BWE_GAP_FIRST_US: u64 = 250_000
+const BWE_GAP_MIN_US: u64 = 2_000_000
+const BWE_GAP_MAX_US: u64 = 16_000_000
+/// Without feedback for this long the path counts as broken.
+const BWE_SILENCE_US: u64 = 1_500_000
+/// Packets in one look at loss, and the fewest that can condemn the rate.
+const BWE_LOSS_PACKETS: u64 = 300
+const BWE_LOSS_FEWEST: u64 = 20
+
+/// The bandwidth towards one browser.
+pub struct Bwe {
+    link: BweLink
+    /// Packets by transport-wide number, for as long as feedback may still come.
+    history: Vec<BweSent>
+    next: u64
+    heard: bool
+    silent_since: u64
+    /// The estimate before it was lowered for silence, zero if it was not.
+    silent_rate: u64
+    out: BweRate
+    /// Bytes known to be lost, modulo 2^32.
+    dropped: u32
+    /// Packets with a known fate in this look, how many of them were lost, and the share in 1/1024
+    /// that is lost whatever we do.
+    known: u64
+    lost: u64
+    /// Packets looked up for being called missing, all told.
+    looked: u64
+    /// Packets that only the newest message called missing. After a stall a browser may take in
+    /// packets out of order, and then its next message has them after all.
+    doubted: u64
+    usual_loss: u64
+    loss_cuts: u64
+    /// What the browser allows, by REMB.
+    allowed: u64
+    /// When the next receiver report may lower the rate, and when one may raise it.
+    lower_at: u64
+    raise_at: u64
+    want: u64
+    probe: BweProbe
+    probe_at: u64
+    probe_gap: u64
+    /// When to call `tick` next.
+    pub due: u64
+}
+
+pub fn Bwe.new(initial: u64) -> Bwe {
+    Bwe {
+        link: BweLink.new(std.num.min(std.num.max(initial, BWE_LEAST), BWE_MOST)),
+        history: Vec.filled(BWE_HISTORY_MIN, BweSent { tick: 0, total: 0, size: 0, state: BWE_DONE }), next: BWE_FIRST, heard: false,
+        silent_since: 0, silent_rate: 0, out: BweRate.new(), dropped: 0, known: 0, lost: 0, looked: 0, doubted: 0, usual_loss: 0,
+        loss_cuts: 0, allowed: BWE_MOST, lower_at: 0, raise_at: 0, want: 0, probe: BweProbe.none(), probe_at: 0,
+        probe_gap: BWE_GAP_FIRST_US, due: std.u64.MAX,
+    }
+}
+
+/// Keeps the estimate within `[min, max]`. A `max` of zero means no limit.
+pub fn Bwe.set_limits(mut b: Bwe, min: u64, max: u64) {
+    b.link.least = std.num.min(std.num.max(min, BWE_LEAST), BWE_MOST)
+    b.link.most = std.num.max(if max == 0 { BWE_MOST } else { std.num.min(max, BWE_MOST) }, b.link.least)
+    b.link.set_rate(b.link.rate)
+}
+
+/// What may be sent now, in bits per second.
+pub fn Bwe.bitrate(b: Bwe) -> u64 { std.num.max(std.num.min(b.link.rate, b.allowed), b.link.least) }
+
+/// How fast video may leave without filling a queue, in bits per second: what the path carried when
+/// it was last full, or less while a queue is to empty. Zero as long as nobody knows.
+pub fn Bwe.pace(b: Bwe) -> u64 {
+    if !b.link.is_known() { return 0 }
+    if b.link.cut_queue > 0 { b.link.rate } else { std.num.max(b.link.narrow / 16 * 15, b.link.rate) }
+}
+
+/// Whether the link was seen to be full, and has not shown since that it can do clearly more.
+priv fn BweLink.is_known(l: BweLink) -> bool { l.rate < l.narrow / 4 * 5 }
+
+/// Sets what the application could use. While that is more than the estimate, `tick` probes.
+pub fn Bwe.wants(mut b: Bwe, bps: u64, now: u64) {
+    let most = std.num.min(bps, BWE_MOST)
+    if most == b.want { return }
+    b.want = most
+    b.reschedule(now)
+}
+
+@inline
+priv fn bwe_tick(now: u64) -> u32 { (now / TWCC_TICK_US).to_u32() }
+
+/// Notes a packet on its way out. Every packet with a transport-wide number counts, padding too,
+/// and packets handed to the kernel together should share one `now`.
+pub fn Bwe.sent(mut b: Bwe, seq16: u16, size: u64, now: u64) {
+    let seq = b.next + seq16.wrapping_sub(b.next.to_u16()).to_u64()
+    if seq != b.next { b.skip_to(seq) }
+    b.next = seq + 1
+    let tick = bwe_tick(now)
+    let slot = seq & (b.history.len() - 1)
+    let total = b.out.total.wrapping_add(size.to_u32())
+    b.history[slot] = BweSent { tick, total, size: size.to_u16(), state: BWE_FLYING }
+    b.out.reach(tick, total)
+    if b.silent_since == 0 && b.heard {
+        b.silent_since = now
+        b.reschedule(now)
+    }
+    if b.probe.sending { b.probe.note(seq, tick, size) }
+}
+
+/// Numbers were passed over, as they are before the first: nothing was sent under them.
+@cold
+priv fn Bwe.skip_to(mut b: Bwe, seq: u64) {
+    if seq - b.next < b.history.len() {
+        for s in b.next..seq { b.history[s & (b.history.len() - 1)].state = BWE_DONE }
+    } else {
+        for i in 0..b.history.len() { b.history[i].state = BWE_DONE }
+    }
+}
+
+priv fn BweProbe.note(mut p: BweProbe, seq: u64, tick: u32, size: u64) {
+    if p.sent == 0 {
+        p.first = seq
+        p.head_tick = tick
+    }
+    p.last = seq
+    p.sent += size
+    p.tail_tick = tick
+    if tick == p.head_tick { p.head_sent += size }
+}
+
+/// Takes one transport-wide feedback message, RTCP header included. Returns false if it is
+/// malformed. After several from one datagram, `bitrate` is good once the last is in.
+pub fn Bwe.feedback(mut b: Bwe, message: [u8], now: u64) -> bool {
+    let was_full = b.link.cut_queue > 0
+    let windows = b.link.windows
+    b.known += b.doubted
+    b.lost += b.doubted
+    b.doubted = 0
+    let ok = twcc_each(message) { fate =>
+        match fate {
+            .Missing { seq, n } => b.missing(seq, n)
+            .Arrived { seq, tick } => b.arrived(seq, tick, now)
+        }
+    }
+    if !ok { return false }
+    b.heard = true
+    b.silent_since = 0
+    if b.link.windows != windows && b.is_lossy() && !b.is_burst() {
+        b.cut_for_loss()
+        b.after_cut(now)
+    } else if b.link.is_narrow() {
+        b.link.cut_for_queue(b.link.delay)
+        b.after_cut(now)
+    } else {
+        b.link.revise()
+        // After a deep fall, see at once whether it was only for a moment.
+        if was_full && b.link.cut_queue == 0 && b.link.rate < b.link.rate_before * 3 / 4 { b.probe_at = now }
+    }
+    if b.silent_rate > 0 && b.link.delay <= b.link.limit() {
+        // It is over and there is no queue. What was lost meanwhile says nothing about now.
+        b.link.set_rate(std.num.max(b.link.rate, b.silent_rate))
+        b.after_cut(now)
+    }
+    if b.probe.goal > 0 && !b.probe.sending { b.weigh_probe(now) }
+    // Doubling when half full happens here so that `sent` never allocates.
+    b.make_room(now)
+    b.reschedule(now)
+    true
+}
+
+/// Takes the bitrate from a REMB message. It caps the estimate, and it is the estimate as long as
+/// the browser sends no transport-wide feedback and loses little.
+pub fn Bwe.remb(mut b: Bwe, bps: u64, now: u64) {
+    b.allowed = std.num.min(bps, BWE_MOST)
+    if !b.heard && b.loss_cuts == 0 { b.link.set_rate(b.allowed) }
+    b.reschedule(now)
+}
+
+/// Takes the fraction lost, in 1/256, from a receiver report, and the round trip in microseconds.
+/// Only matters for a browser that sends no transport-wide feedback.
+pub fn Bwe.report(mut b: Bwe, lost: u64, rtt: u64, now: u64) {
+    if b.heard { return }
+    let rate = b.link.rate
+    // Above 10% the loss is ours, below 2% there is room, and in between nobody can tell. Both
+    // the limits and the size of the cut are those of the draft.
+    if lost > 25 && now >= b.lower_at {
+        b.loss_cuts = 1
+        b.link.set_rate(b.bitrate() * (512 - std.num.min(lost, 256)) / 512)
+        b.lower_at = now + 1_000_000 + std.num.min(rtt, 1_000_000)
+        b.raise_at = b.lower_at
+    } else if lost < 6 && now >= b.raise_at {
+        let top = std.num.min(b.allowed, b.want * 9 / 8)
+        if rate < top { b.link.set_rate(std.num.min(rate + rate / 16, top)) }
+        if b.link.rate >= b.allowed { b.loss_cuts = 0 }
+        b.raise_at = now + 1_000_000
+    }
+}
+
+/// How far behind the next number `seq16` is.
+@inline
+priv fn Bwe.behind(b: Bwe, seq16: u16) -> u64 { b.next.to_u16().wrapping_sub(seq16).wrapping_sub(1).to_u64() + 1 }
+
+priv fn Bwe.missing(mut b: Bwe, seq16: u16, n: u64) {
+    let behind = b.behind(seq16)
+    let size = b.history.len()
+    let skip = if behind > size { behind - size } else { 0 }
+    // A few bytes can call everything missing, over and over. Each packet is looked at a few times.
+    b.looked = std.num.max(b.looked, BWE_LOOKS * b.next.saturating_sub(BWE_HISTORY_MAX))
+    let end = std.num.min(std.num.min(n, behind), skip + (BWE_LOOKS * b.next).saturating_sub(b.looked))
+    b.looked += end.saturating_sub(skip)
+    for i in skip..end {
+        let seq = b.next - behind + i
+        let e = b.history[seq & (size - 1)]
+        if e.state != BWE_FLYING { continue }
+        b.history[seq & (size - 1)].state = BWE_MISSING
+        b.dropped = b.dropped.wrapping_add(e.size.to_u32())
+        if b.counts_for_loss(seq, e.tick) { b.doubted += 1 }
+    }
+}
+
+/// Whether a packet's loss says something about the current rate. A probe is meant to overshoot.
+@inline
+priv fn Bwe.counts_for_loss(b: Bwe, seq: u64, tick: u32) -> bool {
+    tick.wrapping_sub(b.link.since).to_i32() >= 0 && !(b.probe.goal > 0 && seq >= b.probe.first && seq <= b.probe.last)
+}
+
+priv fn Bwe.arrived(mut b: Bwe, seq16: u16, at: u32, now: u64) {
+    let behind = b.behind(seq16)
+    if behind > b.history.len() { return }
+    let seq = b.next - behind
+    let slot = seq & (b.history.len() - 1)
+    let e = b.history[slot]
+    if e.state == BWE_DONE { return }
+    b.history[slot].state = BWE_DONE
+    if e.state == BWE_MISSING { b.dropped = b.dropped.wrapping_sub(e.size.to_u32()) }
+    if b.counts_for_loss(seq, e.tick) {
+        if e.state == BWE_FLYING { b.known += 1 } else if b.lost > 0 { b.lost -= 1 }
+    }
+    if b.probe.goal > 0 && seq >= b.probe.first && seq <= b.probe.last { b.probe.arrived(e, at) }
+    if b.link.packet(e.tick, at, e.total.wrapping_sub(b.dropped)) { b.judge(now) }
+}
+
+/// Bytes to send now to keep up. The first burst starts the clock and is on top of the goal.
+priv fn BweProbe.owes(p: BweProbe, now: u64) -> u64 {
+    let step = p.bps / 8 * BWE_PROBE_STEP_US / 1_000_000
+    if p.sent == 0 { return step }
+    let due = std.num.min(p.bps / 8 * now.saturating_sub(p.began) / 1_000_000, p.goal)
+    due.saturating_sub(p.sent - p.head_sent)
+}
+
+/// Whether enough has gone out, over long enough to time it.
+priv fn BweProbe.is_sent(p: BweProbe) -> bool {
+    p.sent - p.head_sent >= p.goal && p.tail_tick.wrapping_sub(p.head_tick) >= 60
+}
+
+priv fn BweProbe.arrived(mut p: BweProbe, e: BweSent, at: u32) {
+    p.got += e.size.to_u64()
+    p.tail_at = at
+    if e.tick == p.head_tick {
+        p.head_got += e.size.to_u64()
+        p.head_at = at
+    }
+}
+
+/// Acts on a finished window of packets.
+priv fn Bwe.judge(mut b: Bwe, now: u64) {
+    let was = b.link.cuts
+    b.link.judge(b.out.bps(BWE_SLOTS - 2))
+    if b.link.cuts > was { b.after_cut(now) }
+}
+
+/// Whether more is lost than usual, beyond what chance explains.
+priv fn Bwe.is_lossy(mut b: Bwe) -> bool {
+    if b.known < BWE_LOSS_FEWEST { return false }
+    let usual = b.known * b.usual_loss / 1024
+    // Below 2% above the usual is left alone.
+    let expected = usual + b.known / 50
+    if b.lost > expected {
+        let over = b.lost - expected
+        // Three standard deviations of a Poisson count.
+        if over * over > 9 * (usual + b.known / 64 + 1) { return true }
+    }
+    if b.known >= BWE_LOSS_PACKETS {
+        b.usual_loss = std.num.min(b.usual_loss, (b.usual_loss + b.lost * 1024 / b.known) / 2)
+        b.loss_cuts = 0
+        b.known = 0
+        b.lost = 0
+    }
+    false
+}
+
+/// Whether the path carries as much as we may send, and was only given more than that. A key frame
+/// comes all at once, and can be many times what a picture may take.
+priv fn Bwe.is_burst(mut b: Bwe) -> bool {
+    if b.link.carried() * 15 / 16 < b.link.rate { return false }
+    b.known = 0
+    b.lost = 0
+    true
+}
+
+priv fn Bwe.cut_for_loss(mut b: Bwe) {
+    if b.loss_cuts >= 2 {
+        b.usual_loss = b.lost * 1024 / b.known
+        b.loss_cuts = 0
+        b.link.forgive()
+        return
+    }
+    let rate = b.link.rate
+    if b.loss_cuts == 0 { b.link.rate_before = rate }
+    // What got through, if we sent as much as we may. If we sent more, it is more than that. When
+    // it is under half, look again there, because it may have been a single burst.
+    let through = std.num.max(rate * b.known.saturating_sub(b.lost) / b.known, b.link.carried())
+    b.loss_cuts = if through < rate / 2 { 1 } else { b.loss_cuts + 1 }
+    b.link.cut_queue = 0
+    if b.link.through > 0 { b.link.narrow = b.link.through }
+    b.link.cut(std.num.max(through, rate / 2), 960)
+}
+
+/// Judges the new rate only by packets sent at it.
+priv fn Bwe.after_cut(mut b: Bwe, now: u64) {
+    b.link.restart(bwe_tick(now))
+    b.known = 0
+    b.lost = 0
+    b.doubted = 0
+    b.probe = BweProbe.none()
+    if b.link.rate < b.link.rate_before * 3 / 4 { b.probe_gap = BWE_GAP_MIN_US }
+    // After an outage nobody knows what the link is like now.
+    b.probe_at = if b.silent_rate > 0 { now } else { std.num.max(b.probe_at, now + b.probe_gap) }
+    b.silent_rate = 0
+}
+
+priv fn Bwe.make_room(mut b: Bwe, now: u64) {
+    let n = b.history.len()
+    if n == BWE_HISTORY_MAX { return }
+    // The oldest packet kept should be over two seconds old.
+    let oldest = b.history[b.next & (n - 1)]
+    if oldest.tick == 0 || bwe_tick(now).wrapping_sub(oldest.tick).to_i32() > 8_000 { return }
+    let bigger = Vec.filled(2 * n, BweSent { tick: 0, total: 0, size: 0, state: BWE_DONE })
+    for i in 1..n + 1 { bigger[(b.next - i) & (2 * n - 1)] = b.history[(b.next - i) & (n - 1)] }
+    b.history = bigger
+}
+
+/// The rate a probe should try, or zero if none is worthwhile.
+priv fn Bwe.probe_rate(b: Bwe) -> u64 {
+    // Without transport-wide numbers, or an answer to them, a probe tells nothing.
+    if !b.heard && (b.next == BWE_FIRST || b.probe_gap > BWE_GAP_FIRST_US) { return 0 }
+    let rate = b.bitrate()
+    // Video is paced for as long as the path counts as narrow, so that is worth knowing even when
+    // the application wants no more than it has.
+    let want = if b.link.is_known() && b.want > 0 { std.num.max(b.want, b.link.narrow / 2 * 3) } else { b.want }
+    // The first may be bolder, because the initial estimate is only a guess.
+    let goal = std.num.min(std.num.min(if b.heard { 2 * rate } else { 3 * rate }, want * 9 / 8), b.link.most)
+    if goal < rate * 11 / 10 { 0 } else { goal }
+}
+
+priv fn Bwe.reschedule(mut b: Bwe, now: u64) {
+    b.due = std.u64.MAX
+    if b.silent_since != 0 { b.due = b.silent_since + BWE_SILENCE_US }
+    if b.probe.sending {
+        b.due = now + BWE_PROBE_STEP_US
+    } else if b.probe.goal > 0 {
+        b.due = std.num.min(b.due, b.probe.began + BWE_PROBE_WAIT_US)
+    } else if b.probe_rate() > 0 {
+        b.due = std.num.min(b.due, std.num.max(b.probe_at, now + 1_000))
+    }
+}
+
+/// Keeps a probe from starting while there is a burst on its way, which fills the path by itself.
+pub fn Bwe.put_off(mut b: Bwe, now: u64) {
+    if b.probe.goal == 0 { b.probe_at = std.num.max(b.probe_at, now + BWE_PUT_OFF_US) }
+}
+
+/// Runs the timer. Returns how many bytes of padding or repeated packets to send at once, which is
+/// how probes are made: send that much, note it with `sent`, and come back when `due` says.
+pub fn Bwe.tick(mut b: Bwe, now: u64) -> u64 {
+    if b.silent_since != 0 && now >= b.silent_since + BWE_SILENCE_US {
+        if b.silent_rate == 0 { b.silent_rate = b.link.rate }
+        b.link.set_rate(b.link.rate / 2)
+        // It starts again with the next packet, so a transport that sends nothing can sleep.
+        b.silent_since = 0
+    }
+    if b.probe.goal > 0 && now >= b.probe.began + BWE_PROBE_WAIT_US { b.end_probe(now, false, false) }
+    if b.probe.goal == 0 && now >= b.probe_at {
+        let bps = b.probe_rate()
+        if bps > 0 {
+            // Nothing was sent for a second, so no queue is left, and no packet will ever tell.
+            if bwe_tick(now).wrapping_sub(b.out.newest).to_i32() > BWE_SECOND.to_i32() { b.link.settle() }
+            if b.link.held < 10 && (b.link.queue > b.link.limit() / 2 || b.link.cuts > 0) {
+                b.probe_at = now + BWE_PUT_OFF_US
+            } else {
+                b.probe = BweProbe {
+                    bps, base: b.link.rate, goal: std.num.max(bps / 8 * BWE_PROBE_US / 1_000_000, BWE_PROBE_BYTES),
+                    sending: true, began: now, ..BweProbe.none()
+                }
+            }
+        }
+    }
+    let n: u64 = 0
+    if b.probe.sending {
+        n = b.probe.owes(now)
+        if n == 0 && b.probe.is_sent() { b.probe.sending = false }
+    }
+    b.reschedule(now)
+    n
+}
+
+/// Reads a probe's result once feedback has reached its last packet.
+priv fn Bwe.weigh_probe(mut b: Bwe, now: u64) {
+    if b.history[b.probe.last & (b.history.len() - 1)].state == BWE_FLYING { return }
+    let p = b.probe
+    let sent_for = p.tail_tick.wrapping_sub(p.head_tick).to_u64()
+    let took = p.tail_at.wrapping_sub(p.head_at).to_i32()
+    if p.got < p.sent / 2 || sent_for < 40 || took < 40 {
+        b.end_probe(now, false, false)
+        return
+    }
+    let tried = (p.sent - p.head_sent) * 8 * BWE_SECOND / sent_for
+    // A few lost packets are not the link's limit. Many are, if its queue is short.
+    let through = if p.got * 5 >= p.sent * 4 { p.sent - p.head_sent } else { p.got - p.head_got }
+    let measured = through * 8 * BWE_SECOND / took.to_u64()
+    let clear = measured * 10 >= tried * 9
+    let rate = std.num.min(tried, measured) * 15 / 16
+    if !clear {
+        // It filled the link. That is all there is, unless we share it: then we pushed others
+        // aside for a moment, and what we can keep is somewhere above what we had.
+        rate = if b.link.rate_before == 0 { measured * 7 / 8 } else { (measured + p.base) / 2 }
+    }
+    if rate > b.link.rate {
+        b.link.set_rate(rate)
+        b.link.climb_to(rate)
+    }
+    b.end_probe(now, rate > p.base * 11 / 10, clear)
+}
+
+/// Probes come thick while they pay and thin out while they do not.
+priv fn Bwe.end_probe(mut b: Bwe, now: u64, gained: bool, clear: bool) {
+    b.probe = BweProbe.none()
+    b.probe_gap = if gained { std.num.min(b.probe_gap, BWE_GAP_MIN_US) } else { std.num.min(2 * b.probe_gap, BWE_GAP_MAX_US) }
+    b.probe_at = if gained && clear { now } else { now + b.probe_gap }
+}
+
+/// The bandwidth from one browser, told to it by REMB. For browsers that put abs-send-time on
+/// their packets and do not take transport-wide feedback. For the others it can still announce a
+/// limit: never call `record`.
+pub struct Inflow {
+    link: BweLink
+    /// The newest packet: its arrival, its send time, and that modulo 64 s as the packet has it.
+    at: u32
+    sent: u32
+    sent_mod: u32
+    total: u32
+    /// What the browser was last told, and when.
+    told: u64
+    told_at: u64
+    /// When to send a REMB with what `announce` returns.
+    pub due: u64
+}
+
+/// 64 s, where abs-send-time wraps.
+const INFLOW_WRAP: u32 = 256_000
+/// A cut takes about this long to show in the packets the browser sends.
+const INFLOW_REACT: u32 = 800
+/// Windows before the first estimate is worth telling.
+const INFLOW_SETTLE: u64 = 5
+
+pub fn Inflow.new() -> Inflow {
+    Inflow { link: BweLink.new(BWE_LEAST), at: 0, sent: 0, sent_mod: 0, total: 0, told: 0, told_at: 0, due: std.u64.MAX }
+}
+
+/// Never announces more than `max`. Zero means no limit.
+pub fn Inflow.set_limit(mut f: Inflow, max: u64, now: u64) {
+    f.link.most = if max == 0 { BWE_MOST } else { std.num.min(std.num.max(max, BWE_LEAST), BWE_MOST) }
+    f.link.set_rate(f.link.rate)
+    f.due = now
+}
+
+/// What the browser may send, in bits per second, or the limit while too little has arrived to tell.
+pub fn Inflow.bitrate(f: Inflow) -> u64 { if f.link.windows < INFLOW_SETTLE { f.link.most } else { f.link.rate } }
+
+/// Notes a packet from the browser, with its send time as `abs_send_time_us` gives it.
+pub fn Inflow.record(mut f: Inflow, sent_us: u64, size: u64, now: u64) {
+    let at = bwe_tick(now)
+    let sent_mod = (sent_us / TWCC_TICK_US % INFLOW_WRAP.to_u64()).to_u32()
+    // The send time is whichever lies nearest to where our clock expects it, so that a pause of
+    // any length is told apart from a wrap.
+    let passed = at.wrapping_sub(f.at)
+    let expected = (f.sent_mod + passed % INFLOW_WRAP) % INFLOW_WRAP
+    let ahead = (sent_mod + INFLOW_WRAP + INFLOW_WRAP / 2 - expected) % INFLOW_WRAP
+    f.sent = f.sent.wrapping_add(passed).wrapping_add(ahead).wrapping_sub(INFLOW_WRAP / 2)
+    f.at = at
+    f.sent_mod = sent_mod
+    f.total = f.total.wrapping_add(size.to_u32())
+    let closed = f.link.packet(f.sent, at, f.total)
+    if closed || f.link.delay > BWE_STUCK || f.link.queue == BWE_UNKNOWN { f.judge(closed, now) }
+}
+
+priv fn Inflow.judge(mut f: Inflow, closed: bool, now: u64) {
+    let was = f.link.cuts
+    if f.link.is_narrow() {
+        f.link.cut_for_queue(f.link.delay)
+    } else {
+        f.link.revise()
+        if closed { f.link.judge(0) }
+    }
+    let rate = f.link.rate
+    if f.link.windows < INFLOW_SETTLE { return }
+    if f.link.cuts > was {
+        f.link.restart(f.sent.wrapping_add(INFLOW_REACT))
+        f.due = now
+    } else if rate > f.told + f.told / 16 {
+        f.due = std.num.min(f.due, std.num.max(now, f.told_at + 200_000))
+    }
+}
+
+/// The bitrate for the REMB that is due now. Without a new one every second or so a lost message
+/// would leave the browser with an old limit.
+pub fn Inflow.announce(mut f: Inflow, now: u64) -> u64 {
+    f.told = f.bitrate()
+    f.told_at = now
+    f.due = if f.told < BWE_MOST { now + 1_000_000 } else { std.u64.MAX }
+    f.told
+}

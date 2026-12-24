@@ -1,0 +1,36 @@
+/// Speed of the engine alone, without the kernel: `blood bench -k engine`.
+namespace soup
+
+/// Sends `batch` packets of `size` bytes to `subscribers` per step.
+priv fn bench_room(mut b: std.perf.Bencher, suite: Suite, subscribers: u64, batch: u64, size: u64) -> u64 {
+    let e = test_room_of(suite, subscribers, true) catch { _ => return 0 }
+    let k = test_key_of(suite) catch { _ => return 0 }
+    let packets: Vec<Vec<u8>> = []
+    for seq in 0..4_000u64 { packets.push(test_packet(k, seq, size)) }
+    let tx = Tx.new()
+    let next: u64 = 0
+    let now: u64 = 1_000_000
+    let sent: u64 = 0
+    while b.step() {
+        if next + batch > packets.len() {
+            // Numbers must not repeat, so the stream is forgotten and starts over.
+            e.producers[0].streams[0] = Stream.new(7, 0, 70)
+            for c in 0..subscribers { e.consumers[c].outs[0].sel.pause() }
+            next = 0
+        }
+        for i in next..next + batch { e.receive(0, test_addr(1000), packets[i], now, mut tx) }
+        for i in 0..e.plan() {
+            e.send_to(i, now, mut tx)
+            tx.clear()
+        }
+        e.finish()
+        next += batch
+        now += 1000
+    }
+    tx.packets
+}
+
+pub fn bench_engine_broadcast(mut b: std.perf.Bencher) -> u64 { bench_room(mut b, .Aes128Gcm, 100, 8, 1100) }
+pub fn bench_engine_broadcast_cm(mut b: std.perf.Bencher) -> u64 { bench_room(mut b, .AesCmSha1_80, 100, 8, 1100) }
+pub fn bench_engine_call(mut b: std.perf.Bencher) -> u64 { bench_room(mut b, .Aes128Gcm, 1, 1, 1100) }
+pub fn bench_engine_audio(mut b: std.perf.Bencher) -> u64 { bench_room(mut b, .Aes128Gcm, 100, 1, 100) }

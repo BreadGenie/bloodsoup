@@ -1,0 +1,133 @@
+/// Divides what a transport may send among its video consumers.
+///
+/// 1. Everyone gets their lowest layer if that fits. If not, the cheapest go first, so that as
+///    many as possible see something.
+/// 2. Then come rounds. In each, every consumer climbs one step if it still fits, those with a
+///    higher priority first, until nobody can climb. So priority decides who gets the last step
+///    there is room for, and nobody waits for others to reach the top.
+/// 3. A step up from what a consumer has now must leave an eighth of the bitrate unused, which is
+///    about how far the estimate falls when a link turns out to be full. A step it has already only
+///    needs to fit. So consumers go down at once and come back up when there is clearly room. This
+///    goes for the lowest layer too, because one that comes and goes takes the others along.
+namespace soup
+
+@derive(Copy)
+struct Ask {
+    priority: u8
+    /// The steps it has now, and the steps it gets.
+    now: u32
+    pick: u32
+    /// Its part of the ladder.
+    first: u32
+    end: u32
+}
+
+/// What the consumers of one transport ask for. Keep one and refill it, so that it stops allocating.
+pub struct Asks {
+    /// The bitrate of every step, one consumer after the other.
+    ladder: Vec<u64>
+    asks: Vec<Ask>
+    /// Sort keys whose low half is an index.
+    order: Vec<u64>
+    cheapest: Vec<u64>
+}
+
+/// Bitrates above this are treated alike. It leaves room for an index in a sort key.
+const SHARE_MOST: u64 = (1 << 40) - 1
+
+pub fn Asks.new() -> Asks { Asks { ladder: [], asks: [], order: [], cheapest: [] } }
+
+pub fn Asks.clear(mut a: Asks) {
+    a.ladder.clear()
+    a.asks.clear()
+}
+
+/// Adds a consumer. `steps` has the bitrate of each layer it could get, from the lowest to the one
+/// it prefers, without those that nobody sends right now. `has` is how many steps it has now, zero for nothing.
+pub fn Asks.add(mut a: Asks, priority: u8, has: u64, steps: [u64]) {
+    let first = a.ladder.len().to_u32()
+    let top: u64 = 0
+    for s in steps {
+        // A layer that happens to be cheaper than the one below it costs nothing extra.
+        top = std.num.max(top, std.num.min(s, SHARE_MOST))
+        a.ladder.push(top)
+    }
+    a.asks.push(Ask { priority, now: std.num.min(has, steps.len()).to_u32(), pick: 0, first, end: a.ladder.len().to_u32() })
+}
+
+/// The bitrate if everyone got what they prefer. This is what to pass to `Bwe.wants`.
+pub fn Asks.total(a: Asks) -> u64 {
+    let sum: u64 = 0
+    for k in a.asks { if k.end > k.first { sum = sum.saturating_add(a.ladder[k.end.to_u64() - 1]) } }
+    sum
+}
+
+/// What consumer `i` pays for its next step.
+@inline
+priv fn Asks.next_cost(a: Asks, i: u64) -> u64 {
+    let k = a.asks[i]
+    let at = (k.first + k.pick).to_u64()
+    a.ladder[at] - (if k.pick == 0 { 0 } else { a.ladder[at - 1] })
+}
+
+/// Sets `picks[i]` to how many steps consumer `i` gets, in the order they were added. Repeating
+/// this with the outcome as what everyone has, and the same budget, changes nothing.
+pub fn share_out(budget: u64, mut a: Asks, mut picks: Vec<u32>) {
+    a.order.clear()
+    let spare = budget / 8
+    let left = budget
+    let all: u64 = 0
+    for i in 0..a.asks.len() {
+        let k = a.asks[i]
+        a.asks[i].pick = 0
+        if k.first == k.end { continue }
+        a.order.push((255 - k.priority).to_u64() << 32 | i)
+        all = all.saturating_add(a.ladder[k.first.to_u64()])
+    }
+    a.order.sort_unstable()
+    if all <= budget - spare {
+        for i in 0..a.asks.len() { if a.asks[i].end > a.asks[i].first { a.asks[i].pick = 1 } }
+        left -= all
+    } else {
+        a.first_steps(mut left, spare)
+    }
+    // Those who cannot climb are dropped from the order, so the rounds end with it.
+    while !a.order.is_empty() {
+        let kept: u64 = 0
+        for n in 0..a.order.len() {
+            let i = a.order[n] & 0xffff_ffff
+            let k = a.asks[i]
+            if k.pick == 0 || k.first + k.pick == k.end { continue }
+            let cost = a.next_cost(i)
+            if cost > (if k.pick < k.now { left } else { left.saturating_sub(spare) }) { continue }
+            left -= cost
+            a.asks[i].pick += 1
+            a.order[kept] = a.order[n]
+            kept += 1
+        }
+        a.order.truncate(kept)
+    }
+    picks.clear()
+    for k in a.asks { picks.push(k.pick) }
+}
+
+/// Gives out lowest layers while they fit, the cheapest first.
+@cold
+priv fn Asks.first_steps(mut a: Asks, mut left: u64, spare: u64) {
+    a.cheapest.clear()
+    for n in 0..a.order.len() {
+        let k = a.asks[a.order[n] & 0xffff_ffff]
+        let cost = a.ladder[k.first.to_u64()]
+        // Those who have something count as an eighth cheaper, or two alike could take turns.
+        a.cheapest.push((if k.now > 0 { cost - cost / 8 } else { cost }) << 24 | n)
+    }
+    a.cheapest.sort_unstable()
+    for key in a.cheapest {
+        let i = a.order[key & 0xff_ffff] & 0xffff_ffff
+        let k = a.asks[i]
+        let cost = a.ladder[k.first.to_u64()]
+        if cost > (if k.now > 0 { left } else { left.saturating_sub(spare) }) { continue }
+        left -= cost
+        a.asks[i].pick = 1
+    }
+}

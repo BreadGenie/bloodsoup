@@ -1,0 +1,20 @@
+/// bloodsoup: a selective forwarding unit that speaks mediasoup's worker protocol.
+///
+/// Trust boundary: `native/` is the only C. `io.c` wraps sockets, epoll and the clock. `dtls.c`
+/// has OpenSSL agree the SRTP keys and carry data channels. Everything else is handled in Blood.
+Package {
+    name: "bloodsoup"
+    version: "0.0.1"
+    entry: "soup.main"
+    toolchain: "0.0.19"
+    ffi: Ffi {
+        symbols: ["soup_*"]
+        linux: Link {
+            c_sources: ["native/io.c", "native/dtls.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra", "-O2"]
+            // Shared, so that the system's OpenSSL updates reach us. Static would save 1.4 MB of idle
+            // RSS for a worker 6 MB bigger, but distributions' archives need libraries of their own.
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

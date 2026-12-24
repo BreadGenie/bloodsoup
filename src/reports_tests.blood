@@ -1,0 +1,139 @@
+namespace soup
+
+priv fn hear_report(mut e: Engine, fraction: u8, total: u32, top: u32, now: u64, mut tx: Tx) {
+    e.transports[1].srtp = false
+    let b = std.bytes.Bytes.new()
+    put_empty_rr(mut b, 1)
+    close_rr(mut b, 1)
+    b.push_u32_be(900)
+    b.push_u32_be((fraction.to_u32() << 24) | total)
+    b.push_u32_be(top)
+    for _ in 0..3 { b.push_u32_be(0) }
+    e.receive(1, test_addr(1001), b, now, mut tx)
+}
+
+test "a receiver is not blamed for what the publisher's network lost" {
+    let e = test_room(1, true)?
+    let tx = Tx.new()
+    let k = test_key()?
+    for seq in 100..200u64 { if seq < 110 || seq >= 120 { e.receive(0, test_addr(1000), test_packet(k, seq, 100), 1000, mut tx) } }
+    test_deliver(mut e, mut tx)
+    let first = first_seq(900).to_u32() + 1
+    // 10 of 100 never came. A tenth is 25 in 256.
+    hear_report(mut e, 25, 10, first + 99, 2000, mut tx)
+    assert e.consumers[0].outs[0].fraction == 0 && e.consumers[0].outs[0].lost == 0 && e.consumers[0].outs[0].score == 10
+    for seq in 200..300u64 { if seq < 210 || seq >= 220 { e.receive(0, test_addr(1000), test_packet(k, seq, 100), 3000, mut tx) } }
+    test_deliver(mut e, mut tx)
+    // Of the next 100, 10 never came and 20 were lost on the way to the receiver.
+    hear_report(mut e, 77, 40, first + 199, 4000, mut tx)
+    assert e.consumers[0].outs[0].lost == 20 && e.consumers[0].outs[0].fraction / 10 == 5
+}
+
+test "asking twice within a round trip gets one answer" {
+    let e = test_room(1, true)?
+    let tx = Tx.new()
+    let k = test_key()?
+    for seq in 100..104u64 { e.receive(0, test_addr(1000), test_packet(k, seq, 100), 1000, mut tx) }
+    test_deliver(mut e, mut tx)
+    let lost = first_seq(900) + 2
+    let sent = tx.packets
+    e.consumers[0].outs[0].rtt_us = 40_000
+    for x in [(1u32, 10_000u64, 1u64), (2, 30_000, 1), (3, 60_000, 2)] {
+        e.receive(1, test_addr(1001), test_nack(k, x.0, 900, lost), x.1, mut tx)
+        assert tx.packets == sent + x.2
+    }
+}
+
+test "a goodbye silences a stream until its next packet" {
+    let e = test_room(1, true)?
+    let tx = Tx.new()
+    let k = test_key()?
+    e.receive(0, test_addr(1000), test_packet(k, 100, 100), 1000, mut tx)
+    test_deliver(mut e, mut tx)
+    assert e.producers[0].streams[0].score == 10
+    let b = std.bytes.Bytes.new()
+    put_empty_rr(mut b, 7)
+    b.push_u32_be(0x81cb_0001)
+    b.push_u32_be(7)
+    let sealed = std.bytes.Bytes.new()
+    let _ = k.seal_rtcp(1, b, mut sealed)
+    e.events.clear()
+    e.receive(0, test_addr(1000), sealed, 2000, mut tx)
+    assert e.producers[0].streams[0].score == 0
+    assert e.events.len() == 2 && e.events[0] is .ProducerScore(0) && e.events[1] is .ConsumerScore(0)
+    e.receive(0, test_addr(1000), test_packet(k, 101, 100), 3000, mut tx)
+    test_deliver(mut e, mut tx)
+    e.tick(1000 + RTCP_INTERVAL_US, mut tx)
+    assert e.producers[0].streams[0].score == 10
+}
+
+test "a direct consumer gets its packets as events, repeats too" {
+    let e = test_room(2, true)?
+    let tx = Tx.new()
+    let k = test_key()?
+    e.transports[1].kind = TRANSPORT_DIRECT
+    e.transports[1].srtp = false
+    e.transports[1].tx_key = .None
+    e.receive(0, test_addr(1000), test_packet(k, 100, 100), 1000, mut tx)
+    e.events.clear()
+    test_deliver(mut e, mut tx)
+    // The other subscriber still gets the packet over its socket.
+    assert e.events.len() == 1 && tx.runs.len() == 1 && tx.runs[0].fd == 2
+    assert e.events[0] is .Rtp { consumer, data } && consumer == 0 && data.len() == 112
+    let ask = std.bytes.Bytes.new()
+    put_empty_rr(mut ask, 1)
+    put_nack(mut ask, 1, 900, [first_seq(900) + 1])
+    e.inject_rtcp(1, ask, 2000, mut tx)
+    assert e.events.len() == 2 && tx.runs.len() == 1
+    assert e.events[1] is .Rtp { data, .. } && data[1] & 0x7f == 102 && data.len() == 114
+    assert e.transports[1].sent.total == 226
+}
+
+test "a stream that went quiet gets no more sender reports until it goes on" {
+    let e = test_room(1, false)?
+    let tx = Tx.new()
+    for t in 0..2u64 { without_srtp(mut e.transports[t]) }
+    let reported: Vec<bool> = []
+    for second in 0..6u64 {
+        let now = 1000 + second * RTCP_INTERVAL_US
+        // Quiet from the first packet on, until the fifth second.
+        if second % 5 == 0 {
+            let packet = bare_packet(second, 100)
+            packet[5] = second.to_u8()
+            e.receive(0, test_addr(1000), packet, now, mut tx)
+        }
+        test_deliver(mut e, mut tx)
+        tx.clear()
+        e.report(1, now + 500_000, mut tx)
+        reported.push(tx.at > 0)
+    }
+    assert reported == [true, true, true, false, false, true]
+}
+
+test "a round trip is known with and without an estimate, however short it was" {
+    let e = test_room(1, false)?
+    let tx = Tx.new()
+    e.transports[1].srtp = false
+    let b = std.bytes.Bytes.new()
+    put_empty_rr(mut b, 1)
+    close_rr(mut b, 1)
+    b.push_u32_be(900)
+    for _ in 0..3 { b.push_u32_be(0) }
+    b.push_u32_be((ntp_of(5000) >> 16).to_u32())
+    b.push_u32_be(0)
+    e.receive(1, test_addr(1001), b, 5000, mut tx)
+    assert e.consumers[0].outs[0].rtt_us > 0 && e.consumers[0].outs[0].rtt_us < 1000
+    assert e.transports[1].rtt_us == e.consumers[0].outs[0].rtt_us
+}
+
+test "an application gets a key frame request without anything before it" {
+    let e = test_room(1, false)?
+    let tx = Tx.new()
+    e.transports[0].kind = TRANSPORT_DIRECT
+    e.producers[0].params.codecs[0].pli = true
+    e.want_key_frame(0, 0, 1000)
+    e.tick(1000, mut tx)
+    assert e.events.len() == 1
+    let .Rtcp { data, .. } = e.events[0] else { assert false; return }
+    assert data.len() == 12 && data[1] == RTCP_PSFB
+}

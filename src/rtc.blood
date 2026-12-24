@@ -1,0 +1,569 @@
+/// WebRTC transports: ICE and DTLS around the forwarding engine, and the servers that let many
+/// transports share a port.
+///
+/// This is the only place that calls OpenSSL. RTP and RTCP go straight to the engine.
+namespace soup
+
+/// Safe on any path a browser can take.
+const DTLS_MTU: u32 = 1200
+
+/// `Transport.rtc` of a transport that is not a WebRTC one.
+pub const NO_RTC: u64 = NONE.to_u64()
+
+const ICE_COMPLETED: u8 = 2
+const DTLS_AUTO: u8 = 0
+/// Browsers ask every 5 s or so, and one request may get lost. mediasoup has the same minimum.
+const CONSENT_MIN_S: u8 = 10
+const DTLS_CLIENT: u8 = 1
+const DTLS_SERVER: u8 = 2
+
+const BODY_SERVER_DUMP: u8 = 3
+const BODY_ICE_RESTARTED: u8 = 7
+const BODY_WEBRTC_CONNECTED: u8 = 16
+
+/// How long a TCP connection may take to prove whose it is, and how many may be about it at once.
+/// Each holds a descriptor that a call could need.
+const STRANGER_US: u64 = 10_000_000
+const STRANGERS_MAX: u64 = 1024
+
+/// Port sharing for WebRTC transports. A packet finds its transport by where it came from, and a
+/// connectivity check by the ICE user name it carries.
+pub struct Server {
+    pub live: bool
+    pub id: str
+    pub sockets: Vec<u32>
+    pub transports: Vec<u32>
+    ufrags: std.Map<str, u32>
+    /// Keyed so that nobody can choose addresses that collide.
+    paths: std.SecureMap<Vec<u8>, u32>
+}
+
+/// What a transport needs to be a WebRTC one.
+pub struct Rtc {
+    pub live: bool
+    pub ice: Ice
+    pub dtls: Dtls
+    /// Our DTLS role, as mediasoup numbers them. Known once the application connects the transport
+    /// or the peer starts the handshake.
+    pub role: u8
+    pub connected: bool
+    pub server: u32
+    pub udp: bool
+    pub tcp: bool
+    pub prefer_udp: bool
+    pub prefer_tcp: bool
+}
+
+priv fn ice_state_number(s: IceState) -> u8 { match s { .New => 0, .Connected => 1, .Completed => ICE_COMPLETED, .Disconnected => 3 } }
+
+/// A path as a map key.
+priv fn path_key(p: Path) -> [u8; 24] {
+    let key: [u8; 24] = [0; 24]
+    let _ = std.slice.copy_bytes(mut key[..16], p.remote.ip)
+    key[16] = p.remote.port.to_u8()
+    key[17] = (p.remote.port >> 8).to_u8()
+    key[18] = p.remote.v6
+    for i in 0..4u32 { key[20 + i.to_u64()] = (p.sock >> (8 * i)).to_u8() }
+    key
+}
+
+priv fn Server.find_path(s: Server, p: Path) -> u32 {
+    if s.paths.index_of_slice_opt(path_key(p)) is .Some(i) { s.paths.values_view()[i] } else { NONE }
+}
+
+priv fn random_name(n: u64) -> str needs { Io } fails { Refused } {
+    let raw = Vec.zeroed_u8(n)
+    if Io.random(mut raw) != 0 { fail refused("no randomness for ICE credentials") }
+    let letters: [u8] = b"abcdefghijklmnopqrstuvwxyz234567"
+    let out = std.bytes.Bytes.with_capacity(n)
+    for x in raw { out.push_byte(letters[(x & 31).to_u64()]) }
+    out.into_str_lossy()
+}
+
+/// The certificate every transport uses. The first one that needs it makes it.
+pub fn Control.dtls_context(mut c: Control) needs { Ssl } fails { DtlsError } {
+    if !c.dtls.is_empty() { return }
+    let made = DtlsContext.new(c.settings.cert_file, c.settings.key_file, DTLS_SUITES)?
+    for i in 0..5u8 {
+        if DtlsHash.from_fbs(i) is .Some(h) { c.fingerprints.push(made.fingerprint(h)) }
+    }
+    c.dtls.push(move made)
+}
+
+pub fn Control.create_server(mut c: Control, b: [u8], arg: Table) needs { Io } fails { Refused } {
+    let id = arg.text(b, 0)
+    c.fresh_id(id)?
+    if arg.count(b, 1) == 0 { fail bad("empty listenInfos") }
+    let key: [u8; 16] = [0; 16]
+    if Io.random(mut key) != 0 { fail refused("no randomness for a hash key") }
+    let made = Server {
+        live: true, id: id.clone(), sockets: [], transports: [], ufrags: std.Map.new(),
+        paths: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key)),
+    }
+    c.listen_all(b, arg, 1, mut made.sockets)?
+    let at = free_slot(c.engine.servers) { x => !x.live }
+    for s in made.sockets { c.engine.sockets[s.to_u64()].server = at.to_u32() }
+    put_slot(mut c.engine.servers, at, move made)
+    c.name(id, .Server, at)
+}
+
+/// Opens every socket in the vector of `ListenInfo` in field `i`, or none.
+priv fn Control.listen_all(mut c: Control, b: [u8], t: Table, i: u64, mut sockets: Vec<u32>) needs { Io } fails { Refused } {
+    for j in 0..t.count(b, i) {
+        let info = t.item(b, i, j)
+        let s = c.listen(b, info, info.short(b, 4)) catch { e => {
+            for old in sockets { c.close_socket(old.to_u64()) }
+            fail e
+        } }
+        sockets.push(s.to_u32())
+    }
+}
+
+pub fn Control.close_server(mut c: Control, v: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    while c.engine.servers[v].transports.len() > 0 { c.close_transport(c.engine.servers[v].transports[0].to_u64(), now, mut tx) }
+    for s in 0..c.engine.sockets.len() {
+        if c.engine.sockets[s].live && c.engine.sockets[s].server == v.to_u32() { c.close_socket(s) }
+    }
+    c.unname(c.engine.servers[v].id.clone())
+    c.engine.servers[v].sockets = []
+    c.engine.servers[v].live = false
+}
+
+pub fn Control.dump_server(mut c: Control, res: u64, v: u64) needs { Io } {
+    let out = c.body(res, BODY_SERVER_DUMP, 5)
+    c.fb.set_bytes(out, 0, c.engine.servers[v].id)
+    for kind in [SOCKET_UDP, SOCKET_LISTENER] {
+        let n: u64 = 0
+        for s in c.engine.servers[v].sockets { if c.engine.sockets[s.to_u64()].kind == kind { n += 1 } }
+        let list = c.fb.set_vec(out, if kind == SOCKET_UDP { 1 } else { 2 }, n)
+        let at: u64 = 0
+        for s in c.engine.servers[v].sockets {
+            if c.engine.sockets[s.to_u64()].kind != kind { continue }
+            let row = c.fb.put_table(list, at, 2)
+            c.fb.set_bytes(row, 0, addr_text(c.engine.sockets[s.to_u64()].local))
+            c.fb.set_u16(row, 1, c.engine.sockets[s.to_u64()].local.port)
+            at += 1
+        }
+    }
+    let transports = c.fb.set_vec(out, 3, c.engine.servers[v].transports.len())
+    for i in 0..c.engine.servers[v].transports.len() {
+        c.fb.put_text(transports, i, c.engine.transports[c.engine.servers[v].transports[i].to_u64()].id)
+    }
+    let names = c.engine.servers[v].ufrags.keys()
+    let owners = c.engine.servers[v].ufrags.values()
+    let list = c.fb.set_vec(out, 4, names.len())
+    for i in 0..names.len() {
+        let row = c.fb.put_table(list, i, 2)
+        c.fb.set_bytes(row, 0, names[i])
+        c.fb.set_bytes(row, 1, c.engine.transports[owners[i].to_u64()].id)
+    }
+}
+
+/// Makes a WebRTC transport with sockets of its own, or on a server's.
+pub fn Control.create_webrtc(mut c: Control, b: [u8], arg: Table, router: u64, res: u64) needs { Io, Ssl } fails { Refused } {
+    let opt = arg.child(b, 1)
+    let made = c.new_transport(b, arg, opt.child(b, 0), TRANSPORT_WEBRTC, router)?
+    c.dtls_context() catch { e => fail refused(e.reason) }
+    let ufrag = random_name(24)?
+    let consent = opt.byte(b, 7, 30)
+    if consent != 0 { consent = std.num.max(consent, CONSENT_MIN_S) }
+    let ice = Ice.new(ufrag.clone(), random_name(32)?, consent)
+    let listen = opt.child(b, 2)
+    let server = NONE
+    if opt.byte(b, 1, 0) == 2 {
+        server = c.find(.Server, listen.text(b, 0))?.to_u32()
+        let wanted: u64 = 0
+        for s in c.engine.servers[server.to_u64()].sockets {
+            if opt.byte(b, if c.engine.sockets[s.to_u64()].kind == SOCKET_UDP { 3 } else { 4 }, 1) != 0 { wanted += 1 }
+        }
+        if wanted == 0 { fail bad("empty iceCandidates") }
+    } else {
+        if listen.count(b, 0) == 0 { fail bad("empty listenInfos") }
+        c.listen_all(b, listen, 0, mut made.sockets)?
+    }
+    made.srtp = true
+    made.rtx = true
+    let at = free_slot(c.rtcs) { x => !x.live }
+    made.rtc = at.to_u32()
+    put_slot(mut c.rtcs, at, Rtc {
+        live: true, ice, dtls: Dtls.new(c.dtls[0]), role: DTLS_AUTO, connected: false, server, udp: opt.byte(b, 3, 1) != 0,
+        tcp: opt.byte(b, 4, 1) != 0, prefer_udp: opt.flag(b, 5), prefer_tcp: opt.flag(b, 6),
+    })
+    let t = c.add_transport(move made)
+    if server != NONE {
+        let v = server.to_u64()
+        c.engine.servers[v].transports.push(t.to_u32())
+        c.engine.servers[v].ufrags.insert(ufrag, t.to_u32())
+    }
+    c.dump_transport(res, t)
+}
+
+/// `(address, socket)` for every candidate, best first.
+priv fn Control.candidates(c: Control, r: u64, t: u64) -> Vec<(str, u32)> needs { Io } {
+    let all: Vec<(str, u32)> = []
+    let sockets = if c.rtcs[r].server == NONE { c.engine.transports[t].sockets.clone() } else { c.engine.servers[c.rtcs[r].server.to_u64()].sockets.clone() }
+    for s in sockets {
+        let x = c.engine.sockets[s.to_u64()]
+        if c.rtcs[r].server != NONE && !(if x.kind == SOCKET_UDP { c.rtcs[r].udp } else { c.rtcs[r].tcp }) { continue }
+        if !x.announced.is_empty() { all.push((x.announced.clone(), s)) }
+        if x.announced.is_empty() || x.internal { all.push((addr_text(x.local), s)) }
+    }
+    all
+}
+
+pub fn Control.put_rtc_dump(mut c: Control, out: u64, t: u64) needs { Io, Ssl } {
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    c.fb.set_u8(out, 1, 0)
+    let ice = c.fb.set_table(out, 2, 3)
+    c.fb.set_bytes(ice, 0, c.rtcs[r].ice.ufrag)
+    c.fb.set_bytes(ice, 1, c.rtcs[r].ice.pwd)
+    c.fb.set_bool(ice, 2, true)
+    let all = c.candidates(r, t)
+    // Sockets of its own are listed in the order the application prefers. Only a server's order is
+    // the same for all transports.
+    let on_server = c.rtcs[r].server != NONE
+    let list = c.fb.set_vec(out, 3, all.len())
+    for i in 0..all.len() {
+        let x = c.engine.sockets[all[i].1.to_u64()].local
+        let is_tcp = c.engine.sockets[all[i].1.to_u64()].kind != SOCKET_UDP
+        let row = c.fb.put_table(list, i, 7)
+        c.fb.set_bytes(row, 0, if is_tcp { "tcpcandidate" } else { "udpcandidate" })
+        c.fb.set_u32(row, 1, ice_candidate_priority(i, on_server && if is_tcp { c.rtcs[r].prefer_tcp } else { c.rtcs[r].prefer_udp }))
+        c.fb.set_bytes(row, 2, all[i].0)
+        c.fb.set_u8(row, 3, if is_tcp { 2 } else { 1 })
+        c.fb.set_u16(row, 4, x.port)
+        c.fb.set_u8(row, 5, 0)
+        if is_tcp { c.fb.set_u8(row, 6, 0) }
+    }
+    c.fb.set_u8(out, 4, ice_state_number(c.rtcs[r].ice.state))
+    if c.engine.transports[t].remote.is_set() { c.put_tuple(out, 5, t, false) }
+    let dtls = c.fb.set_table(out, 6, 2)
+    let prints = c.fb.set_vec(dtls, 0, c.fingerprints.len())
+    for i in 0..c.fingerprints.len() {
+        let row = c.fb.put_table(prints, i, 2)
+        c.fb.set_u8(row, 0, i.to_u8())
+        c.fb.set_bytes(row, 1, c.fingerprints[i])
+    }
+    c.fb.set_u8(dtls, 1, c.rtcs[r].role)
+    c.fb.set_u8(out, 7, c.rtcs[r].dtls.state().to_fbs())
+}
+
+pub fn Control.put_rtc_stats(mut c: Control, out: u64, t: u64) needs { Io, Ssl } {
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    c.fb.set_u8(out, 1, 0)
+    c.fb.set_u8(out, 2, ice_state_number(c.rtcs[r].ice.state))
+    if c.engine.transports[t].remote.is_set() { c.put_tuple(out, 3, t, false) }
+    c.fb.set_u8(out, 4, c.rtcs[r].dtls.state().to_fbs())
+}
+
+pub fn Control.connect_webrtc(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64, mut tx: Tx) needs { Io, Ssl } fails { Refused } {
+    let params = arg.child(b, 0)
+    // The digest browsers and mediasoup agree on; any other will do without it.
+    let pick: Option<(DtlsHash, str)> = .None
+    for i in 0..params.count(b, 0) {
+        let f = params.item(b, 0, i)
+        let .Some(hash) = DtlsHash.from_fbs(f.byte(b, 0, 0)) else { continue }
+        if pick is .None || hash == .Sha256 { pick = .Some((hash, f.text(b, 1))) }
+    }
+    let .Some(want) = pick else { fail bad("empty fingerprints") }
+    let theirs = params.byte(b, 1, DTLS_AUTO)
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { fail refused("not a WebRtcTransport") }
+    if c.rtcs[r].connected { fail refused("connect() already called") }
+    let before = c.rtcs[r].dtls.state()
+    if !c.rtcs[r].dtls.expect(want.0, want.1) { fail bad("invalid fingerprint value") }
+    c.rtcs[r].connected = true
+    // The peer's hello may have settled this already.
+    // With "auto" the ICE role decides, and ours, controlled, makes us the client.
+    if c.rtcs[r].role == DTLS_AUTO { c.rtcs[r].role = if theirs == DTLS_CLIENT { DTLS_SERVER } else { DTLS_CLIENT } }
+    let out = c.body(res, BODY_WEBRTC_CONNECTED, 1)
+    c.fb.set_u8(out, 0, c.rtcs[r].role)
+    // A peer that did not wait may have finished the handshake, with nothing missing but this.
+    c.apply_dtls(t, before, c.rtcs[r].dtls.state(), now)
+    c.flush_dtls(t, now, mut tx)
+    c.run_dtls(t, now, mut tx)
+}
+
+pub fn Control.restart_ice(mut c: Control, t: u64, res: u64, now: u64) needs { Io } fails { Refused } {
+    let ufrag = random_name(24)?
+    let pwd = random_name(32)?
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { fail refused("not a WebRtcTransport") }
+    c.rtcs[r].ice.restart(ufrag.clone(), pwd.clone())
+    let server = c.rtcs[r].server
+    c.forget_paths(t, now)
+    if server != NONE { c.engine.servers[server.to_u64()].ufrags.insert(ufrag.clone(), t.to_u32()) }
+    let out = c.body(res, BODY_ICE_RESTARTED, 3)
+    c.fb.set_bytes(out, 0, ufrag)
+    c.fb.set_bytes(out, 1, pwd)
+    c.fb.set_bool(out, 2, true)
+}
+
+/// Takes one packet that arrived on socket or connection `s`.
+pub fn Control.receive(mut c: Control, s: u64, from_: Addr, data: [u8], now: u64, mut tx: Tx) needs { Io, Ssl } {
+    let t = c.engine.sockets[s].transport
+    let path = Path { sock: s.to_u32(), remote: from_ }
+    if t == NONE {
+        let v = c.engine.sockets[s].server
+        if v == NONE { return }
+        t = c.find_owner(v.to_u64(), path, data)
+        if t == NONE { return }
+    }
+    if c.engine.transports[t.to_u64()].kind != TRANSPORT_WEBRTC {
+        c.engine.receive(s, from_, data, now, mut tx)
+        return
+    }
+    if data.len > 0 && data[0] >> 6 == 2 {
+        if c.knows_path(t.to_u64(), path) { c.engine.receive_media(t.to_u64(), data, now, mut tx) }
+    } else {
+        c.receive_link(t.to_u64(), path, data, now, mut tx)
+    }
+}
+
+/// The transport a packet on a shared socket belongs to. A connectivity check names it, which also
+/// settles whose an address is when a new transport takes over one an old transport used.
+priv fn Control.find_owner(c: Control, v: u64, path: Path, data: [u8]) -> u32 {
+    if stun_username_local(data) is .Some(name) {
+        if c.engine.servers[v].ufrags.lookup_bytes(name) is .Some(t) { return t }
+        return NONE
+    }
+    c.engine.servers[v].find_path(path)
+}
+
+@inline
+priv fn Control.knows_path(c: Control, t: u64, path: Path) -> bool {
+    let r = c.engine.transports[t].rtc.to_u64()
+    r != NO_RTC && c.rtcs[r].ice.knows(path)
+}
+
+/// Handles STUN and DTLS.
+priv fn Control.receive_link(mut c: Control, t: u64, path: Path, data: [u8], now: u64, mut tx: Tx) needs { Io, Ssl } {
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    if is_stun(data) {
+        c.engine.transports[t].received.add(data.len, now)
+        let change = c.rtcs[r].ice.receive(data, path, now, mut c.reply)
+        if !c.reply.is_empty() { c.engine.send_raw(t, c.dest_of(path, t), c.reply, now, mut tx) }
+        if change.added { c.learn_path(t, path, now) }
+        c.apply_ice(t, change, now, mut tx)
+        return
+    }
+    if !is_dtls(data) || !c.rtcs[r].ice.knows(path) { return }
+    c.engine.transports[t].received.add(data.len, now)
+    if c.rtcs[r].role == DTLS_AUTO {
+        // The peer did not wait for the application, so it must be the client.
+        c.rtcs[r].role = DTLS_SERVER
+        c.run_dtls(t, now, mut tx)
+    }
+    let before = c.rtcs[r].dtls.state()
+    let after = c.rtcs[r].dtls.feed(data)
+    c.apply_dtls(t, before, after, now)
+    c.read_records(t, now)
+    // The peer's goodbye may have come behind the last of its data.
+    c.apply_dtls(t, after, c.rtcs[r].dtls.state(), now)
+    c.flush_dtls(t, now, mut tx)
+}
+
+/// Where packets for a path go, whether or not it is the selected one.
+priv fn Control.dest_of(c: Control, path: Path, t: u64) -> Dest {
+    let s = path.sock.to_u64()
+    let stream = if c.engine.sockets[s].kind == SOCKET_STREAM { path.sock } else { NONE }
+    Dest { fd: c.engine.sockets[s].fd, to: path.remote, stream, owner: t.to_u32() + 1 }
+}
+
+/// Lets a shared socket find `t` by a path that just proved to be its.
+priv fn Control.learn_path(mut c: Control, t: u64, path: Path, now: u64) {
+    c.engine.sockets[path.sock.to_u64()].known = true
+    let v = c.engine.sockets[path.sock.to_u64()].server
+    if v == NONE { return }
+    c.engine.servers[v.to_u64()].paths.insert(path_key(path).to_vec(), t.to_u32())
+}
+
+/// Drops what ICE's last call stopped accepting from its server's maps. A TCP connection among it
+/// has to show anew whose it is, or be closed with the other strangers.
+priv fn Control.forget_paths(mut c: Control, t: u64, now: u64) {
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    let v = c.rtcs[r].server
+    for i in 0..c.rtcs[r].ice.dropped.len() {
+        let p = c.rtcs[r].ice.dropped[i]
+        if v != NONE {
+            // Another transport may have taken the path over since.
+            if c.engine.servers[v.to_u64()].find_path(p) != t.to_u32() { continue }
+            let _ = c.engine.servers[v.to_u64()].paths.remove(path_key(p).to_vec())
+        }
+        if c.engine.sockets[p.sock.to_u64()].kind == SOCKET_STREAM { c.add_stranger(p.sock.to_u64(), now) }
+    }
+    if v != NONE && !c.rtcs[r].ice.dropped_ufrag.is_empty() { let _ = c.engine.servers[v.to_u64()].ufrags.remove(c.rtcs[r].ice.dropped_ufrag) }
+}
+
+priv fn Control.apply_ice(mut c: Control, t: u64, change: IceChange, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    c.forget_paths(t, now)
+    if change.selected {
+        if c.rtcs[r].ice.selected is .Some(p) {
+            let d = c.dest_of(p, t)
+            c.engine.transports[t].fd = d.fd
+            c.engine.transports[t].rtcp_fd = d.fd
+            c.engine.transports[t].remote = d.to
+            c.engine.transports[t].remote_rtcp = d.to
+            c.engine.transports[t].stream = d.stream
+            c.engine.transports[t].path = p.sock
+            c.engine.events.push(.IceTuple(t.to_u32()))
+        } else {
+            c.engine.transports[t].remote = Addr.none()
+            c.engine.transports[t].remote_rtcp = Addr.none()
+            c.engine.transports[t].stream = NONE
+        }
+    }
+    if change.state {
+        c.engine.events.push(.IceState(t.to_u32(), ice_state_number(c.rtcs[r].ice.state)))
+        if c.rtcs[r].ice.state is .Connected | .Completed { c.run_dtls(t, now, mut tx) }
+        if c.rtcs[r].dtls.state() == .Connected && change.selected { c.engine.opened(t, now) }
+    }
+    c.arm_link(t, now)
+}
+
+/// Starts the handshake once there is a path and a role, and sends what it has to say.
+priv fn Control.run_dtls(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    if c.rtcs[r].role == DTLS_AUTO || c.rtcs[r].dtls.state() != .New || c.rtcs[r].ice.selected is .None { return }
+    if !c.rtcs[r].dtls.start(if c.rtcs[r].role == DTLS_CLIENT { .Client } else { .Server }, DTLS_MTU) { return }
+    c.apply_dtls(t, .New, c.rtcs[r].dtls.state(), now)
+    c.flush_dtls(t, now, mut tx)
+}
+
+/// Acts on a change of the DTLS state.
+priv fn Control.apply_dtls(mut c: Control, t: u64, before: DtlsState, after: DtlsState, now: u64) needs { Ssl } {
+    if before == after { return }
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    // First, because what follows brings news that builds on it.
+    c.engine.events.push(.DtlsState(t.to_u32(), after.to_fbs()))
+    if after == .Connected {
+        let ok = false
+        if c.rtcs[r].dtls.srtp_keys() is .Some(k) {
+            let ours = Srtp.with_suite(k.suite, k.local()) catch { _ => return }
+            let theirs = Srtp.with_suite(k.suite, k.remote()) catch { _ => return }
+            c.engine.transports[t].tx_key = .Some(Box.new(move ours))
+            c.engine.transports[t].rx_key = .Some(Box.new(move theirs))
+            c.engine.transports[t].suite = k.suite.to_fbs()
+            ok = true
+        }
+        // Without a common SRTP suite the transport still carries data channels.
+        if ok { c.engine.opened(t, now) } else { c.engine.start_sctp(t, now) }
+    } else if after == .Failed || after == .Closed {
+        if after == .Failed { c.engine.log(LOG_WARN, "dtls", "DTLS failed in transport ${c.engine.transports[t].id}: ${c.rtcs[r].dtls.reason()}") }
+        c.engine.transports[t].tx_key = .None
+        c.engine.transports[t].rx_key = .None
+    }
+}
+
+/// Hands decrypted SCTP packets to the transport's association.
+priv fn Control.read_records(mut c: Control, t: u64, now: u64) needs { Ssl } {
+    let room: [u8; 2048] = [0; 2048]
+    loop {
+        let r = c.engine.transports[t].rtc.to_u64()
+        if r == NO_RTC { return }
+        let .Some(n) = c.rtcs[r].dtls.read(mut room) else { return }
+        c.engine.receive_sctp(t, room[..n], now)
+    }
+}
+
+/// Sends every datagram DTLS has ready.
+pub fn Control.flush_dtls(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { Ssl } {
+    let room: [u8; 2085] = [0; 2085]
+    loop {
+        let r = c.engine.transports[t].rtc.to_u64()
+        if r == NO_RTC { return }
+        let .Some(n) = c.rtcs[r].dtls.next_datagram(mut room) else { break }
+        if c.rtcs[r].ice.selected is .Some(p) { c.engine.send_raw(t, c.dest_of(p, t), room[..n], now, mut tx) }
+    }
+    c.arm_link(t, now)
+}
+
+/// Makes sure the transport's timer runs when ICE or DTLS next needs it.
+priv fn Control.arm_link(mut c: Control, t: u64, now: u64) needs { Ssl } {
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    let at = c.rtcs[r].dtls.due(now)
+    at = std.num.min(at, c.rtcs[r].ice.deadline())
+    c.engine.transports[t].link_due = at
+    if at != std.u64.MAX { c.engine.wake(t, at) }
+}
+
+/// Runs everything that is due.
+pub fn Control.tick(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    c.engine.tick(now, mut tx)
+    for t_ in std.mem.replace(mut c.engine.links, []) {
+        let t = t_.to_u64()
+        let r = c.engine.transports[t].rtc.to_u64()
+        if r == NO_RTC { continue }
+        c.apply_ice(t, c.rtcs[r].ice.tick(now), now, mut tx)
+        let before = c.rtcs[r].dtls.state()
+        let after = c.rtcs[r].dtls.tick()
+        c.apply_dtls(t, before, after, now)
+        c.flush_dtls(t, now, mut tx)
+    }
+    c.flush_channels(now, mut tx)
+}
+
+/// Tells the transports that used connection `s` that it is gone.
+pub fn Control.lose_path(mut c: Control, s: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    let t = c.engine.sockets[s].transport
+    let v = c.engine.sockets[s].server
+    if v != NONE { t = c.engine.servers[v.to_u64()].find_path(Path { sock: s.to_u32(), remote: c.engine.sockets[s].remote }) }
+    if t == NONE { return }
+    let r = c.engine.transports[t.to_u64()].rtc.to_u64()
+    if r == NO_RTC { return }
+    c.apply_ice(t.to_u64(), c.rtcs[r].ice.remove(s.to_u32()), now, mut tx)
+}
+
+/// Gives connection `s` a while to show whose it is.
+pub fn Control.add_stranger(mut c: Control, s: u64, now: u64) {
+    c.engine.sockets[s].known = false
+    c.engine.sockets[s].opened = now
+    c.strangers.push_back((s.to_u32(), now))
+}
+
+/// Closes connections that never showed whose they are. Runs when new ones arrive, which is when
+/// it matters.
+pub fn Control.drop_strangers(mut c: Control, now: u64) needs { Io } {
+    loop {
+        let first = (NONE, 0u64)
+        if c.strangers.front() is .Some(x) { first = (x.0, x.1) } else { return }
+        if now <= first.1 + STRANGER_US && c.strangers.len() <= STRANGERS_MAX { return }
+        let _ = c.strangers.pop_front()
+        let x = c.engine.sockets[first.0.to_u64()]
+        // It may have become known, or its slot something else's.
+        if x.live && x.kind == SOCKET_STREAM && !x.known && x.opened == first.1 { c.close_socket(first.0.to_u64()) }
+    }
+}
+
+/// Says goodbye to the peer and frees the session.
+pub fn Control.close_rtc(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    let r = c.engine.transports[t].rtc.to_u64()
+    if r == NO_RTC { return }
+    c.rtcs[r].dtls.close()
+    c.flush_dtls(t, now, mut tx)
+    // It must leave before the connections it goes over are closed.
+    c.send(mut tx)
+    c.rtcs[r].dtls.free()
+    c.rtcs[r].live = false
+    let names = c.rtcs[r].ice.close()
+    let v = c.rtcs[r].server
+    if v == NONE { return }
+    for name in names { let _ = c.engine.servers[v.to_u64()].ufrags.remove(name) }
+    for i in 0..c.rtcs[r].ice.dropped.len() {
+        let p = c.rtcs[r].ice.dropped[i]
+        // Another transport may have taken the path over since.
+        if c.engine.servers[v.to_u64()].find_path(p) != t.to_u32() { continue }
+        let _ = c.engine.servers[v.to_u64()].paths.remove(path_key(p).to_vec())
+        if c.engine.sockets[p.sock.to_u64()].kind == SOCKET_STREAM { c.close_socket(p.sock.to_u64()) }
+    }
+    forget(mut c.engine.servers[v.to_u64()].transports, t)
+}

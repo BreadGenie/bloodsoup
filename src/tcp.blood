@@ -1,0 +1,81 @@
+/// TCP connections, which carry the same packets as UDP behind a 16-bit length (RFC 4571).
+namespace soup
+
+/// What a connection may owe before new packets are dropped. About a second of video.
+const UNSENT_MAX: u64 = 512 << 10
+
+/// Accepts every connection waiting on listener `s`.
+pub fn Control.accept(mut c: Control, s: u64, now: u64) needs { Io } {
+    loop {
+        c.drop_strangers(now)
+        let local = Addr.none()
+        let remote = Addr.none()
+        let fd = Io.tcp_accept(c.engine.sockets[s].fd, mut local, mut remote)
+        if fd < 0 { return }
+        let x = Socket.new(SOCKET_STREAM, fd, local)
+        x.remote = remote
+        x.announced = c.engine.sockets[s].announced.clone()
+        x.transport = c.engine.sockets[s].transport
+        x.server = c.engine.sockets[s].server
+        c.add_stranger(c.add_socket(move x), now)
+    }
+}
+
+/// Reads what connection `s` has for us and handles each whole packet.
+pub fn Control.read_stream(mut c: Control, s: u64, mut room: [u8], now: u64, mut tx: Tx) needs { Io, Ssl } {
+    let n = Io.read(c.engine.sockets[s].fd, mut room)
+    if n < 0 {
+        c.lose_path(s, now, mut tx)
+        c.close_socket(s)
+        return
+    }
+    if n == 0 { return }
+    // Taken out so the engine can be written while a packet is read from it.
+    let inbox = std.mem.replace(mut c.engine.sockets[s].inbox, std.bytes.Bytes.new())
+    inbox.push_bytes(room[..n.to_u64()])
+    let at: u64 = 0
+    let from_ = c.engine.sockets[s].remote
+    while tcp_frame(inbox.view_of()[at..]) is .Some(len) {
+        c.receive(s, from_, inbox.view_of()[at + 2..at + 2 + len], now, mut tx)
+        if tx.at >= SEND_AT { c.send(mut tx) }
+        at += 2 + len
+    }
+    inbox.consume(at)
+    c.engine.sockets[s].inbox = move inbox
+}
+
+/// Sends everything queued.
+pub fn Control.send(mut c: Control, mut tx: Tx) needs { Io } {
+    if tx.runs.len() > 0 { let _ = Io.udp_send(tx.buf, tx.runs, tx.runs.len().to_u32()) }
+    if tx.streams.len() > 0 { c.send_streams(tx) }
+    tx.clear()
+}
+
+/// Sends the runs meant for TCP connections. What a connection cannot take now waits, up to a limit.
+priv fn Control.send_streams(mut c: Control, tx: Tx) needs { Io } {
+    for r in tx.streams {
+        let s = r.socket.to_u64()
+        if !c.engine.sockets[s].live { continue }
+        let start = r.off.to_u64()
+        let end = start + r.len.to_u64()
+        let waiting = c.engine.sockets[s].unsent.len()
+        if waiting > 0 {
+            // A run holds whole packets, so dropping one keeps the stream in step.
+            if waiting + end - start <= UNSENT_MAX { c.engine.sockets[s].unsent.push_bytes(tx.buf[start..end]) }
+            continue
+        }
+        let sent = Io.tcp_send(c.engine.sockets[s].fd, tx.buf[start..end])
+        // A dead connection reads as closed, which is where it is dropped.
+        if sent < 0 || sent.to_u64() == end - start { continue }
+        c.engine.sockets[s].unsent.push_bytes(tx.buf[start + sent.to_u64()..end])
+        let _ = Io.epoll_mod(c.ep, c.engine.sockets[s].fd, s.to_u32() + 1, 1)
+    }
+}
+
+/// Sends what a connection still owes.
+pub fn Control.flush_stream(mut c: Control, s: u64) needs { Io } {
+    if c.engine.sockets[s].unsent.is_empty() { return }
+    let sent = Io.tcp_send(c.engine.sockets[s].fd, c.engine.sockets[s].unsent)
+    if sent > 0 { c.engine.sockets[s].unsent.consume(sent.to_u64()) }
+    if c.engine.sockets[s].unsent.is_empty() { let _ = Io.epoll_mod(c.ep, c.engine.sockets[s].fd, s.to_u32() + 1, 0) }
+}

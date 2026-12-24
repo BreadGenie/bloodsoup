@@ -1,0 +1,280 @@
+/// Producers and consumers as the application manages them.
+namespace soup
+
+const MID_MAX: u64 = 16
+
+pub fn Control.produce(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) fails { Refused } {
+    let id = arg.text(b, 0)
+    c.fresh_id(id)?
+    let params = read_params(b, arg.child(b, 2))
+    let mapping = arg.child(b, 3)
+    if params.exts[0] != 0 { fail bad("invalid header extension id 0") }
+    if params.codecs.is_empty() || params.encodings.is_empty() { fail bad("empty codecs or encodings") }
+    if mapping.count(b, 1) != params.encodings.len() { fail bad("rtpMapping.encodings does not match rtpParameters.encodings") }
+    let kind = arg.byte(b, 1, 0)
+    let first = params.encodings[0]
+    let shape = if params.encodings.len() > 1 {
+        TYPE_SIMULCAST
+    } else if first.spatial > 1 || first.temporal > 1 {
+        TYPE_SVC
+    } else {
+        TYPE_SIMPLE
+    }
+    for x in params.encodings {
+        if x.spatial > 1 && params.encodings.len() > 1 { fail bad("cannot use both simulcast and encodings with multiple SVC spatial layers") }
+        if x.pt != 255 && params.codecs[params.codec_for(x)].pt != x.pt { fail bad("unknown codecPayloadType") }
+    }
+    if params.mid.len() == 0 {
+        for x in params.encodings {
+            if x.ssrc == 0 && x.rid.len() == 0 { fail bad("an encoding without ssrc or rid needs a mid") }
+        }
+    }
+    c.check_free(params, t)?
+    let made = Producer {
+        live: true, id: id.clone(), transport: t.to_u32(), router: c.engine.transports[t].router, kind, shape,
+        paused: arg.flag(b, 4), request: b.to_vec(), streams: [], feeds: [], fresh: [], consumers: [], observers: [],
+        pts: Vec.filled(128, 255u8), rtx_pts: Vec.filled(128, 255u8),
+        key_frame_gap: if arg.word(b, 5) == 0 { KEY_FRAME_INTERVAL_US } else { arg.word(b, 5).to_u64() * 1000 }, tagged: arg.flag(b, 6), traces: 0,
+        orientation: 0, params: move params,
+    }
+    for x in made.params.codecs {
+        if x.rtx_pt != 255 { made.rtx_pts[x.rtx_pt.to_u64()] = x.pt }
+    }
+    for i in 0..mapping.count(b, 0) {
+        let m = mapping.item(b, 0, i)
+        let pt = (m.byte(b, 0, 0) & 127).to_u64()
+        if made.rtx_pts[pt] == 255 { made.pts[pt] = m.byte(b, 1, 0) & 127 }
+    }
+    for i in 0..made.params.encodings.len() {
+        let x = made.params.encodings[i]
+        let s = Stream.new(x.ssrc, x.rtx_ssrc, mapping.item(b, 1, i).word(b, 2))
+        s.rid = text_bytes(x.rid)
+        made.streams.push(move s)
+        made.feeds.push(Feed.new(MediaFormat.of(made.params.codecs[made.params.codec_for(x)].mime), x.spatial, x.temporal))
+    }
+    c.engine.measure(t, made.params, now)
+    let p = free_slot(c.engine.producers) { x => !x.live }
+    let owner = p.to_u32()
+    for i in 0..made.params.encodings.len() {
+        let x = made.params.encodings[i]
+        if x.ssrc != 0 { let _ = add_route(mut c.engine.transports[t].routes, Route { ssrc: x.ssrc, producer: owner, stream: i.to_u16(), rtx: false }) }
+        if x.rtx_ssrc != 0 { let _ = add_route(mut c.engine.transports[t].routes, Route { ssrc: x.rtx_ssrc, producer: owner, stream: i.to_u16(), rtx: true }) }
+        if x.rid.len() > 0 { c.engine.transports[t].rids.push((x.rid.clone(), owner)) }
+    }
+    if made.params.mid.len() > 0 { c.engine.transports[t].mids.push((made.params.mid.clone(), owner)) }
+    merge_exts(mut c.engine.transports[t].exts, made.params.exts)
+    put_slot(mut c.engine.producers, p, move made)
+    c.engine.transports[t].producers.push(owner)
+    c.engine.limit_in(t, now)
+    c.name(id, .Producer, p)
+    let out = c.body(res, 5, 1)
+    c.fb.set_u8(out, 0, shape)
+}
+
+pub fn text_bytes(v: [u8]) -> Vec<u8> { v.to_vec() }
+
+/// Adds a producer's extension ids to its transport's, where the newest id for an extension wins.
+priv fn merge_exts(mut all: Vec<u8>, ids: [u8]) {
+    all.resize_u8(256, 0)
+    for id in 0..256u64 {
+        if ids[id] == 0 { continue }
+        for old in 0..256u64 { if all[old] == ids[id] { all[old] = 0 } }
+        all[id] = ids[id]
+    }
+}
+
+/// Refuses a producer whose packets could not be told from another's.
+priv fn Control.check_free(c: Control, params: Params, t: u64) fails { Refused } {
+    let own: Vec<u32> = []
+    for x in params.encodings {
+        for ssrc in [x.ssrc, x.rtx_ssrc] {
+            if ssrc == 0 { continue }
+            if own.contains(ssrc) || find_route(c.engine.transports[t].routes, ssrc) is .Some(_) { fail refused("ssrc $ssrc already exists in this transport") }
+            own.push(ssrc)
+        }
+        if params.mid.len() > 0 || x.rid.len() == 0 { continue }
+        for r in c.engine.transports[t].rids {
+            if r.0 == x.rid { fail refused("rid ${x.rid} already exists in this transport and no mid was given") }
+        }
+    }
+    if params.mid.len() == 0 { return }
+    for m in c.engine.transports[t].mids {
+        if m.0 == params.mid { fail refused("mid ${params.mid} already exists in this transport") }
+    }
+}
+
+pub fn Control.consume(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) fails { Refused } {
+    let id = arg.text(b, 0)
+    c.fresh_id(id)?
+    let p = c.find(.Producer, arg.text(b, 1))?
+    if c.engine.producers[p].router != c.engine.transports[t].router { fail missing("Producer") }
+    let params = read_params(b, arg.child(b, 3))
+    if params.codecs.is_empty() || params.encodings.is_empty() { fail bad("empty codecs or encodings") }
+    // A one-byte header extension holds no more, and without it a browser cannot tell whose packets these are.
+    if params.mid.len() > MID_MAX { fail bad("rtpParameters.mid is longer than ${MID_MAX} bytes") }
+    let shape = arg.byte(b, 4, 0)
+    let choices = arg.count(b, 5)
+    if choices == 0 { fail bad("empty consumableRtpEncodings") }
+    if shape == TYPE_PIPE && params.encodings.len() != c.engine.producers[p].streams.len() { fail bad("a pipe Consumer needs one encoding per Producer encoding") }
+    let made = Consumer {
+        live: true, id: id.clone(), producer: p.to_u32(), transport: t.to_u32(), kind: arg.byte(b, 2, 0), shape,
+        paused: arg.flag(b, 6), priority: 1, codecs: [], mid: [], mid_id: 0, cname: text_bytes(params.cname), request: b.to_vec(),
+        time_id: 0, twcc_id: 0, repeats: false, outs: [], traces: 0,
+    }
+    let helps = false
+    let reports = false
+    for x in params.codecs {
+        made.codecs.push((x.pt, x.rtx_pt))
+        if x.nack { made.repeats = true }
+        if x.twcc { reports = true }
+        if x.twcc || x.remb { helps = true }
+    }
+    for i in 0..params.encodings.len() {
+        let x = params.encodings[i]
+        if x.ssrc == 0 { fail bad("missing ssrc in a Consumer encoding") }
+        if shape != TYPE_PIPE && i > 0 { break }
+        let rtx = if made.codecs[params.codec_for(x)].1 == 255 { 0u32 } else { x.rtx_ssrc }
+        let codec = params.codecs[params.codec_for(x)]
+        let from_ = read_encoding(b, arg.item(b, 5, if shape == TYPE_PIPE { i } else { 0u64 }))
+        let choice: Choice = if shape == TYPE_SIMULCAST { .Streams } else if shape == TYPE_SVC { .Layers } else { .All }
+        let sel = Selector.new(choice, MediaFormat.of(codec.mime), choices, from_.spatial, from_.temporal, codec.clock, first_seq(x.ssrc))
+        if arg.flag(b, 8) { sel.skip_dtx() }
+        made.outs.push(Out.new(x.ssrc, rtx, move sel))
+    }
+    let ssrcs: Vec<u32> = []
+    for x in made.outs {
+        for ssrc in [x.ssrc, x.rtx_ssrc] {
+            if ssrc == 0 { continue }
+            let taken = ssrc == PROBE_SSRC || ssrcs.contains(ssrc) || find_route(c.engine.transports[t].outs, ssrc) is .Some(_)
+            if taken || c.engine.transports[t].spent.contains(ssrc) { fail refused("ssrc $ssrc already exists in this transport") }
+            ssrcs.push(ssrc)
+        }
+    }
+    for i in 1..15u64 {
+        let uri = params.exts[i].to_u64()
+        if uri == EXT_MID + 1 && params.mid.len() > 0 {
+            made.mid_id = i.to_u8()
+            made.mid = text_bytes(params.mid)
+        }
+        if uri == EXT_ABS_SEND_TIME + 1 { made.time_id = i.to_u8() }
+        // Firefox takes the extension on audio too, but without the feedback. Numbered packets that it
+        // never reports would look lost.
+        if uri == EXT_TWCC + 1 && reports { made.twcc_id = i.to_u8() }
+    }
+    let k = free_slot(c.engine.consumers) { x => !x.live }
+    for i in 0..made.outs.len() {
+        let o = made.outs[i]
+        let _ = add_route(mut c.engine.transports[t].outs, Route { ssrc: o.ssrc, producer: k.to_u32(), stream: i.to_u16(), rtx: false })
+        if o.rtx_ssrc != 0 { let _ = add_route(mut c.engine.transports[t].outs, Route { ssrc: o.rtx_ssrc, producer: k.to_u32(), stream: i.to_u16(), rtx: true }) }
+    }
+    let paused = made.paused
+    put_slot(mut c.engine.consumers, k, move made)
+    if arg.has(b, 7) { c.prefer_layers(b, arg.child(b, 7), k) }
+    c.engine.transports[t].consumers.push(k.to_u32())
+    if c.engine.producers[p].is_started() { c.engine.start_reports(t, now) }
+    c.engine.producers[p].consumers.push(k.to_u32())
+    c.name(id, .Consumer, k)
+    if helps && shape != TYPE_PIPE && c.engine.consumers[k].kind == KIND_VIDEO { c.engine.transports[t].estimate() }
+    if !c.engine.transports[t].bwe.is_empty() && c.engine.consumers[k].is_layered() {
+        // Begins at the bottom, and rises when it is known what the layers cost.
+        c.engine.consumers[k].outs[0].sel.aim(0, 0)
+        c.engine.share(t, now)
+        c.engine.share_soon(t, now)
+    }
+    if !paused { c.engine.refresh(k, now) }
+    let out = c.body(res, 6, 4)
+    c.fb.set_bool(out, 0, paused)
+    c.fb.set_bool(out, 1, c.engine.producers[p].paused)
+    c.put_score(out, 2, k)
+    put_layers(mut c.fb, out, 3, c.engine.consumers[k])
+}
+
+/// Sets the preferred layers from a `ConsumerLayers`, clamped to what exists.
+pub fn Control.prefer_layers(mut c: Control, b: [u8], want: Table, k: u64) {
+    if !c.engine.consumers[k].is_layered() { return }
+    c.engine.consumers[k].outs[0].sel.prefer(want.byte(b, 0, 0), want.byte(b, 1, NO_LAYER))
+    if c.engine.transports[c.engine.consumers[k].transport.to_u64()].bwe.is_empty() { c.engine.consumers[k].outs[0].sel.aim(NO_LAYER, NO_LAYER) }
+}
+
+pub fn put_layers(mut fb: Fb, parent: u64, field: u64, k: Consumer) {
+    if !k.is_layered() { return }
+    let want = k.outs[0].sel.preferred()
+    let out = fb.set_table(parent, field, 2)
+    fb.set_u8(out, 0, want.0)
+    fb.set_u8(out, 1, want.1)
+}
+
+/// `ConsumerScore`: its own quality, and that of the producer streams it can use.
+pub fn Control.put_score(mut c: Control, parent: u64, field: u64, k: u64) {
+    let p = c.engine.consumers[k].producer.to_u64()
+    let scores: Vec<u8> = []
+    for s in c.engine.producers[p].streams { scores.push(s.score) }
+    let pipe = c.engine.consumers[k].shape == TYPE_PIPE
+    let score = c.fb.set_table(parent, field, 3)
+    c.fb.set_u8(score, 0, if pipe { 10 } else { c.engine.consumers[k].outs[0].score })
+    c.fb.set_u8(score, 1, if pipe { 10 } else { scores[c.engine.consumers[k].source()] })
+    c.fb.set_bytes(score, 2, scores)
+}
+
+pub fn Control.pause_producer(mut c: Control, p: u64, pause: bool, now: u64) {
+    if c.engine.producers[p].paused == pause { return }
+    c.engine.producers[p].paused = pause
+    for s in 0..c.engine.producers[p].streams.len() { c.engine.producers[p].streams[s].missing.clear() }
+    for i in 0..c.engine.producers[p].consumers.len() {
+        let k = c.engine.producers[p].consumers[i].to_u64()
+        if pause { c.engine.halt(k) } else { c.engine.restart(k, now) }
+        c.engine.events.push(.ProducerPaused(k.to_u32(), pause))
+        c.engine.share_soon(c.engine.consumers[k].transport.to_u64(), now)
+    }
+}
+
+pub fn Control.pause_consumer(mut c: Control, k: u64, pause: bool, now: u64) {
+    if c.engine.consumers[k].paused == pause { return }
+    c.engine.consumers[k].paused = pause
+    c.engine.share_soon(c.engine.consumers[k].transport.to_u64(), now)
+    if pause { c.engine.halt(k) } else { c.engine.restart(k, now) }
+}
+
+pub fn Control.close_consumer(mut c: Control, k: u64, now: u64) {
+    let t = c.engine.consumers[k].transport.to_u64()
+    // The others can have its bitrate, and without others nobody needs to look for more.
+    c.engine.share_soon(t, now)
+    forget(mut c.engine.transports[t].consumers, k)
+    forget_routes(mut c.engine.transports[t].outs, k)
+    forget(mut c.engine.producers[c.engine.consumers[k].producer.to_u64()].consumers, k)
+    c.unname(c.engine.consumers[k].id.clone())
+    if c.engine.transports[t].srtp {
+        for o in c.engine.consumers[k].outs {
+            c.engine.transports[t].spent.push(o.ssrc)
+            if o.rtx_ssrc != 0 { c.engine.transports[t].spent.push(o.rtx_ssrc) }
+        }
+    }
+    c.engine.consumers[k].outs = []
+    c.engine.consumers[k].request = []
+    c.engine.consumers[k].live = false
+}
+
+pub fn Control.close_producer(mut c: Control, p: u64, now: u64) {
+    while c.engine.producers[p].consumers.len() > 0 {
+        let k = c.engine.producers[p].consumers[0].to_u64()
+        c.engine.events.push(.ProducerClosed(c.engine.consumers[k].id.clone()))
+        c.close_consumer(k, now)
+    }
+    for o in c.engine.producers[p].observers.clone() { c.unwatch_producer(o.to_u64(), p) }
+    let t = c.engine.producers[p].transport.to_u64()
+    forget(mut c.engine.transports[t].producers, p)
+    forget(mut c.engine.touched, p)
+    forget_routes(mut c.engine.transports[t].routes, p)
+    forget_names(mut c.engine.transports[t].mids, p)
+    forget_names(mut c.engine.transports[t].rids, p)
+    c.unname(c.engine.producers[p].id.clone())
+    // Frees the packet logs now instead of when the slot is reused.
+    c.engine.producers[p].streams = []
+    c.engine.producers[p].feeds = []
+    c.engine.producers[p].fresh = []
+    c.engine.producers[p].request = []
+    c.engine.producers[p].live = false
+}
+
+pub fn forget_routes(mut routes: Vec<Route>, x: u64) { routes.retain({ r => r.producer.to_u64() != x }) }
+priv fn forget_names(mut names: Vec<(str, u32)>, x: u64) { names.retain({ n => n.1.to_u64() != x }) }

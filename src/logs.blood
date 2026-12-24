@@ -1,0 +1,22 @@
+/// The worker's log, which the library prints through its own.
+namespace soup
+
+pub const LOG_DEBUG: u8 = 0
+pub const LOG_WARN: u8 = 1
+pub const LOG_ERROR: u8 = 2
+
+/// Notes something for whoever runs the application. Never call this for every packet.
+pub fn Engine.log(mut e: Engine, level: u8, tag: str, move text: str) { e.events.push(.Log { level, tag: tag.clone(), text }) }
+
+/// Builds a log message, or returns false when the application does not want it.
+pub fn Control.write_log(mut c: Control, level: u8, tag: str, text: str) -> bool {
+    let from_ = if c.settings.log_level == "debug" { LOG_DEBUG } else if c.settings.log_level == "warn" { LOG_WARN } else if c.settings.log_level == "error" { LOG_ERROR } else { 3 }
+    if level < from_ { return false }
+    // Errors always show, the rest only for the tags that were asked for.
+    if level < LOG_ERROR && !c.settings.log_tags.contains(tag) { return false }
+    let mark = if level == LOG_DEBUG { "D" } else if level == LOG_WARN { "W" } else { "E" }
+    let root = c.fb.begin(2)
+    c.fb.set_u8(root, 0, 4)
+    c.fb.set_bytes(c.fb.set_table(root, 1, 1), 0, "$mark$text")
+    true
+}

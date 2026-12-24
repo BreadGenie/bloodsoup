@@ -1,0 +1,277 @@
+/// RTP parameters as mediasoup's library sends them: reading what the engine needs, and copying
+/// them back out for dumps.
+namespace soup
+
+pub const KIND_AUDIO: u8 = 0
+pub const KIND_VIDEO: u8 = 1
+
+pub const TYPE_SIMPLE: u8 = 0
+pub const TYPE_SIMULCAST: u8 = 1
+pub const TYPE_SVC: u8 = 2
+pub const TYPE_PIPE: u8 = 3
+
+/// Fields of `RtpParameters`.
+const PARAMS_MID: u64 = 0
+const PARAMS_CODECS: u64 = 1
+const PARAMS_EXTS: u64 = 2
+const PARAMS_ENCODINGS: u64 = 3
+const PARAMS_RTCP: u64 = 4
+const PARAMS_MSID: u64 = 5
+
+/// One media codec with the feedback it negotiated.
+pub struct Codec {
+    pub mime: str
+    pub pt: u8
+    /// Payload type of its RTX, or 255.
+    pub rtx_pt: u8
+    pub clock: u32
+    pub nack: bool
+    pub pli: bool
+    pub fir: bool
+    pub twcc: bool
+    pub remb: bool
+    pub fec: bool
+    pub dtx: bool
+}
+
+pub struct Encoding {
+    pub ssrc: u32
+    pub rtx_ssrc: u32
+    pub rid: str
+    pub pt: u8
+    pub spatial: u8
+    pub temporal: u8
+    pub ksvc: bool
+    pub max_bitrate: u64
+    pub dtx: bool
+}
+
+/// The parts of `RtpParameters` that decide how packets are handled.
+pub struct Params {
+    pub mid: str
+    pub cname: str
+    pub codecs: Vec<Codec>
+    pub encodings: Vec<Encoding>
+    /// Extension URI plus one, by id.
+    pub exts: Vec<u8>
+}
+
+/// Reads `S3T3`, `L2T1h`, `L3T3_KEY` and the like. Unknown text means one layer.
+pub fn scalability(mode: [u8]) -> (u8, u8, bool) {
+    if mode.len < 4 || (mode[0] != 'L' && mode[0] != 'S') { return (1, 1, false) }
+    let at: u64 = 1
+    let spatial: u32 = 0
+    while at < mode.len && mode[at] >= '0' && mode[at] <= '9' && at < 3 {
+        spatial = spatial * 10 + (mode[at] - '0').to_u32()
+        at += 1
+    }
+    if at >= mode.len || mode[at] != 'T' || spatial == 0 || spatial > 8 { return (1, 1, false) }
+    at += 1
+    let temporal: u32 = 0
+    let digits: u64 = 0
+    while at < mode.len && mode[at] >= '0' && mode[at] <= '9' && digits < 2 {
+        temporal = temporal * 10 + (mode[at] - '0').to_u32()
+        at += 1
+        digits += 1
+    }
+    if temporal == 0 || temporal > 8 { return (1, 1, false) }
+    (spatial.to_u8(), temporal.to_u8(), mode.len >= at + 4 && mode[at..at + 4] == b"_KEY")
+}
+
+priv fn mime_tail_is(mime: [u8], tail: [u8]) -> bool {
+    if mime.len < tail.len { return false }
+    let at = mime.len - tail.len
+    for i in 0..tail.len {
+        if mime[at + i] | 32 != tail[i] | 32 { return false }
+    }
+    true
+}
+
+priv fn same_but_case(a: [u8], b: [u8]) -> bool { a.len == b.len && mime_tail_is(a, b) }
+
+/// MIME types compare without regard to case, and applications are shown the registered spelling.
+fn usual_mime(mime: [u8]) -> str {
+    for name in [
+        "audio/opus", "audio/multiopus", "audio/PCMU", "audio/PCMA", "audio/ISAC", "audio/SILK", "audio/G722", "audio/iLBC",
+        "audio/CN", "audio/telephone-event", "audio/red", "video/VP8", "video/VP9", "video/H264", "video/H264-SVC",
+        "video/H265", "video/AV1", "video/rtx", "audio/rtx", "video/ulpfec", "video/red", "video/flexfec",
+    ] {
+        if same_but_case(mime, name) { return name.clone() }
+    }
+    std.text.from_utf8_lossy(mime)
+}
+
+pub fn read_params(b: [u8], t: Table) -> Params {
+    let p = Params {
+        mid: t.text(b, PARAMS_MID), cname: t.child(b, PARAMS_RTCP).text(b, 0), codecs: [], encodings: [],
+        exts: Vec.filled(256, 0u8),
+    }
+    for i in 0..t.count(b, PARAMS_CODECS) {
+        let c = t.item(b, PARAMS_CODECS, i)
+        let pt = c.byte(b, 1, 0) & 127
+        if mime_tail_is(c.bytes(b, 0), b"/rtx") {
+            let apt = codec_param(b, c, "apt")
+            for j in 0..p.codecs.len() {
+                if p.codecs[j].pt.to_u64() == apt { p.codecs[j].rtx_pt = pt }
+            }
+            continue
+        }
+        let codec = Codec {
+            mime: usual_mime(c.bytes(b, 0)), pt, rtx_pt: 255, clock: c.word(b, 2), nack: false, pli: false, fir: false, twcc: false,
+            remb: false, fec: codec_param(b, c, "useinbandfec") == 1, dtx: codec_param(b, c, "usedtx") == 1,
+        }
+        for j in 0..c.count(b, 5) {
+            let fb = c.item(b, 5, j)
+            let kind = fb.text(b, 0)
+            let more = fb.text(b, 1)
+            if kind == "nack" && more == "" { codec.nack = true }
+            if kind == "nack" && more == "pli" { codec.pli = true }
+            if kind == "ccm" && more == "fir" { codec.fir = true }
+            if kind == "transport-cc" { codec.twcc = true }
+            if kind == "goog-remb" { codec.remb = true }
+        }
+        p.codecs.push(move codec)
+    }
+    for i in 0..t.count(b, PARAMS_EXTS) {
+        let x = t.item(b, PARAMS_EXTS, i)
+        let uri = x.byte(b, 0, 0)
+        if uri.to_u64() < EXT_COUNT { p.exts[x.byte(b, 1, 0).to_u64()] = uri + 1 }
+    }
+    for i in 0..t.count(b, PARAMS_ENCODINGS) { p.encodings.push(read_encoding(b, t.item(b, PARAMS_ENCODINGS, i))) }
+    p
+}
+
+pub fn read_encoding(b: [u8], e: Table) -> Encoding {
+    let mode = scalability(e.bytes(b, 5))
+    Encoding {
+        ssrc: e.word(b, 0), rtx_ssrc: e.child(b, 3).word(b, 0), rid: e.text(b, 1), pt: e.byte(b, 2, 255), spatial: mode.0,
+        temporal: mode.1, ksvc: mode.2, max_bitrate: e.long(b, 6), dtx: e.flag(b, 4),
+    }
+}
+
+/// An integer or boolean codec parameter, or `u64.MAX`.
+priv fn codec_param(b: [u8], codec: Table, name: str) -> u64 {
+    for i in 0..codec.count(b, 4) {
+        let p = codec.item(b, 4, i)
+        if p.text(b, 0) != name { continue }
+        let kind = p.byte(b, 1, 0)
+        if kind == 1 { return p.child(b, 2).byte(b, 0, 0).to_u64() }
+        if kind == 2 { return p.child(b, 2).word(b, 0).to_u64() }
+    }
+    std.u64.MAX
+}
+
+/// Codec number `i` of the encoding's payload type, falling back to the first codec.
+pub fn Params.codec_for(p: Params, e: Encoding) -> u64 {
+    for i in 0..p.codecs.len() {
+        if p.codecs[i].pt == e.pt { return i }
+    }
+    0
+}
+
+priv fn copy_text(b: [u8], src: Table, i: u64, mut fb: Fb, dst: u64) { if src.has(b, i) { fb.set_bytes(dst, i, src.bytes(b, i)) } }
+
+priv fn copy_scalar(b: [u8], src: Table, i: u64, mut fb: Fb, dst: u64, width: u64) {
+    if src.has(b, i) { fb.set_u64(dst, i, src.scalar(b, i, width)) }
+}
+
+/// Copies an `RtpParameters` table into field `field` of `dst`.
+pub fn copy_params(b: [u8], src: Table, mut fb: Fb, dst: u64, field: u64) {
+    let out = fb.set_table(dst, field, 6)
+    copy_text(b, src, PARAMS_MID, mut fb, out)
+    let codecs = fb.set_vec(out, PARAMS_CODECS, src.count(b, PARAMS_CODECS))
+    for i in 0..src.count(b, PARAMS_CODECS) {
+        let c = src.item(b, PARAMS_CODECS, i)
+        let to = fb.put_table(codecs, i, 6)
+        fb.set_bytes(to, 0, usual_mime(c.bytes(b, 0)))
+        copy_scalar(b, c, 1, mut fb, to, 1)
+        copy_scalar(b, c, 2, mut fb, to, 4)
+        // The library writes 0 for video, which has no channels. One is what audio has by default.
+        if c.byte(b, 3, 0) > 1 { copy_scalar(b, c, 3, mut fb, to, 1) }
+        copy_parameters(b, c, 4, mut fb, to)
+        let feedback = fb.set_vec(to, 5, c.count(b, 5))
+        for j in 0..c.count(b, 5) {
+            let f = c.item(b, 5, j)
+            let row = fb.put_table(feedback, j, 2)
+            copy_text(b, f, 0, mut fb, row)
+            if !f.bytes(b, 1).is_empty() { copy_text(b, f, 1, mut fb, row) }
+        }
+    }
+    let exts = fb.set_vec(out, PARAMS_EXTS, src.count(b, PARAMS_EXTS))
+    for i in 0..src.count(b, PARAMS_EXTS) {
+        let x = src.item(b, PARAMS_EXTS, i)
+        let to = fb.put_table(exts, i, 4)
+        for f in 0..3u64 { copy_scalar(b, x, f, mut fb, to, 1) }
+        copy_parameters(b, x, 3, mut fb, to)
+    }
+    copy_encodings(b, src, PARAMS_ENCODINGS, mut fb, out, PARAMS_ENCODINGS)
+    let rtcp = src.child(b, PARAMS_RTCP)
+    let to = fb.set_table(out, PARAMS_RTCP, 2)
+    copy_text(b, rtcp, 0, mut fb, to)
+    copy_scalar(b, rtcp, 1, mut fb, to, 1)
+    copy_text(b, src, PARAMS_MSID, mut fb, out)
+}
+
+pub fn copy_encodings(b: [u8], src: Table, from_field: u64, mut fb: Fb, dst: u64, field: u64) {
+    let n = src.count(b, from_field)
+    let list = fb.set_vec(dst, field, n)
+    for i in 0..n {
+        let e = src.item(b, from_field, i)
+        let to = fb.put_table(list, i, 7)
+        copy_scalar(b, e, 0, mut fb, to, 4)
+        copy_text(b, e, 1, mut fb, to)
+        copy_scalar(b, e, 2, mut fb, to, 1)
+        // An encoding that names no codec uses the first one.
+        if !e.has(b, 2) && src.has(b, PARAMS_CODECS) && field == PARAMS_ENCODINGS { fb.set_u8(to, 2, src.item(b, PARAMS_CODECS, 0).byte(b, 1, 0)) }
+        if e.has(b, 3) {
+            let rtx = fb.set_table(to, 3, 1)
+            copy_scalar(b, e.child(b, 3), 0, mut fb, rtx, 4)
+        }
+        copy_scalar(b, e, 4, mut fb, to, 1)
+        copy_text(b, e, 5, mut fb, to)
+        copy_scalar(b, e, 6, mut fb, to, 8)
+    }
+}
+
+priv fn copy_parameters(b: [u8], src: Table, field: u64, mut fb: Fb, dst: u64) {
+    let n = src.count(b, field)
+    let list = fb.set_vec(dst, field, n)
+    for i in 0..n {
+        let p = src.item(b, field, i)
+        let to = fb.put_table(list, i, 3)
+        copy_text(b, p, 0, mut fb, to)
+        let kind = p.byte(b, 1, 0)
+        let value = p.child(b, 2)
+        fb.set_u8(to, 1, kind)
+        let v = fb.set_table(to, 2, 1)
+        match kind {
+            1 => copy_scalar(b, value, 0, mut fb, v, 1)
+            2 => copy_scalar(b, value, 0, mut fb, v, 4)
+            3 => copy_scalar(b, value, 0, mut fb, v, 8)
+            4 => copy_text(b, value, 0, mut fb, v)
+            _ => {
+                let items: Vec<u64> = []
+                for j in 0..value.count(b, 0) { items.push(value.nth(b, 0, j, 4)) }
+                fb.set_scalars(v, 0, items, 4)
+            }
+        }
+    }
+}
+
+/// Copies an `RtpMapping` table into field `field` of `dst`.
+pub fn copy_mapping(b: [u8], src: Table, mut fb: Fb, dst: u64, field: u64) {
+    let out = fb.set_table(dst, field, 2)
+    let codecs = fb.set_vec(out, 0, src.count(b, 0))
+    for i in 0..src.count(b, 0) {
+        let to = fb.put_table(codecs, i, 2)
+        for f in 0..2u64 { copy_scalar(b, src.item(b, 0, i), f, mut fb, to, 1) }
+    }
+    let encodings = fb.set_vec(out, 1, src.count(b, 1))
+    for i in 0..src.count(b, 1) {
+        let e = src.item(b, 1, i)
+        let to = fb.put_table(encodings, i, 3)
+        copy_text(b, e, 0, mut fb, to)
+        copy_scalar(b, e, 1, mut fb, to, 4)
+        copy_scalar(b, e, 2, mut fb, to, 4)
+    }
+}

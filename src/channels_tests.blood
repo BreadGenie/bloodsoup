@@ -1,0 +1,32 @@
+namespace soup
+
+test "labels survive the way to another router" {
+    let l = Labels.none()
+    l.channels = [1u16, 2, 0x203]
+    for bits in 0..4u64 {
+        l.needed = if bits & 1 != 0 { .Some(0x405) } else { .None }
+        l.unwanted = if bits & 2 != 0 { .Some(0x607) } else { .None }
+        let b = l.wrap(b"hello")
+        let got = read_labels(b)
+        assert got.channels == l.channels && got.needed == l.needed && got.unwanted == l.unwanted
+        assert b[got.size..] == b"hello"
+        for n in 0..got.size { assert read_labels(b[..n]).size == 0 }
+    }
+}
+
+test "labels look the way mediasoup's workers write them" {
+    let l = Labels.none()
+    l.channels = [1u16]
+    l.needed = .Some(4)
+    l.unwanted = .Some(5)
+    assert l.wrap(b"zz") == b"\xa5\xf0\x9c\xb3\xd6\xe1\xf2\x8f\x00\x01\x00\x01\x00\x04\x00\x05zz"
+}
+
+test "a pipe lets through what somebody behind it may want" {
+    let l = Labels.none()
+    l.unwanted = .Some(9)
+    assert wants_message([9u16], l, true) && !wants_message([9u16], l, false)
+    l.needed = .Some(4)
+    assert wants_message([], l, true) && !wants_message([], l, false)
+    assert !wants_message([9u16], l, true) && wants_message([4u16], l, true)
+}

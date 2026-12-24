@@ -1,0 +1,169 @@
+namespace soup
+
+/// A publisher of two simulcast streams, one subscriber behind a link, and its feedback.
+struct Viewer {
+    e: Engine
+    tx: Tx
+    browser: Arrivals
+    ms: u64
+    bps: u64
+    room_us: u64
+    longer: u64
+    free_at: u64
+    /// `(arrives, number)`.
+    media: std.VecDeque<(u64, u16)>
+    seqs: [u64; 2]
+    bytes: [u64; 2]
+    plis: u64
+    key_at: u64
+    got: u64
+    audio: bool
+    /// The larger stream has only every so many pictures.
+    every: u64
+}
+
+fn viewer_of(low: u64, high: u64, audio: bool) -> Viewer fails { std.crypto.AeadError } {
+    let e = test_room(1, true)?
+    for t in 0..2u64 { without_srtp(mut e.transports[t]) }
+    e.transports[1].limits.bwe = true
+    e.transports[1].estimate()
+    e.producers[0].shape = TYPE_SIMULCAST
+    e.producers[0].feeds = [Feed.new(.Vp8, 1, 1), Feed.new(.Vp8, 1, 1)]
+    e.producers[0].streams.push(Stream.new(8, 0, 71))
+    let _ = add_route(mut e.transports[0].routes, Route { ssrc: 8, producer: 0, stream: 1, rtx: false })
+    e.consumers[0].twcc_id = 5
+    e.producers[0].params.encodings[0].max_bitrate = 2_500_000
+    e.consumers[0].shape = TYPE_SIMULCAST
+    e.consumers[0].outs[0] = Out.new(900, 1900, Selector.new(.Streams, .Vp8, 2, 2, 1, 90000, first_seq(900)))
+    e.consumers[0].outs[0].sel.aim(0, 0)
+    e.share_soon(1, 1000)
+    Viewer {
+        e, tx: Tx.new(), browser: Arrivals.new(), ms: 0, bps: 50_000_000, room_us: 300_000, longer: 0, free_at: 0, media: std.VecDeque.new(),
+        seqs: [100, 200], bytes: [low / 240, high / 240], plis: 0, key_at: 1, got: 0, audio, every: 1,
+    }
+}
+
+fn viewer_number(b: [u8]) -> Option<u16> {
+    let .Some(h) = rtp_parse(b) else { return .None }
+    let got: Option<u16> = .None
+    h.each_ext(b) { id, from_, to => if id == 5 && to - from_ == 2 { got = .Some(std.bytes.load_u16_be(b, from_)) } }
+    got
+}
+
+fn Viewer.picture(mut w: Viewer, s: u64, key: bool, now: u64) {
+    let left = if key { 6 * w.bytes[s] } else { w.bytes[s] }
+    let first = true
+    while left > 0 {
+        let n = std.num.min(left, 1100)
+        left -= n
+        let b = bare_packet(w.seqs[s] & 0xffff, std.num.max(n, 20))
+        b[1] = if left == 0 { 0xe0 } else { 96 }
+        b[11] = 7 + s.to_u8()
+        b.put_u32_be(4, (now * 9 / 100).to_u32())
+        let head: [u8; 7] = [if first { 0x10 } else { 0u8 }, if key { 0 } else { 1u8 }, 0, 0, 0x9d, 1, 0x2a]
+        for i in 0..7u64 { b[12 + i] = head[i] }
+        w.e.receive(0, test_addr(1000), b, now, mut w.tx)
+        w.seqs[s] += 1
+        first = false
+    }
+}
+
+fn Viewer.carry(mut w: Viewer, now: u64) {
+    for r in w.tx.runs {
+        let at = r.off.to_u64()
+        let end = at + r.len.to_u64()
+        while at < end {
+            let b = w.tx.buf[at..std.num.min(at + r.seg.to_u64(), end)]
+            at += r.seg.to_u64()
+            if r.to.port != 1001 || is_rtcp(b) { continue }
+            let .Some(n) = viewer_number(b) else { continue }
+            w.free_at = std.num.max(w.free_at, now)
+            if w.free_at - now > w.room_us { continue }
+            w.free_at += b.len * 8_000_000 / w.bps
+            w.media.push_back((w.free_at + 20_000 + w.longer, n))
+            if std.bytes.load_u32_be(b, 8) == 900 { w.got += b.len }
+        }
+    }
+    w.tx.clear()
+}
+
+fn Viewer.step(mut w: Viewer) {
+    w.ms += 1
+    let now = 1_000_000 + w.ms * 1000
+    if w.ms % 33 == 0 {
+        let key = w.key_at != 0 && w.ms >= w.key_at
+        if key { w.key_at = 0 }
+        for s in 0..2u64 { if s == 0 || key || w.ms / 33 % w.every == 0 { w.picture(s, key, now) } }
+        for i in 0..w.e.plan() { w.e.send_to(i, now, mut w.tx) }
+        w.e.finish()
+    }
+    if w.audio && w.ms % 20 == 0 {
+        // Sound, numbered as Chromium has it.
+        let id = w.e.transports[1].numbered.wrapping_add(1)
+        w.e.transports[1].numbered = id
+        w.e.transports[1].bwe[0].sent(id, 100, now)
+        w.free_at = std.num.max(w.free_at, now) + 100 * 8_000_000 / w.bps
+        w.media.push_back((w.free_at + 20_000 + w.longer, id))
+    }
+    while w.media.front() is .Some(p) && p.0 <= now {
+        w.browser.record(p.1, p.0)
+        let _ = w.media.pop_front()
+    }
+    while w.browser.due <= now {
+        let out = std.bytes.Bytes.new()
+        put_empty_rr(mut out, 1)
+        w.browser.put_twcc(mut out, 1, 900)
+        w.e.receive(1, test_addr(1001), out, now, mut w.tx)
+    }
+    if w.e.due() <= now { w.e.tick(now, mut w.tx) }
+    let plis = w.e.producers[0].streams[0].plis + w.e.producers[0].streams[1].plis
+    if plis != w.plis {
+        w.plis = plis
+        if w.key_at == 0 { w.key_at = w.ms + 60 }
+    }
+    w.carry(now)
+    w.e.events.clear()
+}
+
+/// Kilobits of video per second over the next seconds.
+fn Viewer.run(mut w: Viewer, seconds: u64) -> u64 {
+    w.got = 0
+    for _ in 0..seconds * 1000 { w.step() }
+    w.got * 8 / 1000 / seconds
+}
+
+/// Video and nothing else, on a path that is below the lowest layer for a second and then wide open.
+test "a second on too narrow a path does not leave the viewer without a picture for good" {
+    let w = viewer_of(400_000, 1_500_000, false)?
+    assert w.run(10) > 1_000
+    w.bps = 300_000
+    let _ = w.run(1)
+    w.bps = 50_000_000
+    let _ = w.run(10)
+    assert w.run(20) > 300
+}
+
+/// The route gets 100 ms longer, and there is sound too.
+test "neither does a longer route" {
+    let w = viewer_of(400_000, 1_500_000, true)?
+    assert w.run(10) > 1_000
+    w.longer = 100_000
+    let _ = w.run(10)
+    assert w.run(20) > 300
+}
+
+test "a larger picture that hardly moves is left for the smaller one until it moves again" {
+    let w = viewer_of(200_000, 900_000, true)?
+    let _ = w.run(6)
+    assert w.e.consumers[0].outs[0].sel.layers() is .Some(a) && a.0 == 1
+    // The publisher's own link has become too narrow.
+    w.every = 10
+    let _ = w.run(3)
+    let plis = w.plis
+    let _ = w.run(10)
+    assert w.e.consumers[0].outs[0].sel.layers() is .Some(b) && b.0 == 0
+    assert w.plis == plis
+    w.every = 1
+    let _ = w.run(2)
+    assert w.e.consumers[0].outs[0].sel.layers() is .Some(c) && c.0 == 1
+}

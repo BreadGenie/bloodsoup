@@ -1,0 +1,276 @@
+/// An ICE-lite agent (RFC 8445): it answers the peer's connectivity checks and never sends its own.
+namespace soup
+
+/// Numbered as in mediasoup's `IceState`.
+@derive(Copy, Eq)
+pub enum IceState { New, Connected, Completed, Disconnected }
+
+/// One way to reach a peer: a socket or TCP connection, by its place in the caller's table, and the
+/// address at the other end.
+@derive(Copy)
+pub struct Path {
+    pub sock: u32
+    pub remote: Addr
+}
+
+@inline
+pub fn Path.same(a: Path, b: Path) -> bool { a.sock == b.sock && a.remote.same(b.remote) }
+
+/// What a call changed.
+@derive(Copy)
+pub struct IceChange {
+    /// [[Ice.state]] is different.
+    pub state: bool
+    /// [[Ice.selected]] is different.
+    pub selected: bool
+    /// The request came over a path not known before.
+    pub added: bool
+}
+
+@derive(Copy)
+struct IcePath {
+    path: Path
+    heard: u64
+}
+
+/// The credentials from before a restart.
+struct IceLogin {
+    ufrag: str
+    mac: HmacSha1
+}
+
+/// Paths kept at once. A peer has a few network interfaces, each perhaps over both UDP and TCP.
+const ICE_PATHS: u64 = 8
+
+pub struct Ice {
+    pub ufrag: str
+    pub pwd: str
+    pub state: IceState
+    /// Where to send. Set while connected or completed.
+    pub selected: Option<Path>
+    /// Paths the last call stopped accepting, for a caller that finds transports by path.
+    pub dropped: Vec<Path>
+    /// The ufrag the last call stopped accepting, or empty.
+    pub dropped_ufrag: str
+    priv mac: HmacSha1
+    priv old: Option<IceLogin>
+    priv paths: Vec<IcePath>
+    /// The highest nomination value the peer has sent.
+    priv nomination: Option<u32>
+    priv consent_us: u64
+    priv heard: u64
+}
+
+/// `consent_s` is how many seconds the peer may be silent before it counts as gone, zero for ever.
+pub fn Ice.new(move ufrag: str, move pwd: str, consent_s: u8) -> Ice {
+    let mac = HmacSha1.new(pwd)
+    Ice {
+        ufrag, pwd, state: .New, selected: .None, dropped: Vec.with_capacity(ICE_PATHS), dropped_ufrag: "", mac,
+        old: .None, paths: Vec.with_capacity(ICE_PATHS), nomination: .None, consent_us: consent_s.to_u64() * 1_000_000,
+        heard: 0,
+    }
+}
+
+/// Changes the credentials. The old ones work until the peer uses the new ones. When the peer never
+/// used the ones being replaced, those stop at once and the ones it does use go on working.
+pub fn Ice.restart(mut i: Ice, move ufrag: str, move pwd: str) {
+    i.forget()
+    let mac = std.mem.replace(mut i.mac, HmacSha1.new(pwd))
+    let was = std.mem.replace(mut i.ufrag, move ufrag)
+    i.pwd = pwd
+    if i.old is .None {
+        i.old = .Some(IceLogin { ufrag: was, mac })
+    } else {
+        i.dropped_ufrag = was
+    }
+}
+
+priv fn Ice.forget(mut i: Ice) {
+    i.dropped.clear()
+    i.dropped_ufrag = ""
+}
+
+/// Whether the peer has proven it can use this path, so that its media may come from there.
+@inline
+pub fn Ice.knows(i: Ice, path: Path) -> bool {
+    if i.selected is .Some(s) && s.same(path) { return true }
+    i.find(path) < i.paths.len()
+}
+
+/// The path's place, or the number of paths when it is unknown.
+priv fn Ice.find(i: Ice, path: Path) -> u64 {
+    let at: u64 = 0
+    while at < i.paths.len() && !i.paths[at].path.same(path) { at += 1 }
+    at
+}
+
+/// Handles a STUN message and leaves the reply for the same path in `out`, or leaves it empty.
+pub fn Ice.receive(mut i: Ice, data: [u8], path: Path, now: u64, mut out: std.bytes.Bytes) -> IceChange {
+    let change = IceChange { state: false, selected: false, added: false }
+    i.forget()
+    out.clear()
+    let .Some(s) = stun_parse(data) else { return change }
+    // The agent sends no requests, so it expects no responses either.
+    if s.class != .Request { return change }
+    if s.method != STUN_BINDING || s.malformed || s.user == 0 || s.integrity == 0 {
+        stun_error(data, 400, [], mut out)
+        stun_end(mut out)
+        return change
+    }
+    let user = data[s.user..s.user + s.user_len]
+    let restarted = false
+    if ice_user_is(user, i.ufrag) && s.is_signed_by(data, i.mac) {
+        if !ice_answer(s, data, path, i.mac, mut out) { return change }
+        restarted = i.old is .Some(_)
+    } else if i.old is .Some(old) && ice_user_is(user, old.ufrag) && s.is_signed_by(data, old.mac) {
+        if !ice_answer(s, data, path, old.mac, mut out) { return change }
+    } else {
+        stun_error(data, 401, [], mut out)
+        stun_end(mut out)
+        return change
+    }
+    if restarted {
+        if std.mem.take(mut i.old) is .Some(old) { i.dropped_ufrag = old.ufrag }
+        // The peer counts nominations from the start again.
+        i.nomination = .None
+    }
+    i.heard = now
+    change.added = i.keep(path, now)
+
+    let live = i.state is .Connected | .Completed
+    let nominated = s.use_candidate
+    if s.nomination is .Some(value) {
+        // Requests may arrive out of order, so an older nomination does not undo a newer one.
+        nominated = !live || i.nomination is .None || i.nomination is .Some(top) && value > top
+        if nominated { i.nomination = .Some(value) }
+    }
+    if nominated || !live {
+        change.selected = !(i.selected is .Some(old) && old.same(path))
+        i.selected = .Some(path)
+        let state: IceState = if nominated { .Completed } else { .Connected }
+        change.state = i.state != state
+        i.state = state
+    }
+    change
+}
+
+/// Whether a USERNAME is `ufrag:` and then anything.
+priv fn ice_user_is(user: [u8], ufrag: [u8]) -> bool {
+    user.len > ufrag.len && user[ufrag.len] == 0x3a && user[..ufrag.len] == ufrag
+}
+
+/// Writes the reply to a request whose sender is known, and returns whether it is a success.
+priv fn ice_answer(s: Stun, data: [u8], path: Path, mac: HmacSha1, mut out: std.bytes.Bytes) -> bool {
+    let code: u16 = 0
+    if s.unknown_len > 0 {
+        code = 420
+    } else if s.priority is .None {
+        code = 400
+    } else if s.controlled {
+        // A lite agent cannot take the controlling role, so the peer has to.
+        code = 487
+    }
+    if code == 0 {
+        stun_success(data, path.remote, mac, mut out)
+        return true
+    }
+    stun_error(data, code, s.unknown[..s.unknown_len], mut out)
+    stun_sign(mut out, mac)
+    stun_end(mut out)
+    false
+}
+
+/// Records that a path works and returns whether it is new. When there are too many, the one silent
+/// for longest goes, but never the selected one.
+priv fn Ice.keep(mut i: Ice, path: Path, now: u64) -> bool {
+    let at = i.find(path)
+    if at < i.paths.len() {
+        i.paths[at].heard = now
+        return false
+    }
+    if at == ICE_PATHS {
+        let oldest: u64 = ICE_PATHS
+        for k in 0..ICE_PATHS {
+            if i.selected is .Some(s) && s.same(i.paths[k].path) { continue }
+            if oldest == ICE_PATHS || i.paths[k].heard < i.paths[oldest].heard { oldest = k }
+        }
+        i.dropped.push(i.paths[oldest].path)
+        i.paths[oldest] = IcePath { path, heard: now }
+        return true
+    }
+    i.paths.push(IcePath { path, heard: now })
+    true
+}
+
+/// Forgets every path over a socket or TCP connection that closed. If the selected one was among
+/// them, the path heard from last takes over.
+pub fn Ice.remove(mut i: Ice, sock: u32) -> IceChange {
+    let change = IceChange { state: false, selected: false, added: false }
+    i.forget()
+    for p in i.paths {
+        if p.path.sock == sock { i.dropped.push(p.path) }
+    }
+    i.paths.retain { p => p.path.sock != sock }
+    if !(i.selected is .Some(s) && s.sock == sock) { return change }
+    if i.paths.len() == 0 { return i.disconnect() }
+    let latest = i.paths[0]
+    for p in i.paths {
+        if p.heard > latest.heard { latest = p }
+    }
+    i.selected = .Some(latest.path)
+    // The peer never nominated this one, so whatever it nominates next counts.
+    i.nomination = .None
+    change.selected = true
+    change
+}
+
+/// Stops accepting anything, which leaves every path in [[Ice.dropped]]. Returns the ufrags that worked.
+pub fn Ice.close(mut i: Ice) -> Vec<str> {
+    i.forget()
+    let _ = i.disconnect()
+    let names = [i.ufrag.clone()]
+    if std.mem.take(mut i.old) is .Some(old) { names.push(old.ufrag) }
+    names
+}
+
+priv fn Ice.disconnect(mut i: Ice) -> IceChange {
+    for p in i.paths { i.dropped.push(p.path) }
+    i.paths.clear()
+    i.selected = .None
+    i.nomination = .None
+    i.state = .Disconnected
+    IceChange { state: true, selected: true, added: false }
+}
+
+/// When [[Ice.tick]] next has something to do. It moves with every request, so ask again before
+/// acting on an old answer. The largest `u64` means never.
+@inline
+pub fn Ice.deadline(i: Ice) -> u64 {
+    if i.consent_us == 0 || !(i.state is .Connected | .Completed) { std.u64.MAX } else { i.heard + i.consent_us }
+}
+
+/// Disconnects when the peer has been silent for too long (RFC 7675).
+pub fn Ice.tick(mut i: Ice, now: u64) -> IceChange {
+    i.forget()
+    if now < i.deadline() { return IceChange { state: false, selected: false, added: false } }
+    i.disconnect()
+}
+
+/// The priority of a host candidate (RFC 8445 section 5.1.2.1). `order` is its place among all
+/// candidates of the transport, in the order of its `listenInfos`: earlier ones win, as mediasoup's
+/// tests expect. Those of a `preferred` protocol beat all others.
+pub fn ice_candidate_priority(order: u64, preferred: bool) -> u32 {
+    let local: u32 = 0x7fff - std.num.min(order, 0x7fff).to_u32()
+    if preferred { local += 0x8000 }
+    // 126 is the RFC's type preference for host candidates, and 256 - 1 is for component 1.
+    (126 << 24) | (local << 8) | 255
+}
+
+/// ICE over TCP puts a 16-bit length before every packet (RFC 4571). Returns the length of the
+/// packet at the start of `b`, which is `b[2..2 + length]`, or `.None` until all of it has arrived.
+@inline
+pub fn tcp_frame(b: [u8]) -> Option<u64> {
+    if b.len < 2 { return .None }
+    let len = std.bytes.load_u16_be(b, 0).to_u64()
+    if len <= b.len - 2 { .Some(len) } else { .None }
+}

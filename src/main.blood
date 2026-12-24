@@ -1,0 +1,206 @@
+/// The worker process. mediasoup's library starts it with the channel on fds 3 and 4.
+namespace soup
+
+const CHANNEL_IN: i32 = 3
+const CHANNEL_OUT: i32 = 4
+/// Told by epoll when the channel, once full, has room again. Sockets count up from 1.
+const CHANNEL_ROOM: u32 = 0xffff_ffff
+/// Told by epoll when a signal asks the worker to stop.
+const STOP: u32 = 0xffff_fffe
+const MESSAGE_MAX: u64 = 8 << 20
+/// Bigger than any MTU media travels over, so 64 slots fit in L2.
+const SLOT: u64 = 1600
+/// Batches of 64 datagrams a socket may read before timers and the channel get a turn.
+const TURNS: u64 = 4
+pub const SEND_AT: u64 = 192 << 10
+/// Tells the library its settings were wrong.
+const EXIT_BAD_SETTINGS: u8 = 42
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    provide { Io, Ssl } { run(args) }
+}
+
+fn run(args: [str]) -> u8 needs { Io, Ssl } {
+    let .Some(settings) = read_settings(args) else { return EXIT_BAD_SETTINGS }
+    if Io.setup(CHANNEL_IN, CHANNEL_OUT) != 0 { return EXIT_BAD_SETTINGS }
+    let ep = Io.epoll_open()
+    if ep < 0 || Io.epoll_add(ep, CHANNEL_IN, 0) != 0 { return 1 }
+    let stop = Io.stop_fd()
+    if stop < 0 || Io.epoll_add(ep, stop, STOP) != 0 { return 1 }
+    let c = Control.new(ep, Io.wall_us() - Io.now_us(), move settings)
+    let tx = Tx.new()
+    // A given certificate must work now; one of our own can wait until it is needed.
+    if !c.settings.cert_file.is_empty() { c.dtls_context() catch { _ => return EXIT_BAD_SETTINGS } }
+    c.running(Io.pid())
+    serve(mut c, mut tx)
+    // Peers would otherwise wait for a worker that is gone.
+    c.close_transports(Io.now_us(), mut tx)
+    0
+}
+
+/// Works until the application or the system says stop.
+fn serve(mut c: Control, mut tx: Tx) needs { Io, Ssl } {
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let rx = Vec.zeroed_u8(64 * SLOT)
+    let lens: [u32; 64] = [0; 64]
+    let from_: [Addr; 64] = [Addr.none(); 64]
+    let arrived: [u64; 64] = [0; 64]
+    let tokens: [u32; 64] = [0; 64]
+    // UDP sockets that may have more to read.
+    let full: Vec<u64> = []
+    if !post(mut c) { return }
+    loop {
+        let n = Io.epoll_wait(c.ep, mut tokens, wait_ms(c.engine, Io.now_us())).to_u64()
+        let now = Io.now_us()
+        let control = false
+        for i in 0..n {
+            if tokens[i] == 0 {
+                control = true
+                continue
+            }
+            if tokens[i] == CHANNEL_ROOM { continue }
+            if tokens[i] == STOP { return }
+            let s = tokens[i].to_u64() - 1
+            if !c.engine.sockets[s].live { continue }
+            match c.engine.sockets[s].kind {
+                SOCKET_LISTENER => {
+                    // What waits for a connection now closed must not go to one that takes its slot.
+                    c.send(mut tx)
+                    c.accept(s, now)
+                }
+                SOCKET_STREAM => {
+                    c.flush_stream(s)
+                    c.read_stream(s, mut rx, now, mut tx)
+                }
+                _ => full.push(s)
+            }
+        }
+        // All that arrived is read before any of it is sent, so that a subscriber of many
+        // publishers gets their packets together.
+        for _ in 0..TURNS {
+            let more: u64 = 0
+            for i in 0..full.len() {
+                let s = full[i]
+                let got = Io.udp_recv(c.engine.sockets[s].fd, mut rx, SLOT.to_u32(), mut lens, mut from_, mut arrived).to_u64()
+                for j in 0..got {
+                    c.engine.arrived = arrived[j]
+                    c.receive(s, from_[j], rx[j * SLOT..j * SLOT + lens[j].to_u64()], now, mut tx)
+                    if tx.at >= SEND_AT { c.send(mut tx) }
+                }
+                c.engine.arrived = 0
+                if got == 64 {
+                    full[more] = s
+                    more += 1
+                }
+            }
+            forward(mut c, now, mut tx)
+            full.truncate(more)
+            if more == 0 { break }
+        }
+        full.clear()
+        if control {
+            if !read_channel(mut c, mut inbox, now, mut tx) { return }
+            // Direct transports send their packets through the channel.
+            forward(mut c, now, mut tx)
+        }
+        c.tick(now, mut tx)
+        c.send(mut tx)
+        c.report(now)
+        if !post(mut c) { return }
+    }
+}
+
+fn forward(mut c: Control, now: u64, mut tx: Tx) needs { Io } {
+    let n = c.engine.plan()
+    for i in 0..n {
+        c.engine.send_to(i, now, mut tx)
+        if tx.at >= SEND_AT { c.send(mut tx) }
+    }
+    c.engine.finish()
+}
+
+/// Sleeps until the next deadline, or for good when the worker is idle.
+fn wait_ms(e: Engine, now: u64) -> i32 {
+    let due = e.due()
+    if due == std.u64.MAX { return -1 }
+    if due <= now { 0 } else { ((due - now) / 1000 + 1).to_i32() }
+}
+
+/// Reads and handles whole messages. Returns false once the application is gone or says stop.
+fn read_channel(mut c: Control, mut inbox: std.bytes.Bytes, now: u64, mut tx: Tx) -> bool needs { Io, Ssl } {
+    let chunk: [u8; 16384] = [0; 16384]
+    loop {
+        let n = Io.read(CHANNEL_IN, mut chunk)
+        if n < 0 { return false }
+        if n == 0 { break }
+        inbox.push_bytes(chunk[..n.to_u64()])
+        if n < 16384 { break }
+    }
+    let at: u64 = 0
+    while inbox.len() - at >= 4 {
+        let len = std.bytes.load_u32_le(inbox.view_of(), at).to_u64()
+        if len > MESSAGE_MAX { return false }
+        if inbox.len() - at - 4 < len { break }
+        if !c.handle(inbox.view_of()[at + 4..at + 4 + len], now, mut tx) { return false }
+        at += 4 + len
+    }
+    inbox.consume(at)
+    true
+}
+
+/// Sends what is waiting for the application, as much as it has room for. An application that is
+/// busy must not hold up media. Returns false once it is gone.
+fn post(mut c: Control) -> bool needs { Io } {
+    if c.outbox.is_empty() { return true }
+    let n = Io.write(CHANNEL_OUT, c.outbox.view_of()[c.posted..])
+    if n < 0 { return false }
+    c.posted += n.to_u64()
+    let behind = c.posted < c.outbox.len()
+    if !behind {
+        c.outbox.clear()
+        c.posted = 0
+    } else if c.posted > c.outbox.len() / 2 {
+        c.outbox.consume(c.posted)
+        c.posted = 0
+    }
+    if behind == c.behind { return true }
+    c.behind = behind
+    // Gives back what a long wait took.
+    if !behind { c.outbox = std.bytes.Bytes.new() }
+    Io.epoll_room(c.ep, CHANNEL_OUT, CHANNEL_ROOM, if behind { 1 } else { 0 }) == 0
+}
+
+/// Reads the options the library passes, or returns `.None` if one is wrong. Unknown ones are
+/// ignored, so newer libraries still work.
+fn read_settings(args: [str]) -> Option<Settings> {
+    let s = Settings { log_level: "error", log_tags: [], min_port: DEFAULT_MIN_PORT, max_port: DEFAULT_MAX_PORT, cert_file: "", key_file: "" }
+    for arg in args {
+        let cut = arg.find("=") catch { _ => continue }
+        let name = arg[..cut]
+        let value = arg[cut + 1..]
+        if name == "--logLevel" {
+            if !is_log_level(value) { return .None }
+            s.log_level = value.clone()
+        } else if name == "--logTag" {
+            s.log_tags.push(value.clone())
+        } else if name == "--rtcMinPort" {
+            s.min_port = read_port(value)?
+        } else if name == "--rtcMaxPort" {
+            s.max_port = read_port(value)?
+        } else if name == "--dtlsCertificateFile" {
+            s.cert_file = value.clone()
+        } else if name == "--dtlsPrivateKeyFile" {
+            s.key_file = value.clone()
+        }
+    }
+    if s.min_port > s.max_port || s.cert_file.is_empty() != s.key_file.is_empty() { return .None }
+    // Port 0 would mean any port at all, also one above the highest.
+    if s.max_port != 0 { s.min_port = std.num.max(s.min_port, 1) }
+    .Some(move s)
+}
+
+fn read_port(text: str) -> Option<u32> {
+    let port = std.num.parse_u32(text) catch { _ => return .None }
+    if port > 65535 { .None } else { .Some(port) }
+}

@@ -1,0 +1,219 @@
+/// Data producers and data consumers: messages that travel over SCTP or straight to the application.
+namespace soup
+
+/// WebRTC always uses this port at both ends (RFC 8841).
+pub const SCTP_PORT: u32 = 5000
+
+const TYPE_DIRECT: u8 = 1
+
+priv fn read_stream(b: [u8], p: Table) -> StreamParams fails { Refused } {
+    if p.has(b, 2) && p.has(b, 3) { fail bad("cannot provide both maxPacketLifeTime and maxRetransmits") }
+    // RFC 8832 reserves the last number.
+    if p.short(b, 0) == 65535 { fail bad("streamId must not be greater than 65534") }
+    let lifetime = if p.has(b, 2) { p.short(b, 2).to_i32() } else { -1 }
+    let retransmits = if p.has(b, 3) { p.short(b, 3).to_i32() } else { -1 }
+    let reliable = lifetime < 0 && retransmits < 0
+    StreamParams { stream: p.short(b, 0).to_u16(), ordered: p.byte(b, 1, if reliable { 1 } else { 0 }) != 0, lifetime, retransmits }
+}
+
+priv fn put_stream_params(mut fb: Fb, parent: u64, field: u64, p: StreamParams) {
+    let out = fb.set_table(parent, field, 4)
+    fb.set_u16(out, 0, p.stream)
+    fb.set_bool(out, 1, p.ordered)
+    if p.lifetime >= 0 { fb.set_u32(out, 2, p.lifetime.to_u32()) }
+    if p.retransmits >= 0 { fb.set_u32(out, 3, p.retransmits.to_u32()) }
+}
+
+/// Checks that a transport can carry data of this type.
+priv fn Control.check_type(c: Control, b: [u8], direct: bool, params: Table, t: u64) fails { Refused } {
+    if direct != (c.engine.transports[t].kind == TRANSPORT_DIRECT) { fail bad("this transport cannot carry data of that type") }
+    if direct { return }
+    if c.engine.transports[t].sctp_params is .None { fail refused("SCTP not enabled in this transport") }
+    if params.at == 0 { fail bad("missing sctpStreamParameters") }
+}
+
+pub fn Control.produce_data(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) fails { Refused } {
+    let id = arg.text(b, 0)
+    c.fresh_id(id)?
+    let direct = arg.byte(b, 1, 0) == TYPE_DIRECT
+    c.check_type(b, direct, arg.child(b, 2), t)?
+    let params = read_stream(b, arg.child(b, 2))?
+    if !direct {
+        if find_route(c.engine.transports[t].data_in, params.stream.to_u32()) is .Some(_) { fail refused("streamId ${params.stream} already exists in this transport") }
+    }
+    let made = DataProducer {
+        live: true, id: id.clone(), transport: t.to_u32(), router: c.engine.transports[t].router, direct, params,
+        label: arg.text(b, 3), protocol: arg.text(b, 4), paused: arg.flag(b, 5), consumers: [], messages: 0, bytes: 0,
+    }
+    let p = free_slot(c.engine.data_producers) { x => !x.live }
+    put_slot(mut c.engine.data_producers, p, move made)
+    c.engine.transports[t].data_producers.push(p.to_u32())
+    // The browser has this channel open already, so it is done with the last one of that number.
+    c.engine.transports[t].forget_half(params.stream)
+    if !direct { let _ = add_route(mut c.engine.transports[t].data_in, Route { ssrc: params.stream.to_u32(), producer: p.to_u32(), stream: 0, rtx: false }) }
+    c.name(id, .DataProducer, p)
+    if c.engine.transports[t].sctp_ready { c.engine.start_sctp(t, now) }
+    c.dump_data_producer(res, p)
+}
+
+pub fn Control.consume_data(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) fails { Refused } {
+    let id = arg.text(b, 0)
+    c.fresh_id(id)?
+    let p = c.find(.DataProducer, arg.text(b, 1))?
+    if c.engine.data_producers[p].router != c.engine.transports[t].router { fail missing("DataProducer") }
+    let direct = arg.byte(b, 2, 0) == TYPE_DIRECT
+    c.check_type(b, direct, arg.child(b, 3), t)?
+    let params = read_stream(b, arg.child(b, 3))?
+    if !direct {
+        if find_route(c.engine.transports[t].data_out, params.stream.to_u32()) is .Some(_) { fail refused("streamId ${params.stream} already exists in this transport") }
+    }
+    let made = DataConsumer {
+        live: true, id: id.clone(), producer: p.to_u32(), transport: t.to_u32(), direct, params, label: arg.text(b, 4),
+        protocol: arg.text(b, 5), paused: arg.flag(b, 6), subchannels: [], low_threshold: 0, messages: 0, bytes: 0,
+    }
+    if c.engine.transports[t].sctp_params is .Some(s) { made.low_threshold = s.low_threshold }
+    for i in 0..arg.count(b, 7) { add_once(mut made.subchannels, arg.nth(b, 7, i, 2).to_u16()) }
+    let k = free_slot(c.engine.data_consumers) { x => !x.live }
+    put_slot(mut c.engine.data_consumers, k, move made)
+    c.engine.transports[t].data_consumers.push(k.to_u32())
+    if !direct { let _ = add_route(mut c.engine.transports[t].data_out, Route { ssrc: params.stream.to_u32(), producer: k.to_u32(), stream: 0, rtx: false }) }
+    c.engine.data_producers[p].consumers.push(k.to_u32())
+    c.name(id, .DataConsumer, k)
+    if !direct { c.engine.set_low_threshold(k, c.engine.data_consumers[k].low_threshold) }
+    if c.engine.transports[t].sctp_ready { c.engine.start_sctp(t, now) }
+    c.dump_data_consumer(res, k)
+}
+
+pub fn Control.close_data_consumer(mut c: Control, k: u64) {
+    c.engine.close_stream(k)
+    let t = c.engine.data_consumers[k].transport.to_u64()
+    forget(mut c.engine.transports[t].data_consumers, k)
+    forget_routes(mut c.engine.transports[t].data_out, k)
+    forget(mut c.engine.data_producers[c.engine.data_consumers[k].producer.to_u64()].consumers, k)
+    c.unname(c.engine.data_consumers[k].id.clone())
+    c.engine.data_consumers[k].live = false
+}
+
+pub fn Control.close_data_producer(mut c: Control, p: u64) {
+    while c.engine.data_producers[p].consumers.len() > 0 {
+        let k = c.engine.data_producers[p].consumers[0].to_u64()
+        c.engine.events.push(.DataProducerClosed(c.engine.data_consumers[k].id.clone()))
+        c.close_data_consumer(k)
+    }
+    let t = c.engine.data_producers[p].transport.to_u64()
+    // A browser's channel closes when the other direction of its stream does.
+    if !c.engine.data_producers[p].direct && !c.engine.data_producers[p].ended && c.engine.transports[t].has_channels() {
+        c.engine.reset_stream(t, c.engine.data_producers[p].params.stream)
+    }
+    forget(mut c.engine.transports[t].data_producers, p)
+    forget_routes(mut c.engine.transports[t].data_in, p)
+    c.unname(c.engine.data_producers[p].id.clone())
+    c.engine.data_producers[p].live = false
+}
+
+pub fn Control.pause_data_producer(mut c: Control, p: u64, pause: bool) {
+    if c.engine.data_producers[p].paused == pause { return }
+    c.engine.data_producers[p].paused = pause
+    for k in c.engine.data_producers[p].consumers.clone() { c.engine.events.push(.DataProducerPaused(k, pause)) }
+}
+
+/// A message the application sends through its own data producer.
+pub fn Control.direct_message(mut c: Control, b: [u8], body: Table, p: u64, now: u64) {
+    if !c.engine.data_producers[p].direct { return }
+    let labels = Labels.none()
+    for i in 0..body.count(b, 2) { labels.channels.push(body.nth(b, 2, i, 2).to_u16()) }
+    if body.has(b, 3) { labels.needed = .Some(body.short(b, 3).to_u16()) }
+    if body.has(b, 4) { labels.unwanted = .Some(body.short(b, 4).to_u16()) }
+    c.engine.publish(p, body.word(b, 0), body.bytes(b, 1), labels, now)
+}
+
+priv fn has_channel(mine: [u16], x: u16) -> bool {
+    for y in mine { if x == y { return true } }
+    false
+}
+
+/// Whether a consumer's subchannels let a message through. One sent to no subchannel is for all.
+///
+/// A pipe speaks for the consumers behind it. Without subchannels of its own it knows nothing about
+/// theirs, and one of them not wanting a message says nothing about the others.
+fn wants_message(mine: [u16], l: Labels, pipe: bool) -> bool {
+    if pipe && mine.len == 0 { return true }
+    if l.needed is .Some(x) && !has_channel(mine, x) { return false }
+    if !pipe && l.unwanted is .Some(x) && has_channel(mine, x) { return false }
+    if l.channels.is_empty() { return true }
+    for x in l.channels { if has_channel(mine, x) { return true } }
+    false
+}
+
+/// Hands a message to everyone who consumes data producer `p`.
+pub fn Engine.publish(mut e: Engine, p: u64, ppid: u32, data: [u8], labels: Labels, now: u64) {
+    if data.len > e.transports[e.data_producers[p].transport.to_u64()].limits.max_receive_message.to_u64() { return }
+    e.data_producers[p].messages += 1
+    e.data_producers[p].bytes += data.len
+    if e.data_producers[p].paused { return }
+    for i in 0..e.data_producers[p].consumers.len() {
+        let k = e.data_producers[p].consumers[i].to_u64()
+        let pipe = e.transports[e.data_consumers[k].transport.to_u64()].kind == TRANSPORT_PIPE
+        if e.data_consumers[k].paused || !wants_message(e.data_consumers[k].subchannels, labels, pipe) { continue }
+        if e.data_consumers[k].direct {
+            e.data_consumers[k].messages += 1
+            e.data_consumers[k].bytes += data.len
+            e.events.push(.Message { consumer: k.to_u32(), ppid, data: data.to_vec() })
+        } else if pipe && labels.any() {
+            let _ = e.send_message(k, ppid, labels.wrap(data), now)
+        } else {
+            let _ = e.send_message(k, ppid, data, now)
+        }
+    }
+}
+
+pub fn Control.dump_data_producer(mut c: Control, res: u64, p: u64) {
+    let out = c.body(res, BODY_DATA_PRODUCER_DUMP, 6)
+    c.fb.set_bytes(out, 0, c.engine.data_producers[p].id)
+    c.fb.set_bool(out, 1, c.engine.data_producers[p].direct)
+    if !c.engine.data_producers[p].direct { put_stream_params(mut c.fb, out, 2, c.engine.data_producers[p].params) }
+    c.fb.set_bytes(out, 3, c.engine.data_producers[p].label)
+    c.fb.set_bytes(out, 4, c.engine.data_producers[p].protocol)
+    c.fb.set_bool(out, 5, c.engine.data_producers[p].paused)
+}
+
+pub fn Control.data_producer_stats(mut c: Control, res: u64, p: u64, now: u64) {
+    let out = c.body(res, BODY_DATA_PRODUCER_STATS, 6)
+    c.fb.set_u64(out, 0, now / 1000)
+    c.fb.set_bytes(out, 1, c.engine.data_producers[p].label)
+    c.fb.set_bytes(out, 2, c.engine.data_producers[p].protocol)
+    c.fb.set_u64(out, 3, c.engine.data_producers[p].messages)
+    c.fb.set_u64(out, 4, c.engine.data_producers[p].bytes)
+}
+
+pub fn put_channels(mut fb: Fb, parent: u64, field: u64, channels: [u16]) {
+    let list: Vec<u64> = []
+    for x in channels { list.push(x.to_u64()) }
+    fb.set_scalars(parent, field, list, 2)
+}
+
+pub fn Control.dump_data_consumer(mut c: Control, res: u64, k: u64) {
+    let out = c.body(res, BODY_DATA_CONSUMER_DUMP, 11)
+    let p = c.engine.data_consumers[k].producer.to_u64()
+    c.fb.set_bytes(out, 0, c.engine.data_consumers[k].id)
+    c.fb.set_bytes(out, 1, c.engine.data_producers[p].id)
+    c.fb.set_bool(out, 2, c.engine.data_consumers[k].direct)
+    if !c.engine.data_consumers[k].direct { put_stream_params(mut c.fb, out, 3, c.engine.data_consumers[k].params) }
+    c.fb.set_bytes(out, 4, c.engine.data_consumers[k].label)
+    c.fb.set_bytes(out, 5, c.engine.data_consumers[k].protocol)
+    c.fb.set_u32(out, 6, c.engine.buffered_amount(k))
+    c.fb.set_u32(out, 7, c.engine.data_consumers[k].low_threshold)
+    c.fb.set_bool(out, 8, c.engine.data_consumers[k].paused)
+    c.fb.set_bool(out, 9, c.engine.data_producers[p].paused)
+    put_channels(mut c.fb, out, 10, c.engine.data_consumers[k].subchannels)
+}
+
+pub fn Control.data_consumer_stats(mut c: Control, res: u64, k: u64, now: u64) {
+    let out = c.body(res, BODY_DATA_CONSUMER_STATS, 6)
+    c.fb.set_u64(out, 0, now / 1000)
+    c.fb.set_bytes(out, 1, c.engine.data_consumers[k].label)
+    c.fb.set_bytes(out, 2, c.engine.data_consumers[k].protocol)
+    c.fb.set_u64(out, 3, c.engine.data_consumers[k].messages)
+    c.fb.set_u64(out, 4, c.engine.data_consumers[k].bytes)
+    c.fb.set_u32(out, 5, c.engine.buffered_amount(k))
+}

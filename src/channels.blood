@@ -1,0 +1,277 @@
+/// SCTP associations of transports, and the messages data consumers send over them.
+///
+/// All associations share one [[SctpIo]]. What they have to say is written at the end of a turn by
+/// [[Control.flush_channels]], so messages sent in the same turn share packets.
+namespace soup
+
+/// The engine's half: associations with something to say, and where they say it.
+pub struct Channels {
+    pub io: SctpIo
+    /// Whose each packet in `io` is.
+    pub owners: Vec<u32>
+    /// Transports to flush.
+    pub busy: Vec<u32>
+}
+
+pub fn Channels.new() -> Channels { Channels { io: SctpIo.new(), owners: [], busy: [] } }
+
+/// Which of a data producer's consumers a message is for.
+pub struct Labels {
+    /// Goes to those subscribed to any of these, or to all when there are none.
+    pub channels: Vec<u16>
+    /// Only to those subscribed to this one, and never to those subscribed to that one.
+    pub needed: Option<u16>
+    pub unwanted: Option<u16>
+    /// Bytes they took in front of the message.
+    pub size: u64
+}
+
+pub fn Labels.none() -> Labels { Labels { channels: [], needed: .None, unwanted: .None, size: 0 } }
+
+/// Starts a message that carries labels between routers, as mediasoup's workers mark them. The last
+/// byte's low bits say whether a needed and an unwanted subchannel follow the list.
+const LABEL_MARK: [u8; 8] = b"\xa5\xf0\x9c\xb3\xd6\xe1\xf2\x8c"
+/// Room for labels beyond the largest message.
+const LABEL_ROOM: u64 = 4096
+
+/// Whether a message must say who it is for when it goes to another router.
+pub fn Labels.any(l: Labels) -> bool { !l.channels.is_empty() || l.needed is .Some(_) || l.unwanted is .Some(_) }
+
+/// A message with its labels in front.
+pub fn Labels.wrap(l: Labels, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(LABEL_MARK)
+    if l.needed is .Some(_) { out[7] |= 2 }
+    if l.unwanted is .Some(_) { out[7] |= 1 }
+    out.push_u16_be(l.channels.len().to_u16())
+    for x in l.channels { out.push_u16_be(x) }
+    if l.needed is .Some(x) { out.push_u16_be(x) }
+    if l.unwanted is .Some(x) { out.push_u16_be(x) }
+    out.push_bytes(data)
+    out
+}
+
+/// Reads the labels in front of a message. One without any is all message.
+pub fn read_labels(b: [u8]) -> Labels {
+    let l = Labels.none()
+    if b.len < 10 || b[..7] != LABEL_MARK[..7] || b[7] & 0xfc != LABEL_MARK[7] { return l }
+    let n = std.bytes.load_u16_be(b, 8).to_u64()
+    let end = 10 + 2 * n
+    let needed = b[7] & 2 != 0
+    let unwanted = b[7] & 1 != 0
+    if needed { end += 2 }
+    if unwanted { end += 2 }
+    if b.len < end { return l }
+    for i in 0..n { l.channels.push(std.bytes.load_u16_be(b, 10 + 2 * i)) }
+    if unwanted { l.unwanted = .Some(std.bytes.load_u16_be(b, end - 2)) }
+    if needed { l.needed = .Some(std.bytes.load_u16_be(b, 10 + 2 * n)) }
+    l.size = end
+    l
+}
+
+/// Gives a transport the association its options ask for.
+pub fn Transport.add_sctp(mut t: Transport, seed: [u8]) {
+    let .Some(p) = t.sctp_params else { return }
+    let extra = if t.kind == TRANSPORT_PIPE { LABEL_ROOM } else { 0 }
+    t.sctp.push(Sctp.new(SctpOptions {
+        max_send: t.limits.max_send_message.to_u64() + extra, max_receive: t.limits.max_receive_message.to_u64() + extra,
+        send_buffer: p.send_buffer.to_u64(), stream_buffer: p.per_stream.to_u64(), receive_window: p.window,
+        low_threshold: p.low_threshold.to_u64(), zero_checksum: p.zero_checksum,
+    }, seed))
+}
+
+/// Marks a transport's association as having something to say.
+pub fn Engine.stir(mut e: Engine, t: u64) {
+    if e.transports[t].stirred { return }
+    e.transports[t].stirred = true
+    e.channels.busy.push(t.to_u32())
+}
+
+/// Starts the association once packets can leave. Harmless when it runs already.
+///
+/// Browsers know nothing of SCTP until their application opens a data channel. An association
+/// without anything to carry would only fail, so it waits for a data producer or data consumer.
+pub fn Engine.start_sctp(mut e: Engine, t: u64, now: u64) {
+    e.transports[t].sctp_ready = true
+    if e.transports[t].sctp.is_empty() || (e.transports[t].data_producers.is_empty() && e.transports[t].data_consumers.is_empty()) { return }
+    e.transports[t].sctp[0].connect(now, mut e.channels.io)
+    e.settle_sctp(t, now)
+    e.stir(t)
+}
+
+/// Takes one SCTP packet from the peer.
+pub fn Engine.receive_sctp(mut e: Engine, t: u64, packet: [u8], now: u64) {
+    if e.transports[t].sctp.is_empty() { return }
+    e.transports[t].sctp[0].receive(packet, now, mut e.channels.io)
+    e.settle_sctp(t, now)
+    e.stir(t)
+}
+
+/// Tells the peer that a transport's association is over.
+pub fn Engine.end_sctp(mut e: Engine, t: u64, now: u64) {
+    if e.transports[t].sctp.is_empty() { return }
+    e.transports[t].sctp[0].abort(mut e.channels.io)
+    e.settle_sctp(t, now)
+}
+
+/// Acts on what the last call to an association brought: marks its packets as its own, and hands
+/// its messages on.
+priv fn Engine.settle_sctp(mut e: Engine, t: u64, now: u64) {
+    while e.channels.owners.len() < e.channels.io.lens.len() { e.channels.owners.push(t.to_u32()) }
+    if e.channels.io.events.is_empty() { return }
+    // Taken out, because passing a message on touches the rest of the engine.
+    let events = std.mem.replace(mut e.channels.io.events, [])
+    let data = std.mem.replace(mut e.channels.io.data, [])
+    for event in events {
+        match event {
+            .State(state) => {
+                e.transports[t].sctp_state = sctp_state_number(state)
+                if state == .Connected {
+                    e.transports[t].sctp_streams = (e.transports[t].sctp[0].out_streams, e.transports[t].sctp[0].in_streams)
+                    e.events.push(.SctpStreams(t.to_u32()))
+                    e.restore_thresholds(t)
+                }
+                e.events.push(.SctpState(t.to_u32(), e.transports[t].sctp_state))
+                if state == .Failed { e.log(LOG_WARN, "sctp", "SCTP association failed in transport ${e.transports[t].id}") }
+            }
+            .Message { stream, ppid, at, len } => {
+                let .Some(r) = find_route(e.transports[t].data_in, stream.to_u32()) else { continue }
+                let labels = if e.transports[t].kind == TRANSPORT_PIPE { read_labels(data[at..at + len]) } else { Labels.none() }
+                e.publish(r.producer.to_u64(), ppid, data[at + labels.size..at + len], labels, now)
+            }
+            .PeerReset(stream) => { if e.transports[t].has_channels() { e.answer_reset(t, stream) } }
+            .BufferedLow(stream) => {
+                let .Some(r) = find_route(e.transports[t].data_out, stream.to_u32()) else { continue }
+                e.events.push(.BufferedLow { consumer: r.producer, amount: e.buffered_amount(r.producer.to_u64()) })
+            }
+            .Restarted => {
+                e.transports[t].half_closed.clear()
+                e.restore_thresholds(t)
+            }
+        }
+    }
+    // Keeps the room it grew, unless one large message made it huge.
+    events.clear()
+    data.clear()
+    e.channels.io.events = move events
+    if data.cap() <= 1 << 18 { e.channels.io.data = move data }
+}
+
+/// Whether the peer is a browser, whose streams are data channels.
+fn Transport.has_channels(t: Transport) -> bool { t.sctp_params is .Some(p) && p.data_channel }
+
+/// A browser lets go of a closed channel's number once both directions were reset. Each side has to
+/// do so once for each channel: a second reset could hit the next channel with that number.
+priv fn Engine.answer_reset(mut e: Engine, t: u64, stream: u16) {
+    if e.transports[t].half_closed.contains(stream) {
+        e.transports[t].forget_half(stream)
+        return
+    }
+    e.transports[t].sctp[0].reset(stream)
+    if find_route(e.transports[t].data_in, stream.to_u32()) is .Some(r) { e.data_producers[r.producer.to_u64()].ended = true }
+    if find_route(e.transports[t].data_out, stream.to_u32()) is .Some(r) { e.data_consumers[r.producer.to_u64()].ended = true }
+}
+
+fn Transport.forget_half(mut t: Transport, stream: u16) { t.half_closed.retain({ x => x != stream }) }
+
+/// Tells an association that begins from nothing what its data consumers want.
+priv fn Engine.restore_thresholds(mut e: Engine, t: u64) {
+    for i in 0..e.transports[t].data_consumers.len() {
+        let k = e.transports[t].data_consumers[i].to_u64()
+        e.set_low_threshold(k, e.data_consumers[k].low_threshold)
+    }
+}
+
+priv fn sctp_state_number(s: SctpState) -> u8 { match s { .New => 0, .Connecting => 1, .Connected => 2, .Failed => 3, .Closed => 4 } }
+
+/// Sends a message on a data consumer's stream. Before the association is up it waits in the buffer.
+pub fn Engine.send_message(mut e: Engine, k: u64, ppid: u32, data: [u8], now: u64) -> SctpSend {
+    let t = e.data_consumers[k].transport.to_u64()
+    if e.transports[t].sctp.is_empty() { return .Closed }
+    let how = SctpDelivery { ordered: e.data_consumers[k].params.ordered, lifetime_ms: limit_of(e.data_consumers[k].params.lifetime), max_retransmits: limit_of(e.data_consumers[k].params.retransmits) }
+    // The browser no longer listens on a channel it closed, and would take this for the next one's.
+    let done = if e.data_consumers[k].ended { .Queued } else { e.transports[t].sctp[0].send(e.data_consumers[k].params.stream, ppid, data, how, now) }
+    if done == .Queued {
+        e.data_consumers[k].messages += 1
+        e.data_consumers[k].bytes += data.len
+        e.stir(t)
+    } else if done == .Full {
+        e.events.push(.BufferFull(k.to_u32()))
+    }
+    done
+}
+
+priv fn limit_of(x: i32) -> Option<u16> { if x < 0 { .None } else { .Some(x.to_u16()) } }
+
+/// Bytes a data consumer has queued and not yet sent.
+pub fn Engine.buffered_amount(e: Engine, k: u64) -> u32 {
+    let t = e.data_consumers[k].transport.to_u64()
+    if e.data_consumers[k].direct || e.transports[t].sctp.is_empty() { return 0 }
+    e.transports[t].sctp[0].buffered(e.data_consumers[k].params.stream).to_u32()
+}
+
+pub fn Engine.set_low_threshold(mut e: Engine, k: u64, bytes: u32) {
+    e.data_consumers[k].low_threshold = bytes
+    let t = e.data_consumers[k].transport.to_u64()
+    if e.data_consumers[k].direct || e.transports[t].sctp.is_empty() { return }
+    e.transports[t].sctp[0].set_low_threshold(e.data_consumers[k].params.stream, bytes.to_u64())
+}
+
+/// Ends the stream of a data consumer that is closing.
+pub fn Engine.close_stream(mut e: Engine, k: u64) {
+    let t = e.data_consumers[k].transport.to_u64()
+    if !e.data_consumers[k].direct && !e.data_consumers[k].ended { e.reset_stream(t, e.data_consumers[k].params.stream) }
+}
+
+/// Ends what we send on a stream, which tells a browser that the data channel is closed.
+pub fn Engine.reset_stream(mut e: Engine, t: u64, stream: u16) {
+    if e.transports[t].sctp.is_empty() { return }
+    if e.transports[t].has_channels() { add_once(mut e.transports[t].half_closed, stream) }
+    e.transports[t].sctp[0].reset(stream)
+    e.stir(t)
+}
+
+/// Sends everything associations have to say.
+pub fn Control.flush_channels(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    // Passing a message on can stir other associations, so new work may appear on the way.
+    let at: u64 = 0
+    while at < c.engine.channels.busy.len() {
+        let t = c.engine.channels.busy[at].to_u64()
+        at += 1
+        c.engine.transports[t].stirred = false
+        if !c.engine.transports[t].live || c.engine.transports[t].sctp.is_empty() { continue }
+        loop {
+            let more = c.engine.transports[t].sctp[0].flush(now, mut c.engine.channels.io)
+            c.engine.settle_sctp(t, now)
+            c.send_packets(now, mut tx)
+            if !more { break }
+        }
+        let due = c.engine.transports[t].sctp[0].due()
+        if due != std.u64.MAX { c.engine.wake(t, due) }
+    }
+    c.engine.channels.busy.clear()
+    c.send_packets(now, mut tx)
+}
+
+/// Sends the packets waiting in the shared buffer, inside DTLS for WebRTC transports.
+pub fn Control.send_packets(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    let at: u64 = 0
+    for i in 0..c.engine.channels.owners.len() {
+        let t = c.engine.channels.owners[i].to_u64()
+        let len = c.engine.channels.io.lens[i].to_u64()
+        if c.engine.transports[t].kind == TRANSPORT_WEBRTC {
+            let r = c.engine.transports[t].rtc.to_u64()
+            if r != NO_RTC && c.rtcs[r].dtls.write(c.engine.channels.io.buf[at..at + len]) { c.flush_dtls(t, now, mut tx) }
+        } else if c.engine.dest(t) is .Some(d) {
+            let room = tx.reserve(len, d)
+            let _ = std.slice.copy_bytes(mut tx.buf[room..room + len], c.engine.channels.io.buf[at..at + len])
+            tx.commit(len, d)
+            c.engine.transports[t].sent.add(len, now)
+        }
+        at += len
+    }
+    c.engine.channels.owners.clear()
+    c.engine.channels.io.buf.clear()
+    c.engine.channels.io.lens.clear()
+    if tx.at >= SEND_AT { c.send(mut tx) }
+}

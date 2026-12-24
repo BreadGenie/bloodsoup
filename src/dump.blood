@@ -1,0 +1,502 @@
+/// What `dump()` and `getStats()` answer.
+namespace soup
+
+/// Union types of response bodies.
+const BODY_WORKER_DUMP: u8 = 1
+const BODY_ROUTER_DUMP: u8 = 4
+const BODY_PLAIN_DUMP: u8 = 9
+const BODY_PLAIN_STATS: u8 = 10
+const BODY_PIPE_DUMP: u8 = 12
+const BODY_PIPE_STATS: u8 = 13
+const BODY_DIRECT_DUMP: u8 = 14
+const BODY_DIRECT_STATS: u8 = 15
+const BODY_WEBRTC_DUMP: u8 = 17
+const BODY_WEBRTC_STATS: u8 = 18
+const BODY_PRODUCER_DUMP: u8 = 19
+const BODY_PRODUCER_STATS: u8 = 20
+const BODY_CONSUMER_DUMP: u8 = 21
+const BODY_CONSUMER_STATS: u8 = 22
+const BODY_DATA_PRODUCER_DUMP: u8 = 25
+const BODY_DATA_PRODUCER_STATS: u8 = 26
+const BODY_DATA_CONSUMER_DUMP: u8 = 28
+const BODY_DATA_CONSUMER_STATS: u8 = 29
+
+/// Variants of the `StatsData` union.
+const STATS_BASE: u8 = 1
+const STATS_RECV: u8 = 2
+const STATS_SEND: u8 = 3
+
+priv fn put_texts(mut fb: Fb, parent: u64, field: u64, texts: [str]) {
+    let list = fb.set_vec(parent, field, texts.len)
+    for i in 0..texts.len { fb.put_text(list, i, texts[i]) }
+}
+
+priv fn put_pair(mut fb: Fb, list: u64, i: u64, key: str, value: str) {
+    let row = fb.put_table(list, i, 2)
+    fb.set_bytes(row, 0, key)
+    fb.set_bytes(row, 1, value)
+}
+
+/// Trace event numbers from their bit set.
+priv fn put_traces(mut fb: Fb, parent: u64, field: u64, bits: u8) {
+    let list: Vec<u8> = []
+    for i in 0..8u8 {
+        if (bits >> i) & 1 == 1 { list.push(i) }
+    }
+    fb.set_bytes(parent, field, list)
+}
+
+pub fn Control.dump_worker(mut c: Control, res: u64) needs { Io } {
+    let servers: Vec<str> = []
+    let routers: Vec<str> = []
+    let requests = c.ids.keys()
+    let notifications: Vec<str> = []
+    for s in c.engine.servers { if s.live { servers.push(s.id.clone()) } }
+    for r in c.engine.routers { if r.live { routers.push(r.id.clone()) } }
+    let kinds = c.ids.values()
+    for i in 0..kinds.len() {
+        if kinds[i].0 is .Transport | .Producer | .DataProducer { notifications.push(requests[i].clone()) }
+    }
+    let out = c.body(res, BODY_WORKER_DUMP, 4)
+    c.fb.set_u32(out, 0, Io.pid().to_u32())
+    put_texts(mut c.fb, out, 1, servers)
+    put_texts(mut c.fb, out, 2, routers)
+    let handlers = c.fb.set_table(out, 3, 2)
+    put_texts(mut c.fb, handlers, 0, requests)
+    put_texts(mut c.fb, handlers, 1, notifications)
+}
+
+pub fn Control.dump_router(mut c: Control, res: u64, r: u64) {
+    let transports: Vec<str> = []
+    let observers: Vec<str> = []
+    // Each producer with what consumes it and what observes it.
+    let media: Vec<(str, Vec<str>, Vec<str>)> = []
+    let data: Vec<(str, Vec<str>)> = []
+    for t in c.engine.routers[r].transports { transports.push(c.engine.transports[t.to_u64()].id.clone()) }
+    for o in c.engine.routers[r].observers { observers.push(c.engine.observers[o.to_u64()].id.clone()) }
+    for t in c.engine.routers[r].transports {
+        for p in c.engine.transports[t.to_u64()].producers {
+            let consumers: Vec<str> = []
+            let watchers: Vec<str> = []
+            for k in c.engine.producers[p.to_u64()].consumers { consumers.push(c.engine.consumers[k.to_u64()].id.clone()) }
+            for o in c.engine.producers[p.to_u64()].observers { watchers.push(c.engine.observers[o.to_u64()].id.clone()) }
+            media.push((c.engine.producers[p.to_u64()].id.clone(), consumers, watchers))
+        }
+        for p in c.engine.transports[t.to_u64()].data_producers {
+            let consumers: Vec<str> = []
+            for k in c.engine.data_producers[p.to_u64()].consumers { consumers.push(c.engine.data_consumers[k.to_u64()].id.clone()) }
+            data.push((c.engine.data_producers[p.to_u64()].id.clone(), consumers))
+        }
+    }
+    let out = c.body(res, BODY_ROUTER_DUMP, 8)
+    c.fb.set_bytes(out, 0, c.engine.routers[r].id)
+    put_texts(mut c.fb, out, 1, transports)
+    put_texts(mut c.fb, out, 2, observers)
+    let consumers = c.fb.set_vec(out, 3, media.len())
+    for i in 0..media.len() { put_group(mut c.fb, consumers, i, media[i].0, media[i].1) }
+    let pairs: Vec<(str, str)> = []
+    for m in media { for k in m.1 { pairs.push((k.clone(), m.0.clone())) } }
+    let sources = c.fb.set_vec(out, 4, pairs.len())
+    for i in 0..pairs.len() { put_pair(mut c.fb, sources, i, pairs[i].0, pairs[i].1) }
+    let watchers = c.fb.set_vec(out, 5, media.len())
+    for i in 0..media.len() { put_group(mut c.fb, watchers, i, media[i].0, media[i].2) }
+    let channels = c.fb.set_vec(out, 6, data.len())
+    for i in 0..data.len() { put_group(mut c.fb, channels, i, data[i].0, data[i].1) }
+    pairs.clear()
+    for d in data { for k in d.1 { pairs.push((k.clone(), d.0.clone())) } }
+    let origins = c.fb.set_vec(out, 7, pairs.len())
+    for i in 0..pairs.len() { put_pair(mut c.fb, origins, i, pairs[i].0, pairs[i].1) }
+}
+
+priv fn put_group(mut fb: Fb, list: u64, i: u64, key: str, values: [str]) {
+    let row = fb.put_table(list, i, 2)
+    fb.set_bytes(row, 0, key)
+    put_texts(mut fb, row, 1, values)
+}
+
+/// A `Transport.Dump` with everything the kinds of transport share.
+priv fn Control.put_transport(mut c: Control, parent: u64, t: u64) {
+    let base = c.fb.set_table(parent, 0, 17)
+    c.fb.set_bytes(base, 0, c.engine.transports[t].id)
+    c.fb.set_bool(base, 1, c.engine.transports[t].kind == TRANSPORT_DIRECT)
+    let producers = c.fb.set_vec(base, 2, c.engine.transports[t].producers.len())
+    for i in 0..c.engine.transports[t].producers.len() {
+        c.fb.put_text(producers, i, c.engine.producers[c.engine.transports[t].producers[i].to_u64()].id)
+    }
+    let consumers = c.fb.set_vec(base, 3, c.engine.transports[t].consumers.len())
+    for i in 0..c.engine.transports[t].consumers.len() {
+        c.fb.put_text(consumers, i, c.engine.consumers[c.engine.transports[t].consumers[i].to_u64()].id)
+    }
+    for want_rtx in [false, true] {
+        let n: u64 = 0
+        for r in c.engine.transports[t].outs { if r.rtx == want_rtx { n += 1 } }
+        let list = c.fb.set_vec(base, if want_rtx { 5 } else { 4 }, n)
+        let at: u64 = 0
+        for r in c.engine.transports[t].outs {
+            if r.rtx != want_rtx { continue }
+            let row = c.fb.put_table(list, at, 2)
+            c.fb.set_u32(row, 0, r.ssrc)
+            c.fb.set_bytes(row, 1, c.engine.consumers[r.producer.to_u64()].id)
+            at += 1
+        }
+    }
+    let data_producers = c.fb.set_vec(base, 6, c.engine.transports[t].data_producers.len())
+    for i in 0..c.engine.transports[t].data_producers.len() {
+        c.fb.put_text(data_producers, i, c.engine.data_producers[c.engine.transports[t].data_producers[i].to_u64()].id)
+    }
+    let data_consumers = c.fb.set_vec(base, 7, c.engine.transports[t].data_consumers.len())
+    for i in 0..c.engine.transports[t].data_consumers.len() {
+        c.fb.put_text(data_consumers, i, c.engine.data_consumers[c.engine.transports[t].data_consumers[i].to_u64()].id)
+    }
+    let exts = c.fb.set_table(base, 8, 5)
+    for id in 1..c.engine.transports[t].exts.len() {
+        let uri = c.engine.transports[t].exts[id].to_u64()
+        if uri > 0 && uri <= 5 { c.fb.set_u8(exts, uri - 1, id.to_u8()) }
+    }
+    let listener = c.fb.set_table(base, 9, 3)
+    let ssrcs = c.fb.set_vec(listener, 0, c.engine.transports[t].routes.len())
+    for i in 0..c.engine.transports[t].routes.len() {
+        let r = c.engine.transports[t].routes[i]
+        let row = c.fb.put_table(ssrcs, i, 2)
+        c.fb.set_u32(row, 0, r.ssrc)
+        c.fb.set_bytes(row, 1, c.engine.producers[r.producer.to_u64()].id)
+    }
+    let mids = c.fb.set_vec(listener, 1, c.engine.transports[t].mids.len())
+    for i in 0..c.engine.transports[t].mids.len() {
+        let p = c.engine.transports[t].mids[i].1.to_u64()
+        put_pair(mut c.fb, mids, i, c.engine.transports[t].mids[i].0, c.engine.producers[p].id)
+    }
+    let rids = c.fb.set_vec(listener, 2, c.engine.transports[t].rids.len())
+    for i in 0..c.engine.transports[t].rids.len() {
+        let p = c.engine.transports[t].rids[i].1.to_u64()
+        put_pair(mut c.fb, rids, i, c.engine.transports[t].rids[i].0, c.engine.producers[p].id)
+    }
+    c.fb.set_u32(base, 10, c.engine.transports[t].limits.max_send_message)
+    c.fb.set_u32(base, 11, c.engine.transports[t].limits.max_receive_message)
+    if c.engine.transports[t].sctp_params is .Some(s) {
+        let p = c.fb.set_table(base, 12, 7)
+        c.fb.set_u32(p, 0, SCTP_PORT)
+        c.fb.set_u32(p, 1, c.engine.transports[t].limits.max_send_message)
+        c.fb.set_u32(p, 2, c.engine.transports[t].limits.max_receive_message)
+        c.fb.set_u32(p, 3, s.send_buffer)
+        c.fb.set_u32(p, 4, s.per_stream)
+        c.fb.set_u32(p, 5, s.window)
+        c.fb.set_bool(p, 6, s.data_channel)
+        c.fb.set_u8(base, 13, c.engine.transports[t].sctp_state)
+        let caps = c.fb.set_table(base, 14, 2)
+        c.fb.set_u32(caps, 0, c.engine.transports[t].sctp_streams.0.to_u32())
+        c.fb.set_u32(caps, 1, c.engine.transports[t].sctp_streams.1.to_u32())
+        let streams = c.fb.set_table(base, 15, 1)
+        let rows = c.fb.set_vec(streams, 0, c.engine.transports[t].data_producers.len())
+        for i in 0..c.engine.transports[t].data_producers.len() {
+            let p = c.engine.transports[t].data_producers[i].to_u64()
+            let row = c.fb.put_table(rows, i, 2)
+            c.fb.set_u16(row, 0, c.engine.data_producers[p].params.stream)
+            c.fb.set_bytes(row, 1, c.engine.data_producers[p].id)
+        }
+    }
+    put_traces(mut c.fb, base, 16, c.engine.transports[t].traces)
+}
+
+pub fn Control.dump_transport(mut c: Control, res: u64, t: u64) needs { Io, Ssl } {
+    match c.engine.transports[t].kind {
+        TRANSPORT_WEBRTC => {
+            let out = c.body(res, BODY_WEBRTC_DUMP, 8)
+            c.put_transport(out, t)
+            c.put_rtc_dump(out, t)
+        }
+        TRANSPORT_PLAIN => {
+            let out = c.body(res, BODY_PLAIN_DUMP, 6)
+            c.put_transport(out, t)
+            c.fb.set_bool(out, 1, c.engine.transports[t].mux)
+            c.fb.set_bool(out, 2, c.engine.transports[t].comedia)
+            c.put_tuple(out, 3, t, false)
+            if !c.engine.transports[t].mux { c.put_tuple(out, 4, t, true) }
+            if c.engine.transports[t].srtp { put_srtp(mut c.fb, out, 5, c.engine.transports[t]) }
+        }
+        TRANSPORT_PIPE => {
+            let out = c.body(res, BODY_PIPE_DUMP, 4)
+            c.put_transport(out, t)
+            c.put_tuple(out, 1, t, false)
+            c.fb.set_bool(out, 2, c.engine.transports[t].rtx)
+            if c.engine.transports[t].srtp { put_srtp(mut c.fb, out, 3, c.engine.transports[t]) }
+        }
+        _ => {
+            let out = c.body(res, BODY_DIRECT_DUMP, 1)
+            c.put_transport(out, t)
+        }
+    }
+}
+
+priv fn put_meter(mut fb: Fb, t: u64, field: u64, m: Meter, now: u64) {
+    fb.set_u64(t, field, m.total)
+    fb.set_u64(t, field + 1, m.rate(now))
+}
+
+priv fn put_limit(mut fb: Fb, t: u64, field: u64, v: Option<u64>) { if v is .Some(x) { fb.set_u64(t, field, x) } }
+
+pub fn Control.transport_stats(mut c: Control, res: u64, t: u64, now: u64) needs { Io, Ssl } {
+    let kind = c.engine.transports[t].kind
+    let types: [u8; 4] = [BODY_WEBRTC_STATS, BODY_PLAIN_STATS, BODY_PIPE_STATS, BODY_DIRECT_STATS]
+    let out = c.body(res, types[kind.to_u64()], 5)
+    let base = c.fb.set_table(out, 0, 23)
+    c.fb.set_bytes(base, 0, c.engine.transports[t].id)
+    c.fb.set_u64(base, 1, now / 1000)
+    if c.engine.transports[t].sctp_params is .Some(_) { c.fb.set_u8(base, 2, c.engine.transports[t].sctp_state) }
+    put_meter(mut c.fb, base, 3, c.engine.transports[t].received, now)
+    put_meter(mut c.fb, base, 5, c.engine.transports[t].sent, now)
+    put_meter(mut c.fb, base, 7, c.engine.transports[t].rtp_received, now)
+    put_meter(mut c.fb, base, 9, c.engine.transports[t].rtp_sent, now)
+    put_meter(mut c.fb, base, 11, c.engine.transports[t].rtx_received, now)
+    put_meter(mut c.fb, base, 13, c.engine.transports[t].rtx_sent, now)
+    put_meter(mut c.fb, base, 15, c.engine.transports[t].probe_sent, now)
+    if !c.engine.transports[t].bwe.is_empty() { c.fb.set_u64(base, 17, c.engine.transports[t].bwe[0].bitrate()) }
+    if c.engine.transports[t].timed {
+        // Until enough has arrived to tell, it is only the highest there is.
+        let bps = c.engine.transports[t].inflow[0].bitrate()
+        if bps < BWE_MOST { c.fb.set_u64(base, 18, bps) }
+    }
+    if c.engine.transports[t].rtt_us != 0 { c.fb.set_f32(base, 22, c.engine.transports[t].rtt_us.to_f32() / 1000.0) }
+    put_limit(mut c.fb, base, 19, c.engine.transports[t].limits.max_in)
+    put_limit(mut c.fb, base, 20, c.engine.transports[t].limits.max_out)
+    put_limit(mut c.fb, base, 21, c.engine.transports[t].limits.min_out)
+    match kind {
+        TRANSPORT_WEBRTC => c.put_rtc_stats(out, t)
+        TRANSPORT_PLAIN => {
+            c.fb.set_bool(out, 1, c.engine.transports[t].mux)
+            c.fb.set_bool(out, 2, c.engine.transports[t].comedia)
+            c.put_tuple(out, 3, t, false)
+            if !c.engine.transports[t].mux { c.put_tuple(out, 4, t, true) }
+        }
+        TRANSPORT_PIPE => c.put_tuple(out, 1, t, false)
+        _ => {}
+    }
+}
+
+/// `RtpStream.Dump` fields that a producer's stream and a consumer's share.
+priv fn put_stream(
+    mut fb: Fb, list: u64, i: u64, ssrc: u32, rtx_ssrc: u32, codec: Codec, e: Encoding, cname: [u8], rid: [u8], score: u8,
+) {
+    let row = fb.put_table(list, i, 3)
+    let p = fb.set_table(row, 0, 16)
+    fb.set_u32(p, 0, i.to_u32())
+    fb.set_u32(p, 1, ssrc)
+    fb.set_u8(p, 2, codec.pt)
+    fb.set_bytes(p, 3, codec.mime)
+    fb.set_u32(p, 4, codec.clock)
+    fb.set_bytes(p, 5, rid)
+    fb.set_bytes(p, 6, cname)
+    if rtx_ssrc != 0 { fb.set_u32(p, 7, rtx_ssrc) }
+    if codec.rtx_pt != 255 { fb.set_u8(p, 8, codec.rtx_pt) }
+    fb.set_bool(p, 9, codec.nack)
+    fb.set_bool(p, 10, codec.pli)
+    fb.set_bool(p, 11, codec.fir)
+    fb.set_bool(p, 12, codec.fec)
+    fb.set_bool(p, 13, codec.dtx || e.dtx)
+    fb.set_u8(p, 14, e.spatial)
+    fb.set_u8(p, 15, e.temporal)
+    fb.set_u8(row, 1, score)
+    if rtx_ssrc == 0 || codec.rtx_pt == 255 { return }
+    let rtx = fb.set_table(fb.set_table(row, 2, 1), 0, 6)
+    fb.set_u32(rtx, 0, rtx_ssrc)
+    fb.set_u8(rtx, 1, codec.rtx_pt)
+    fb.set_bytes(rtx, 2, rtx_mime(codec))
+    fb.set_u32(rtx, 3, codec.clock)
+    fb.set_bytes(rtx, 4, rid)
+    fb.set_bytes(rtx, 5, cname)
+}
+
+priv fn rtx_mime(codec: Codec) -> str { if mime_head_is_video(codec.mime) { "video/rtx" } else { "audio/rtx" } }
+
+priv fn mime_head_is_video(mime: [u8]) -> bool { mime.len > 0 && mime[0] | 32 == 'v' }
+
+pub fn Control.dump_producer(mut c: Control, res: u64, p: u64) {
+    let out = c.body(res, BODY_PRODUCER_DUMP, 8)
+    c.fb.set_bytes(out, 0, c.engine.producers[p].id)
+    c.fb.set_u8(out, 1, c.engine.producers[p].kind)
+    c.fb.set_u8(out, 2, c.engine.producers[p].shape)
+    let arg = request_of(c.engine.producers[p].request)
+    copy_params(c.engine.producers[p].request, arg.child(c.engine.producers[p].request, 2), mut c.fb, out, 3)
+    copy_mapping(c.engine.producers[p].request, arg.child(c.engine.producers[p].request, 3), mut c.fb, out, 4)
+    let n: u64 = 0
+    for s in c.engine.producers[p].streams { if s.started { n += 1 } }
+    let streams = c.fb.set_vec(out, 5, n)
+    let at: u64 = 0
+    for i in 0..c.engine.producers[p].streams.len() {
+        if !c.engine.producers[p].streams[i].started { continue }
+        let codec = codec_index(c.engine.producers[p].params, c.engine.producers[p].streams[i].pt)
+        put_stream(
+            mut c.fb, streams, at, c.engine.producers[p].streams[i].ssrc, c.engine.producers[p].streams[i].rtx_ssrc,
+            c.engine.producers[p].params.codecs[codec], c.engine.producers[p].params.encodings[i], c.engine.producers[p].params.cname,
+            c.engine.producers[p].streams[i].rid, c.engine.producers[p].streams[i].score,
+        )
+        at += 1
+    }
+    put_traces(mut c.fb, out, 6, c.engine.producers[p].traces)
+    c.fb.set_bool(out, 7, c.engine.producers[p].paused)
+}
+
+/// The body of a stored request.
+priv fn request_of(b: [u8]) -> Table { fb_root(b).child(b, 1).child(b, 4) }
+
+priv fn codec_index(p: Params, pt: u8) -> u64 {
+    for i in 0..p.codecs.len() {
+        if p.codecs[i].pt == pt { return i }
+    }
+    0
+}
+
+/// Fields of `BaseStats` that a producer's stream and a consumer's fill in alike.
+priv fn begin_stats(mut fb: Fb, list: u64, i: u64, kind: u8, fields: u64, now: u64, ssrc: u32, media: u8, mime: str) -> (u64, u64) {
+    let row = fb.put_table(list, i, 2)
+    fb.set_u8(row, 0, kind)
+    let data = fb.set_table(row, 1, fields)
+    let wrap = fb.set_table(data, 0, 2)
+    fb.set_u8(wrap, 0, STATS_BASE)
+    let base = fb.set_table(wrap, 1, 19)
+    fb.set_u64(base, 0, now / 1000)
+    fb.set_u32(base, 1, ssrc)
+    fb.set_u8(base, 2, media)
+    fb.set_bytes(base, 3, mime)
+    (data, base)
+}
+
+priv fn put_recv_stats(mut fb: Fb, list: u64, i: u64, p: Producer, x: u64, rtt_us: u64, now: u64) {
+    let s = p.streams[x]
+    let mime = p.params.codecs[codec_index(p.params, s.pt)].mime
+    let made = begin_stats(mut fb, list, i, STATS_RECV, 5, now, s.ssrc, p.kind, mime)
+    let data = made.0
+    let base = made.1
+    fb.set_u32(base, 4, s.lost.to_u32())
+    fb.set_u8(base, 5, s.fraction)
+    fb.set_u32(base, 6, (s.jitter >> 4).to_u32())
+    fb.set_u64(base, 7, s.discarded)
+    fb.set_u64(base, 8, s.repaired + s.rtx_discarded)
+    fb.set_u64(base, 9, s.repaired)
+    fb.set_u64(base, 10, s.nacks)
+    fb.set_u64(base, 11, s.nacked)
+    fb.set_u64(base, 12, s.plis)
+    fb.set_u64(base, 13, s.firs)
+    if s.rid.len() > 0 { fb.set_bytes(base, 14, s.rid) }
+    if s.rtx_ssrc != 0 {
+        fb.set_u32(base, 15, s.rtx_ssrc)
+        fb.set_u64(base, 16, s.rtx_discarded)
+    }
+    if rtt_us > 0 { fb.set_f32(base, 17, rtt_us.to_f32() / 1000.0) }
+    fb.set_u8(base, 18, s.score)
+    fb.set_u64(data, 1, s.packets)
+    fb.set_u64(data, 2, s.meter.total)
+    fb.set_u64(data, 3, s.meter.rate(now))
+    put_layer_rates(mut fb, data, p.feeds[x], now)
+}
+
+/// The bitrate up to each layer of a stream that has more than one.
+priv fn put_layer_rates(mut fb: Fb, data: u64, f: Feed, now: u64) {
+    let rates: Vec<(str, u64)> = []
+    if f.spatial > 1 || f.temporal > 1 {
+        for s in 0..f.spatial { for t in 0..f.temporal { rates.push(("$s.$t", f.rate(s, t, now))) } }
+    }
+    let rows = fb.set_vec(data, 4, rates.len())
+    for i in 0..rates.len() {
+        let row = fb.put_table(rows, i, 2)
+        fb.set_bytes(row, 0, rates[i].0)
+        fb.set_u64(row, 1, rates[i].1)
+    }
+}
+
+pub fn Control.producer_stats(mut c: Control, res: u64, p: u64, now: u64) {
+    let out = c.body(res, BODY_PRODUCER_STATS, 1)
+    let n: u64 = 0
+    for s in c.engine.producers[p].streams { if s.started { n += 1 } }
+    let list = c.fb.set_vec(out, 0, n)
+    let at: u64 = 0
+    for i in 0..c.engine.producers[p].streams.len() {
+        if !c.engine.producers[p].streams[i].started { continue }
+        put_recv_stats(mut c.fb, list, at, c.engine.producers[p], i, c.engine.transports[c.engine.producers[p].transport.to_u64()].rtt_us, now)
+        at += 1
+    }
+}
+
+pub fn Control.dump_consumer(mut c: Control, res: u64, k: u64) {
+    let out = c.body(res, BODY_CONSUMER_DUMP, 1)
+    let data = c.fb.set_table(out, 0, 8)
+    let base = c.fb.set_table(data, 0, 11)
+    let p = c.engine.consumers[k].producer.to_u64()
+    c.fb.set_bytes(base, 0, c.engine.consumers[k].id)
+    c.fb.set_u8(base, 1, c.engine.consumers[k].shape)
+    c.fb.set_bytes(base, 2, c.engine.producers[p].id)
+    c.fb.set_u8(base, 3, c.engine.consumers[k].kind)
+    let arg = request_of(c.engine.consumers[k].request)
+    let given = arg.child(c.engine.consumers[k].request, 3)
+    copy_params(c.engine.consumers[k].request, given, mut c.fb, base, 4)
+    copy_encodings(c.engine.consumers[k].request, arg, 5, mut c.fb, base, 5)
+    let pts: Vec<u8> = []
+    for x in c.engine.consumers[k].codecs { pts.push(x.0) }
+    c.fb.set_bytes(base, 6, pts)
+    put_traces(mut c.fb, base, 7, c.engine.consumers[k].traces)
+    c.fb.set_bool(base, 8, c.engine.consumers[k].paused)
+    c.fb.set_bool(base, 9, c.engine.producers[p].paused)
+    c.fb.set_u8(base, 10, c.engine.consumers[k].priority)
+    let params = read_params(c.engine.consumers[k].request, given)
+    let streams = c.fb.set_vec(data, 1, c.engine.consumers[k].outs.len())
+    for o in 0..c.engine.consumers[k].outs.len() {
+        let x = c.engine.consumers[k].outs[o]
+        let codec = params.codec_for(params.encodings[o])
+        put_stream(
+            mut c.fb, streams, o, x.ssrc, x.rtx_ssrc, params.codecs[codec], params.encodings[o], params.cname, "", x.score,
+        )
+    }
+    if !c.engine.consumers[k].is_layered() { return }
+    let none = (NO_LAYER, NO_LAYER)
+    let want = c.engine.consumers[k].outs[0].sel.preferred()
+    let target = c.engine.consumers[k].outs[0].sel.target() ?? none
+    let current = c.engine.consumers[k].outs[0].sel.layers() ?? none
+    put_layer(mut c.fb, data, 2, want.0)
+    put_layer(mut c.fb, data, 3, target.0)
+    put_layer(mut c.fb, data, 4, current.0)
+    put_layer(mut c.fb, data, 5, want.1)
+    put_layer(mut c.fb, data, 6, target.1)
+    put_layer(mut c.fb, data, 7, current.1)
+}
+
+/// A layer number as `int16`, where -1 is none.
+priv fn put_layer(mut fb: Fb, t: u64, field: u64, layer: u8) { fb.set_u16(t, field, if layer == NO_LAYER { 0xffff } else { layer.to_u16() }) }
+
+pub fn Control.consumer_stats(mut c: Control, res: u64, k: u64, now: u64) {
+    let out = c.body(res, BODY_CONSUMER_STATS, 1)
+    let p = c.engine.consumers[k].producer.to_u64()
+    let pipe = c.engine.consumers[k].shape == TYPE_PIPE
+    // What it is made of: one stream, or for a pipe all of them.
+    let sources: Vec<u64> = []
+    for s in 0..c.engine.producers[p].streams.len() {
+        if c.engine.producers[p].streams[s].started && (pipe || s == c.engine.consumers[k].source()) { sources.push(s) }
+    }
+    let n = c.engine.consumers[k].outs.len()
+    let list = c.fb.set_vec(out, 0, n + sources.len())
+    let params = read_params(c.engine.consumers[k].request, request_of(c.engine.consumers[k].request).child(c.engine.consumers[k].request, 3))
+    for i in 0..n {
+        let mime = params.codecs[params.codec_for(params.encodings[i])].mime
+        let made = begin_stats(mut c.fb, list, i, STATS_SEND, 4, now, c.engine.consumers[k].outs[i].ssrc, c.engine.consumers[k].kind, mime)
+        put_send_stats(mut c.fb, made.0, made.1, c.engine.consumers[k].outs[i], now)
+    }
+    let rtt_us = c.engine.transports[c.engine.producers[p].transport.to_u64()].rtt_us
+    for i in 0..sources.len() { put_recv_stats(mut c.fb, list, n + i, c.engine.producers[p], sources[i], rtt_us, now) }
+}
+
+priv fn put_send_stats(mut fb: Fb, data: u64, base: u64, o: Out, now: u64) {
+    fb.set_u32(base, 4, o.lost)
+    fb.set_u8(base, 5, o.fraction)
+    fb.set_u32(base, 6, o.jitter)
+    fb.set_u64(base, 8, o.resent)
+    fb.set_u64(base, 9, o.resent)
+    fb.set_u64(base, 10, o.nacks)
+    fb.set_u64(base, 11, o.nacked)
+    fb.set_u64(base, 12, o.plis)
+    fb.set_u64(base, 13, o.firs)
+    if o.rtx_ssrc != 0 { fb.set_u32(base, 15, o.rtx_ssrc) }
+    if o.rtt_us > 0 { fb.set_f32(base, 17, o.rtt_us.to_f32() / 1000.0) }
+    fb.set_u8(base, 18, o.score)
+    fb.set_u64(data, 1, o.packets)
+    fb.set_u64(data, 2, o.meter.total)
+    fb.set_u64(data, 3, o.meter.rate(now))
+}

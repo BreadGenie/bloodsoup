@@ -1,0 +1,221 @@
+namespace soup
+
+/// Reads feedback as `(sequence, arrival in ticks)`, with -1 for a packet that had not arrived.
+priv fn read_twcc(b: [u8]) -> Vec<(u16, i64)> {
+    let out: Vec<(u16, i64)> = []
+    let _ = twcc_each(b) { fate =>
+        match fate {
+            .Missing { seq, n } => {
+                for i in 0..n { out.push((seq.wrapping_add(i.to_u16()), -1)) }
+            }
+            .Arrived { seq, tick } => out.push((seq, tick.to_i64())),
+        }
+    }
+    out
+}
+
+/// Writes everything `a` owes, checking each message on the way.
+priv fn drain_twcc(mut a: Arrivals) -> Vec<(u16, i64)> needs { std.test.Asserts } {
+    let all: Vec<(u16, i64)> = []
+    while a.due == 0 || a.due != std.u64.MAX {
+        let out = std.bytes.Bytes.new()
+        a.put_twcc(mut out, 1, 2)
+        assert out.len() <= 1200 && out.len() % 4 == 0
+        assert std.bytes.load_u16_be(out, 2).to_u64() == out.len() / 4 - 1
+        let items = read_twcc(out)
+        assert items.len() == std.bytes.load_u16_be(out, 14).to_u64()
+        for i in items { all.push(i) }
+    }
+    all
+}
+
+test "a feedback message has the draft's layout" {
+    let a = Arrivals.new()
+    // Tick 1_000 is reference 3 with 232 left over; packet 7 is lost and 8 takes a two-byte delta.
+    a.record(5, 250_000)
+    a.record(6, 250_500)
+    a.record(8, 350_500)
+    let out = std.bytes.Bytes.new()
+    a.put_twcc(mut out, 0x01020304, 0x05060708)
+    let want = std.enc.hex_decode_vec("8fcd000601020304050607080005000400000300d480e80201900000")?
+    assert out.view_of()[..] == want[..]
+    assert a.due == std.u64.MAX
+}
+
+test "the draft's example chunks decode as it says" {
+    // A run of 221 missing, then `0 11111 000 111 00` as a one-bit vector.
+    let b = std.enc.hex_decode_vec("8fcd00000000000100000002fffe00eb0000010000dd9f1c0101010101010101")?
+    let got = read_twcc(b)
+    assert got.len() == 235
+    for i in 0..222u64 { assert got[i] == (65534u16.wrapping_add(i.to_u16()), -1) }
+    let seen = Vec.filled(14, false)
+    for i in 0..14u64 { seen[i] = got[221 + i].1 >= 0 }
+    assert seen == [false, true, true, true, true, true, false, false, false, true, true, true, false, false]
+    assert got[222] == (220, 257) && got[232] == (230, 264)
+    // `11 1 0 ...` as two-bit symbols, with a negative delta.
+    let c = std.enc.hex_decode_vec("8fcd000000000001000000020001000300000200e400ffff05")?
+    assert read_twcc(c) == [(1, 511), (2, 516), (3, -1)]
+}
+
+test "feedback keeps a beat of 50 ms from the second on, and comes at once under load" {
+    let a = Arrivals.new()
+    assert a.due == std.u64.MAX
+    a.record(1, 1_000_000)
+    a.record(2, 1_040_000)
+    assert a.due == 1_100_000
+    let _ = drain_twcc(mut a)
+    a.record(3, 1_101_000)
+    assert a.due == 1_150_000
+    let _ = drain_twcc(mut a)
+    // Nothing came for a while.
+    a.record(4, 1_260_000)
+    assert a.due == 1_300_000
+    for i in 5..300u16 { a.record(i, 1_265_000) }
+    assert a.due == 0
+    assert drain_twcc(mut a).len() == 296
+}
+
+test "loss, reordering, repeats and wrapping survive the trip" {
+    let r = std.rand.seeded(1)
+    for round in 0..20u64 {
+        let a = Arrivals.new()
+        let told = Vec.filled(65536, 0u8)
+        let now: u64 = 1_000_000 + round * 77_777_777
+        let arrivals = Vec.filled(65536, 0i64)
+        let seq: u16 = 65_000u16.wrapping_add(r.below(3000).to_u16())
+        let held: Option<u16> = .None
+        let lossy = r.below(60)
+        for _ in 0..3000u64 {
+            now += r.below(if r.below(50) == 0 { 300_000 } else { 3_000 })
+            seq = seq.wrapping_add(1)
+            let fate = r.below(100)
+            if fate < lossy { continue }
+            if fate > 97 && held is .None {
+                held = .Some(seq)
+                continue
+            }
+            a.record(seq, now)
+            arrivals[seq.to_u64()] = (now / TWCC_TICK_US).to_i64()
+            if fate > 90 { a.record(seq, now + 5_000) }
+            if held is .Some(h) && r.below(20) == 0 {
+                a.record(h, now)
+                arrivals[h.to_u64()] = (now / TWCC_TICK_US).to_i64()
+                held = .None
+            }
+            if a.due <= now {
+                for item in drain_twcc(mut a) {
+                    if item.1 < 0 { continue }
+                    assert item.1 == arrivals[item.0.to_u64()]
+                    told[item.0.to_u64()] += 1
+                }
+            }
+        }
+        for item in drain_twcc(mut a) {
+            if item.1 >= 0 { told[item.0.to_u64()] += 1 }
+        }
+        // Each packet that arrived is reported exactly once.
+        for i in 0..65536u64 { assert told[i] == (if arrivals[i] > 0 { 1 } else { 0 }) }
+    }
+}
+
+test "a late packet is reported once, and its neighbours are not reported again" {
+    let a = Arrivals.new()
+    for s in [10u16, 11, 13, 14] { a.record(s, 1_000_000) }
+    let _ = drain_twcc(mut a)
+    a.record(12, 1_100_000)
+    a.record(12, 1_100_000)
+    a.record(13, 1_100_000)
+    assert drain_twcc(mut a) == [(12, 4400)]
+    a.record(16, 1_200_000)
+    assert drain_twcc(mut a) == [(15, -1), (16, 4800)]
+}
+
+test "arrivals too far apart for one delta are split into two messages" {
+    let a = Arrivals.new()
+    a.record(1, 1_000_000)
+    a.record(2, 20_000_000)
+    let out = std.bytes.Bytes.new()
+    a.put_twcc(mut out, 1, 2)
+    assert read_twcc(out) == [(1, 4000)] && a.due == 0
+    assert drain_twcc(mut a) == [(2, 80_000)]
+}
+
+test "a jump past the ring starts afresh, and hostile numbers cost no memory" {
+    let a = Arrivals.new()
+    a.record(1, 1_000_000)
+    a.record(30_000, 1_001_000)
+    assert drain_twcc(mut a) == [(30_000, 4004)]
+    let r = std.rand.seeded(3)
+    for i in 0..5_000u64 {
+        a.record(r.next().to_u16(), r.next())
+        if i % 97 == 0 { let _ = drain_twcc(mut a) }
+    }
+}
+
+test "malformed feedback is refused whole" {
+    let a = Arrivals.new()
+    for i in 0..60u16 { if i % 7 != 3 { a.record(i, 1_000_000 + 90_000 * i.to_u64()) } }
+    let good = std.bytes.Bytes.new()
+    a.put_twcc(mut good, 1, 2)
+    // Every cut that loses a chunk or delta is refused; the padding may go.
+    let calls: u64 = 0
+    for n in 0..good.len() - 3 {
+        assert !twcc_each(good.view_of()[..n]) { _ => calls += 1 }
+    }
+    assert calls == 0
+    // No packets, and a reserved symbol.
+    assert !twcc_each(std.enc.hex_decode_vec("8fcd000400000001000000020001000000000000")?) { _ => calls += 1 }
+    assert !twcc_each(std.enc.hex_decode_vec("8fcd00050000000100000002000100020000000060020000")?) { _ => calls += 1 }
+    assert calls == 0
+}
+
+test "random bytes never trap the parsers, and a message's work is bounded" {
+    let r = std.rand.seeded(2)
+    for _ in 0..20_000u64 {
+        let n = r.below(80)
+        let b = Vec.zeroed_u8(n)
+        for i in 0..n { b[i] = r.next().to_u8() }
+        if n > 1 && r.below(4) != 0 {
+            b[0] = 0x8f
+            b[1] = 205 + r.below(2).to_u8()
+        }
+        let calls: u64 = 0
+        let _ = twcc_each(b) { _ => calls += 1 }
+        assert calls <= 2 * n
+        if n > 16 && b[1] == 206 { let _ = std.slice.copy_bytes(mut b[12..16], b"REMB") }
+        let _ = remb_bps(b)
+        let _ = abs_send_time_us(b)
+    }
+    // 65,535 packets reported lost by an 18-byte claim cost one call.
+    let calls: u64 = 0
+    assert twcc_each(std.enc.hex_decode_vec("8fcd000900000001000000020001ffff000000001fff1fff1fff1fff1fff1fff1fff1fff1fff")?) { _ => calls += 1 }
+    assert calls == 1
+}
+
+test "REMB round-trips to 18 significant bits and lists its streams" {
+    let out = std.bytes.Bytes.new()
+    put_remb(mut out, 1, 2_500_000, [0x01020304, 5])
+    let want = std.enc.hex_decode_vec("8fce0006000000010000000052454d420212625a0102030400000005")?
+    assert out.view_of()[..] == want[..]
+    for bps in [0u64, 1, 0x3_ffff, 0x4_0000, 999_999_999, std.u64.MAX] {
+        let b = std.bytes.Bytes.new()
+        put_remb(mut b, 1, bps, [9])
+        let got = remb_bps(b) ?? 0
+        assert got <= bps && bps - got <= bps >> 17
+        assert remb_bps(b.view_of()[..b.len() - 1]) is .None
+    }
+    // The largest exponent saturates.
+    assert remb_bps(std.enc.hex_decode_vec("8fce0004000000010000000052454d4200ffffff")?) == .Some(std.u64.MAX)
+}
+
+test "abs-send-time keeps microseconds to within its 4 µs step, modulo 64 s" {
+    let b: [u8; 3] = [0; 3]
+    put_abs_send_time(mut b, 1_500_000)
+    assert b[..] == [0x06, 0, 0]
+    for t in [0u64, 1, 63_999_999, 64_000_000, 1_766_000_000_123_456] {
+        put_abs_send_time(mut b, t)
+        let got = abs_send_time_us(b) ?? 0
+        assert t % 64_000_000 - std.num.min(got, t % 64_000_000) <= 4 && got <= t % 64_000_000 + 2
+    }
+    assert abs_send_time_us(b[..2]) is .None
+}

@@ -1,0 +1,210 @@
+/// The RTCP bloodsoup reads and writes (RFC 3550, RFC 4585, RFC 5104).
+namespace soup
+
+pub const RTCP_SR: u8 = 200
+pub const RTCP_RR: u8 = 201
+pub const RTCP_SDES: u8 = 202
+pub const RTCP_BYE: u8 = 203
+pub const RTCP_RTPFB: u8 = 205
+pub const RTCP_PSFB: u8 = 206
+pub const RTCP_XR: u8 = 207
+
+@derive(Copy)
+pub enum Rtcp {
+    /// A sender's clock: the middle 32 bits of its NTP time, and the RTP time that matches.
+    Sender { ssrc: u32, ntp: u64, rtp: u32, packets: u32, octets: u32 }
+    /// One receiver report block. `top` is the highest number received, extended.
+    Report { ssrc: u32, lost: u8, total_lost: u32, top: u32, jitter: u32, lsr: u32, dlsr: u32 }
+    /// A stream that ended.
+    Bye { ssrc: u32 }
+    /// `pid` and the 16 packets after it whose bit is set in `mask`.
+    Nack { ssrc: u32, pid: u16, mask: u16 }
+    /// PLI, or FIR when `fir` is set.
+    KeyFrame { ssrc: u32, fir: bool }
+    /// Transport-wide feedback: where the message lies in the compound, header included.
+    Arrivals { at: u64, len: u64 }
+    /// A browser's estimate of what it can receive.
+    Remb { bps: u64 }
+    /// The clock of a peer that wants to know the round trip, and the answer to ours (RFC 3611).
+    PeerClock { ssrc: u32, ntp: u64 }
+    Answer { ssrc: u32, asked: u32, held: u32 }
+}
+
+priv fn each_report(b: [u8], start: u64, end: u64, count: u64, f: Rtcp -> ()) {
+    for i in 0..count {
+        let at = start + 24 * i
+        if at + 24 > end { return }
+        f(.Report {
+            ssrc: std.bytes.load_u32_be(b, at),
+            lost: b[at + 4],
+            total_lost: std.bytes.load_u32_be(b, at + 4) & 0xff_ffff,
+            top: std.bytes.load_u32_be(b, at + 8),
+            jitter: std.bytes.load_u32_be(b, at + 12),
+            lsr: std.bytes.load_u32_be(b, at + 16),
+            dlsr: std.bytes.load_u32_be(b, at + 20),
+        })
+    }
+}
+
+/// Reads the blocks of an extended report that measure the round trip.
+priv fn each_xr(b: [u8], start: u64, end: u64, f: Rtcp -> ()) {
+    let at = start + 8
+    while at + 4 <= end {
+        let next = at + 4 + 4 * std.bytes.load_u16_be(b, at + 2).to_u64()
+        if next > end { return }
+        if b[at] == 4 && next >= at + 12 {
+            f(.PeerClock { ssrc: std.bytes.load_u32_be(b, start + 4), ntp: std.bytes.load_u64_be(b, at + 4) })
+        } else if b[at] == 5 {
+            let p = at + 4
+            while p + 12 <= next {
+                f(.Answer { ssrc: std.bytes.load_u32_be(b, p), asked: std.bytes.load_u32_be(b, p + 4), held: std.bytes.load_u32_be(b, p + 8) })
+                p += 12
+            }
+        }
+        at = next
+    }
+}
+
+/// Calls `f` for each item in a compound packet, stopping at the first malformed one.
+pub fn rtcp_each(b: [u8], f: Rtcp -> () from { f }) {
+    let at: u64 = 0
+    while b.len - at >= 8 {
+        if b[at] >> 6 != 2 { return }
+        let count = (b[at] & 31).to_u64()
+        let end = at + 4 + 4 * std.bytes.load_u16_be(b, at + 2).to_u64()
+        if end > b.len || end < at + 8 { return }
+        let kind = b[at + 1]
+        if kind == RTCP_SR && end >= at + 28 {
+            f(.Sender {
+                ssrc: std.bytes.load_u32_be(b, at + 4), ntp: std.bytes.load_u64_be(b, at + 8), rtp: std.bytes.load_u32_be(b, at + 16),
+                packets: std.bytes.load_u32_be(b, at + 20), octets: std.bytes.load_u32_be(b, at + 24),
+            })
+            each_report(b, at + 28, end, count, f)
+        } else if kind == RTCP_RR {
+            each_report(b, at + 8, end, count, f)
+        } else if kind == RTCP_BYE {
+            for i in 0..count {
+                if at + 8 + 4 * i <= end { f(.Bye { ssrc: std.bytes.load_u32_be(b, at + 4 + 4 * i) }) }
+            }
+        } else if kind == RTCP_RTPFB && count == 1 && end >= at + 16 {
+            let ssrc = std.bytes.load_u32_be(b, at + 8)
+            let p = at + 12
+            while p + 4 <= end {
+                f(.Nack { ssrc, pid: std.bytes.load_u16_be(b, p), mask: std.bytes.load_u16_be(b, p + 2) })
+                p += 4
+            }
+        } else if kind == RTCP_RTPFB && count == 15 {
+            f(.Arrivals { at, len: end - at })
+        } else if kind == RTCP_PSFB && count == 15 {
+            if remb_bps(b[at..end]) is .Some(bps) { f(.Remb { bps }) }
+        } else if kind == RTCP_PSFB && count == 1 && end >= at + 12 {
+            f(.KeyFrame { ssrc: std.bytes.load_u32_be(b, at + 8), fir: false })
+        } else if kind == RTCP_XR {
+            each_xr(b, at, end, f)
+        } else if kind == RTCP_PSFB && count == 4 && end >= at + 20 {
+            let p = at + 12
+            while p + 8 <= end {
+                f(.KeyFrame { ssrc: std.bytes.load_u32_be(b, p), fir: true })
+                p += 8
+            }
+        }
+        at = end
+    }
+}
+
+priv fn rtcp_head(mut out: std.bytes.Bytes, count: u8, kind: u8, words: u64, ssrc: u32) {
+    out.push_byte(0x80 | count)
+    out.push_byte(kind)
+    out.push_u16_be(words.to_u16())
+    out.push_u32_be(ssrc)
+}
+
+/// The length of an empty receiver report.
+pub const EMPTY_RR: u64 = 8
+
+/// An empty receiver report, which must open a compound that has no sender report.
+pub fn put_empty_rr(mut out: std.bytes.Bytes, sender: u32) { rtcp_head(mut out, 0, RTCP_RR, 1, sender) }
+
+pub fn put_pli(mut out: std.bytes.Bytes, sender: u32, media: u32) {
+    rtcp_head(mut out, 1, RTCP_PSFB, 2, sender)
+    out.push_u32_be(media)
+}
+
+/// Tells a sender our clock, so that its answer gives the round trip.
+pub fn put_clock(mut out: std.bytes.Bytes, sender: u32, ntp: u64) {
+    rtcp_head(mut out, 0, RTCP_XR, 4, sender)
+    out.push_u32_be(0x0400_0002)
+    out.push_u64_be(ntp)
+}
+
+/// Answers a receiver's clock: the middle of its NTP time, and how long ago it came in 1/65536 s.
+pub fn put_answer(mut out: std.bytes.Bytes, sender: u32, peer: u32, asked: u32, held: u32) {
+    rtcp_head(mut out, 0, RTCP_XR, 5, sender)
+    out.push_u32_be(0x0500_0003)
+    out.push_u32_be(peer)
+    out.push_u32_be(asked)
+    out.push_u32_be(held)
+}
+
+/// A full intra request. `number` must differ from the last one's.
+pub fn put_fir(mut out: std.bytes.Bytes, sender: u32, media: u32, number: u8) {
+    rtcp_head(mut out, 4, RTCP_PSFB, 4, sender)
+    out.push_u32_be(0)
+    out.push_u32_be(media)
+    out.push_byte(number)
+    out.push_u24_be(0)
+}
+
+/// Fills in how many report blocks follow the empty receiver report that opens `out`.
+pub fn close_rr(mut out: std.bytes.Bytes, blocks: u64) {
+    out.set(0, 0x80 | blocks.to_u8())
+    out.put_u16_be(2, (1 + 6 * blocks).to_u16())
+}
+
+/// Requests `seqs`, which must be in ascending order.
+pub fn put_nack(mut out: std.bytes.Bytes, sender: u32, media: u32, seqs: [u64]) {
+    let start = out.len()
+    rtcp_head(mut out, 1, RTCP_RTPFB, 2, sender)
+    out.push_u32_be(media)
+    let i: u64 = 0
+    while i < seqs.len {
+        let pid = seqs[i]
+        let mask: u16 = 0
+        i += 1
+        while i < seqs.len && seqs[i] > pid && seqs[i] - pid <= 16 {
+            mask = mask | (1u16 << (seqs[i] - pid - 1).to_u16())
+            i += 1
+        }
+        out.push_u16_be(pid.to_u16())
+        out.push_u16_be(mask)
+    }
+    out.put_u16_be(start + 2, ((out.len() - start) / 4 - 1).to_u16())
+}
+
+pub fn put_sr(mut out: std.bytes.Bytes, ssrc: u32, ntp: u64, rtp: u32, packets: u32, octets: u32) {
+    rtcp_head(mut out, 0, RTCP_SR, 6, ssrc)
+    out.push_u64_be(ntp)
+    out.push_u32_be(rtp)
+    out.push_u32_be(packets)
+    out.push_u32_be(octets)
+}
+
+/// SDES with a CNAME, which RFC 3550 requires beside every report.
+pub fn put_cname(mut out: std.bytes.Bytes, ssrc: u32, cname: [u8]) {
+    let n = if cname.len > 255 { 255u64 } else { cname.len }
+    let words = (2 + n) / 4 + 1
+    out.push_byte(0x81)
+    out.push_byte(RTCP_SDES)
+    out.push_u16_be((words + 1).to_u16())
+    out.push_u32_be(ssrc)
+    out.push_byte(1)
+    out.push_byte(n.to_u8())
+    out.push_bytes(cname[..n])
+    for _ in 2 + n..4 * words { out.push_byte(0) }
+}
+
+/// NTP time from Unix microseconds.
+pub fn ntp_of(wall_us: u64) -> u64 {
+    let secs = wall_us / 1_000_000 + 2_208_988_800
+    (secs << 32) | (((wall_us % 1_000_000) << 32) / 1_000_000)
+}

@@ -1,0 +1,221 @@
+/// Notifications to the application.
+namespace soup
+
+const EVENT_RUNNING: u8 = 4
+const EVENT_SCTP_STATE: u8 = 5
+const EVENT_SCTP_STREAMS: u8 = 6
+const EVENT_ICE_TUPLE: u8 = 8
+const EVENT_ICE_STATE: u8 = 9
+const EVENT_DTLS_STATE: u8 = 10
+const EVENT_TUPLE: u8 = 11
+const EVENT_RTCP_TUPLE: u8 = 12
+const EVENT_DIRECT_RTCP: u8 = 13
+const EVENT_PRODUCER_SCORE: u8 = 14
+const EVENT_ORIENTATION: u8 = 16
+const EVENT_PRODUCER_PAUSE: u8 = 17
+const EVENT_PRODUCER_RESUME: u8 = 18
+const EVENT_PRODUCER_CLOSE: u8 = 19
+const EVENT_LAYERS: u8 = 20
+const EVENT_CONSUMER_RTP: u8 = 21
+const EVENT_CONSUMER_SCORE: u8 = 22
+const EVENT_BUFFERED_LOW: u8 = 24
+const EVENT_BUFFER_FULL: u8 = 25
+const EVENT_DATA_PRODUCER_PAUSE: u8 = 26
+const EVENT_DATA_PRODUCER_RESUME: u8 = 27
+const EVENT_DATA_PRODUCER_CLOSE: u8 = 28
+const EVENT_MESSAGE: u8 = 29
+const EVENT_DOMINANT: u8 = 30
+const EVENT_SILENCE: u8 = 31
+const EVENT_VOLUMES: u8 = 32
+
+/// Starts a notification with a body of union type `kind`, returning the body.
+pub fn Control.notice(mut c: Control, id: str, event: u8, kind: u8, fields: u64) -> u64 {
+    let n = c.fb.set_table(c.notice_head(), 1, 4)
+    c.fb.set_bytes(n, 0, id)
+    c.fb.set_u8(n, 1, event)
+    if kind == 0 { return 0 }
+    c.fb.set_u8(n, 2, kind)
+    c.fb.set_table(n, 3, fields)
+}
+
+priv fn Control.notice_head(mut c: Control) -> u64 {
+    let root = c.fb.begin(2)
+    c.fb.set_u8(root, 0, 3)
+    root
+}
+
+priv fn Control.post_notice(mut c: Control) { c.outbox.push_bytes(c.fb.finish()) }
+
+/// Tells the library the worker is up.
+pub fn Control.running(mut c: Control, pid: i32) {
+    let _ = c.notice("$pid", EVENT_RUNNING, 0, 0)
+    c.post_notice()
+}
+
+/// How much may already be waiting for a slow application before this is thrown away. Otherwise its
+/// memory would grow for as long as peers go on sending.
+priv fn Event.patience(x: Event) -> u64 {
+    match x {
+        .Rtp { .. } | .Rtcp { .. } | .Traced(_) | .Volumes { .. } | .Log { .. } => 4 << 20
+        // The application itself brings these about, so there cannot be many it has not read.
+        .ProducerPaused(_, _) | .ProducerClosed(_) | .DataProducerPaused(_, _) | .DataProducerClosed(_) => std.u64.MAX
+        // Peers cause the rest too, only more slowly.
+        _ => 64 << 20
+    }
+}
+
+/// Turns what the engine has to say into messages.
+pub fn Control.report(mut c: Control, now: u64) needs { Io, Ssl } {
+    if c.engine.events.is_empty() { return }
+    let events = std.mem.replace(mut c.engine.events, [])
+    for x in events { if c.outbox.len() < x.patience() && c.write_event(x, now) { c.post_notice() } }
+    // Keeps the room this batch needed.
+    events.clear()
+    c.engine.events = move events
+}
+
+/// Builds the message for one event, or returns false if its subject is gone.
+priv fn Control.write_event(mut c: Control, x: Event, now: u64) -> bool needs { Io, Ssl } {
+    match x {
+        .Tuple(t) => return c.write_tuple_event(t.to_u64(), EVENT_TUPLE, 10, false)
+        .RtcpTuple(t) => return c.write_tuple_event(t.to_u64(), EVENT_RTCP_TUPLE, 11, true)
+        .IceTuple(t) => return c.write_tuple_event(t.to_u64(), EVENT_ICE_TUPLE, 7, false)
+        .IceState(t, state) => return c.write_state(t.to_u64(), EVENT_ICE_STATE, 8, state)
+        .DtlsState(t_, state) => {
+            let t = t_.to_u64()
+            if !c.engine.transports[t].live { return false }
+            let body = c.notice(c.engine.transports[t].id.clone(), EVENT_DTLS_STATE, 9, 2)
+            c.fb.set_u8(body, 0, state)
+            let r = c.engine.transports[t].rtc.to_u64()
+            if state == DtlsState.Connected.to_fbs() {
+                c.fb.set_bytes(body, 1, c.rtcs[r].dtls.peer_certificate())
+            }
+        }
+        .SctpState(t, state) => return c.write_state(t.to_u64(), EVENT_SCTP_STATE, 2, state)
+        .SctpStreams(t_) => {
+            let t = t_.to_u64()
+            if !c.engine.transports[t].live { return false }
+            let body = c.notice(c.engine.transports[t].id.clone(), EVENT_SCTP_STREAMS, 3, 1)
+            let caps = c.fb.set_table(body, 0, 2)
+            c.fb.set_u16(caps, 0, c.engine.transports[t].sctp_streams.0)
+            c.fb.set_u16(caps, 1, c.engine.transports[t].sctp_streams.1)
+        }
+        .ProducerScore(p_) => {
+            let p = p_.to_u64()
+            if !c.engine.producers[p].live { return false }
+            let body = c.notice(c.engine.producers[p].id.clone(), EVENT_PRODUCER_SCORE, 13, 1)
+            let n: u64 = 0
+            for s in c.engine.producers[p].streams { if s.started { n += 1 } }
+            let list = c.fb.set_vec(body, 0, n)
+            let at: u64 = 0
+            for i in 0..c.engine.producers[p].streams.len() {
+                if !c.engine.producers[p].streams[i].started { continue }
+                let row = c.fb.put_table(list, at, 4)
+                c.fb.set_u32(row, 0, i.to_u32())
+                c.fb.set_u32(row, 1, c.engine.producers[p].streams[i].ssrc)
+                if c.engine.producers[p].streams[i].rid.len() > 0 { c.fb.set_bytes(row, 2, c.engine.producers[p].streams[i].rid) }
+                c.fb.set_u8(row, 3, c.engine.producers[p].streams[i].score)
+                at += 1
+            }
+        }
+        .ConsumerScore(k_) => {
+            let k = k_.to_u64()
+            if !c.engine.consumers[k].live { return false }
+            let body = c.notice(c.engine.consumers[k].id.clone(), EVENT_CONSUMER_SCORE, 18, 1)
+            c.put_score(body, 0, k)
+        }
+        .Orientation(p_) => {
+            let p = p_.to_u64()
+            if !c.engine.producers[p].live { return false }
+            let v = c.engine.producers[p].orientation
+            let body = c.notice(c.engine.producers[p].id.clone(), EVENT_ORIENTATION, 15, 3)
+            c.fb.set_bool(body, 0, v & 8 != 0)
+            c.fb.set_bool(body, 1, v & 4 != 0)
+            c.fb.set_u32(body, 2, 90 * (v & 3).to_u32())
+        }
+        .LayersChanged(k_) => {
+            let k = k_.to_u64()
+            if !c.engine.consumers[k].live { return false }
+            let body = c.notice(c.engine.consumers[k].id.clone(), EVENT_LAYERS, 16, 1)
+            if c.engine.consumers[k].outs[0].sel.layers() is .Some(now_) {
+                let l = c.fb.set_table(body, 0, 2)
+                c.fb.set_u8(l, 0, now_.0)
+                c.fb.set_u8(l, 1, now_.1)
+            }
+        }
+        .ProducerPaused(k_, paused) => {
+            let k = k_.to_u64()
+            if !c.engine.consumers[k].live { return false }
+            let _ = c.notice(c.engine.consumers[k].id.clone(), if paused { EVENT_PRODUCER_PAUSE } else { EVENT_PRODUCER_RESUME }, 0, 0)
+        }
+        .ProducerClosed(id) => { let _ = c.notice(id, EVENT_PRODUCER_CLOSE, 0, 0) }
+        .DataProducerPaused(k_, paused) => {
+            let k = k_.to_u64()
+            if !c.engine.data_consumers[k].live { return false }
+            let event = if paused { EVENT_DATA_PRODUCER_PAUSE } else { EVENT_DATA_PRODUCER_RESUME }
+            let _ = c.notice(c.engine.data_consumers[k].id.clone(), event, 0, 0)
+        }
+        .DataProducerClosed(id) => { let _ = c.notice(id, EVENT_DATA_PRODUCER_CLOSE, 0, 0) }
+        .Rtp { consumer, data } => {
+            if !c.engine.consumers[consumer.to_u64()].live { return false }
+            let body = c.notice(c.engine.consumers[consumer.to_u64()].id.clone(), EVENT_CONSUMER_RTP, 17, 1)
+            c.fb.set_bytes(body, 0, data)
+        }
+        .Rtcp { transport, data } => {
+            if !c.engine.transports[transport.to_u64()].live { return false }
+            let body = c.notice(c.engine.transports[transport.to_u64()].id.clone(), EVENT_DIRECT_RTCP, 12, 1)
+            c.fb.set_bytes(body, 0, data)
+        }
+        .Message { consumer, ppid, data } => {
+            if !c.engine.data_consumers[consumer.to_u64()].live { return false }
+            let body = c.notice(c.engine.data_consumers[consumer.to_u64()].id.clone(), EVENT_MESSAGE, 20, 2)
+            c.fb.set_u32(body, 0, ppid)
+            c.fb.set_bytes(body, 1, data)
+        }
+        .BufferedLow { consumer, amount } => {
+            if !c.engine.data_consumers[consumer.to_u64()].live { return false }
+            let body = c.notice(c.engine.data_consumers[consumer.to_u64()].id.clone(), EVENT_BUFFERED_LOW, 21, 1)
+            c.fb.set_u32(body, 0, amount)
+        }
+        .BufferFull(k_) => {
+            if !c.engine.data_consumers[k_.to_u64()].live { return false }
+            let _ = c.notice(c.engine.data_consumers[k_.to_u64()].id.clone(), EVENT_BUFFER_FULL, 0, 0)
+        }
+        .Dominant { observer, producer } => {
+            if !c.engine.observers[observer.to_u64()].live || !c.engine.producers[producer.to_u64()].live { return false }
+            let body = c.notice(c.engine.observers[observer.to_u64()].id.clone(), EVENT_DOMINANT, 22, 1)
+            c.fb.set_bytes(body, 0, c.engine.producers[producer.to_u64()].id)
+        }
+        .Silence(o) => {
+            if !c.engine.observers[o.to_u64()].live { return false }
+            let _ = c.notice(c.engine.observers[o.to_u64()].id.clone(), EVENT_SILENCE, 0, 0)
+        }
+        .Traced(trace) => return c.write_trace(trace, now)
+        .Log { level, tag, text } => return c.write_log(level, tag, text)
+        .Volumes { observer, levels } => {
+            if !c.engine.observers[observer.to_u64()].live { return false }
+            let body = c.notice(c.engine.observers[observer.to_u64()].id.clone(), EVENT_VOLUMES, 23, 1)
+            let list = c.fb.set_vec(body, 0, levels.len())
+            for i in 0..levels.len() {
+                let row = c.fb.put_table(list, i, 2)
+                c.fb.set_bytes(row, 0, c.engine.producers[levels[i].0.to_u64()].id)
+                c.fb.set_u8(row, 1, (levels[i].1 & 255).to_u8())
+            }
+        }
+    }
+    true
+}
+
+priv fn Control.write_state(mut c: Control, t: u64, event: u8, kind: u8, state: u8) -> bool {
+    if !c.engine.transports[t].live { return false }
+    let body = c.notice(c.engine.transports[t].id.clone(), event, kind, 1)
+    c.fb.set_u8(body, 0, state)
+    true
+}
+
+priv fn Control.write_tuple_event(mut c: Control, t: u64, event: u8, kind: u8, rtcp: bool) -> bool needs { Io } {
+    if !c.engine.transports[t].live { return false }
+    let body = c.notice(c.engine.transports[t].id.clone(), event, kind, 1)
+    c.put_tuple(body, 0, t, rtcp)
+    true
+}

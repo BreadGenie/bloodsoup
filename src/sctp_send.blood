@@ -1,0 +1,1015 @@
+/// The sending half of an SCTP association: queued messages, the chunks in flight, and congestion
+/// control (RFC 9260 sections 6 and 7, RFC 3758, RFC 8260).
+///
+/// Each stream keeps its bytes in one ring from `send` until they are acknowledged. A chunk in
+/// flight is a record pointing into that ring, so sending again copies nothing first.
+namespace soup
+
+const SCTP_NEVER: u64 = std.u64.MAX
+/// What a queued message counts beyond its bytes when deciding whether the buffer is full.
+const SCTP_MESSAGE_COST: u64 = 32
+const SCTP_CHUNKS_MAX: u64 = 1 << 14
+/// A large message is split wherever a packet has at least this much room left.
+const SCTP_MIN_FRAGMENT: u64 = 64
+const SCTP_INITIAL_PACKETS: u64 = 10
+/// Most packets' worth the window may grow by on one SACK, however much it acknowledges.
+const SCTP_GROWTH_PACKETS: u64 = 64
+const SCTP_RTO_INITIAL_US: u64 = 1_000_000
+/// RFC 9260 suggests a second. A peer may hold a SACK back for 200 ms, and this clears that.
+const SCTP_RTO_MIN_US: u64 = 400_000
+const SCTP_RTO_MAX_US: u64 = 10_000_000
+const SCTP_PROBE_MIN_US: u64 = 10_000
+/// A peer may hold back its SACK this long for a packet that nothing follows.
+const SCTP_PEER_DELAY_US: u64 = 200_000
+/// In `index`: no such stream, but its reset is still to be sent.
+const SCTP_RESETTING: u32 = 0xffff_ffff
+
+/// How a message is delivered. The default is ordered and reliable.
+@derive(Copy)
+pub struct SctpDelivery {
+    pub ordered: bool = true
+    /// Stop retransmitting this long after `send`.
+    pub lifetime_ms: Option<u16> = .None
+    pub max_retransmits: Option<u16> = .None
+}
+
+@derive(Copy, Eq)
+pub enum SctpSend {
+    Queued,
+    /// The send buffer, or this stream's share of it, is full. Later calls may succeed.
+    Full,
+    TooBig,
+    /// The peer accepts fewer streams than this.
+    BadStream,
+    Closed,
+}
+
+@derive(Copy)
+priv struct SctpQueued {
+    len: u64
+    sent: u64
+    expires: u64
+    tries: u32
+    ppid: u32
+    unordered: bool
+}
+
+priv struct SctpOutStream {
+    id: u16
+    /// Holds bytes `head..tail`, each at its position modulo the size, a power of two.
+    ring: Vec<u8>
+    /// Oldest byte not yet acknowledged, next to send, and end of what is queued.
+    head: u64
+    sent: u64
+    tail: u64
+    messages: std.VecDeque<SctpQueued>
+    in_flight: u64
+    next_mid: u32
+    next_mid_unordered: u32
+    /// The message being sent: its identifier, next fragment and latest TSN.
+    mid: u32
+    part: u32
+    last_tsn: u64
+    low: u64
+    /// Whether it is in `ready` or `parked`.
+    listed: bool
+    /// A reset is wanted once the first `before` messages are delivered.
+    closing: bool
+    before: u64
+    /// Where the FORWARD-TSN being written lists this stream, plus one, for ordered and unordered.
+    skip: u64
+    skip_unordered: u64
+}
+
+@derive(Copy, Eq)
+priv enum SctpFate { Sent, Lost, Acked, Abandoned }
+
+/// A chunk that has a TSN.
+@derive(Copy)
+priv struct SctpSent {
+    pos: u64
+    expires: u64
+    stream: u32
+    mid: u32
+    /// Payload protocol, or with I-DATA the number of a fragment after the first.
+    word: u32
+    len: u32
+    /// Distance to the previous and next fragment of the same message, or 0.
+    prev: u32
+    next: u32
+    tries: u32
+    max_tries: u32
+    /// When it was last sent, in wrapping microseconds.
+    when: u32
+    /// The chunk's flag bits: 4 unordered, 2 first, 1 last.
+    flags: u8
+    fate: SctpFate
+}
+
+struct SctpOutbox {
+    interleaved: bool
+    /// The peer understands FORWARD-TSN, so messages may be given up.
+    forwards: bool
+    mtu: u64
+    buffer: u64
+    stream_buffer: u64
+    low: u64
+    stream_limit: u64
+    /// Slot plus one of each stream, by id.
+    index: Vec<u32>
+    streams: Vec<SctpOutStream>
+    free_slots: Vec<u32>
+    /// Streams with something to send, in turn.
+    ready: std.VecDeque<u32>
+    /// Streams whose next message is large, waiting for others to finish.
+    parked: std.VecDeque<u32>
+    /// Total size of the fragmented messages under way.
+    opened: u64
+    unsent: u64
+    waiting: u64
+    /// Streams to reset, and whether one of them may be ready for it.
+    resets: Vec<u16>
+    resets_ready: bool
+
+    /// Ring of chunks `acked + 1 .. next`, by TSN.
+    chunks: Vec<SctpSent>
+    acked: u64
+    next: u64
+    flight: u64
+    lost: std.VecDeque<u64>
+    /// Retransmitted chunks, each with the TSN that was next at the time.
+    resent: std.VecDeque<(u64, u64)>
+    /// The peer may be told to skip up to here, and was last told to skip up to `forwarded`.
+    advanced: u64
+    forwarded: u64
+    forwarded_at: u64
+    /// What the latest SACK reported beyond its cumulative number.
+    reported: Vec<SctpRange>
+    spare_reported: Vec<SctpRange>
+
+    window: u64
+    largest_window: u64
+    cwnd: u64
+    ssthresh: u64
+    partial: u64
+    /// The window, and not a lack of data, stopped the last burst.
+    limited: bool
+    recovering: bool
+    recovery_exit: u64
+    /// The packet that starts fast recovery ignores the window.
+    free_packet: bool
+    /// The three highest TSNs that SACKs newly acknowledged. A chunk older than all three has
+    /// been reported missing three times.
+    newest: [u64; 3]
+    scanned: u64
+
+    srtt: u64
+    rttvar: u64
+    rto: u64
+    timed: u64
+    timed_at: u64
+    timer: u64
+    /// When to send the oldest chunk again to learn what became of the rest, how long that waits,
+    /// and the chunk that was sent so with the time.
+    probe_at: u64
+    probe_wait: u64
+    probed: u64
+    probed_at: u64
+    sent_at: u64
+    /// Timeouts since the peer last acknowledged something.
+    errors: u32
+}
+
+fn SctpOutbox.new(o: SctpOptions) -> SctpOutbox {
+    SctpOutbox {
+        interleaved: false, forwards: false, mtu: std.num.max(o.mtu, 512) & ~3, buffer: o.send_buffer, stream_buffer: o.stream_buffer,
+        low: o.low_threshold, stream_limit: o.out_streams.to_u64(), index: [], streams: [], free_slots: [],
+        ready: std.VecDeque.new(), parked: std.VecDeque.new(), opened: 0, unsent: 0, waiting: 0, resets: [],
+        resets_ready: false, chunks: [], acked: 0, next: 1, flight: 0, lost: std.VecDeque.new(),
+        resent: std.VecDeque.new(), advanced: 0, forwarded: 0, forwarded_at: 0, reported: [], spare_reported: [], window: 0,
+        largest_window: 0, cwnd: 0, ssthresh: 0, partial: 0, limited: false, recovering: false, recovery_exit: 0,
+        free_packet: false, newest: [0; 3], scanned: 0, srtt: 0, rttvar: 0, rto: SCTP_RTO_INITIAL_US, timed: 0,
+        timed_at: 0, timer: SCTP_NEVER, probe_at: SCTP_NEVER, probe_wait: 0, probed: 0, probed_at: 0, sent_at: 0,
+        errors: 0,
+    }
+}
+
+/// The association is up. Messages queued before now go out from `tsn` on.
+fn SctpOutbox.start(mut o: SctpOutbox, tsn: u32, stream_limit: u16, window: u32, interleaved: bool, forwards: bool) {
+    o.interleaved = interleaved
+    o.forwards = forwards
+    o.stream_limit = stream_limit.to_u64()
+    o.next = (1u64 << 32) + tsn.to_u64()
+    o.acked = o.next - 1
+    o.advanced = o.acked
+    o.forwarded = o.acked
+    o.scanned = o.next
+    o.window = window.to_u64()
+    o.largest_window = o.window
+    o.cwnd = SCTP_INITIAL_PACKETS * o.mtu
+    o.ssthresh = SCTP_NEVER
+}
+
+/// Nothing queued and nothing in flight.
+@inline
+fn SctpOutbox.idle(o: SctpOutbox) -> bool { o.waiting == 0 && o.acked + 1 == o.next }
+
+/// Whether a burst would carry data.
+fn SctpOutbox.can_send(o: SctpOutbox) -> bool {
+    (o.free_packet || o.flight < o.cwnd) && (!o.lost.is_empty() || !o.ready.is_empty())
+}
+
+fn SctpOutbox.slot(o: SctpOutbox, stream: u16) -> Option<u64> {
+    let i = stream.to_u64()
+    if i >= o.index.len() || o.index[i] == 0 || o.index[i] == SCTP_RESETTING { return .None }
+    .Some(o.index[i].to_u64() - 1)
+}
+
+priv fn SctpOutbox.open(mut o: SctpOutbox, stream: u16) -> u64 {
+    if o.slot(stream) is .Some(i) { return i }
+    let id = stream.to_u64()
+    while o.index.len() <= id { o.index.push(0) }
+    let st = SctpOutStream {
+        id: stream, ring: [], head: 0, sent: 0, tail: 0, messages: std.VecDeque.new(), in_flight: 0, next_mid: 0,
+        next_mid_unordered: 0, mid: 0, part: 0, last_tsn: 0, low: o.low, listed: false,
+        closing: o.index[id] == SCTP_RESETTING, before: 0, skip: 0, skip_unordered: 0,
+    }
+    let slot = o.streams.len()
+    if o.free_slots.try_pop() is .Some(s) {
+        slot = s.to_u64()
+        o.streams[slot] = st
+    } else {
+        o.streams.push(move st)
+    }
+    o.index[id] = slot.to_u32() + 1
+    slot
+}
+
+fn SctpOutbox.set_low(mut o: SctpOutbox, stream: u16, bytes: u64) {
+    if bytes == o.low && o.slot(stream) is .None { return }
+    let i = o.open(stream)
+    o.streams[i].low = bytes
+}
+
+fn SctpOutbox.push(mut o: SctpOutbox, stream: u16, ppid: u32, data: [u8], how: SctpDelivery, now: u64) -> SctpSend {
+    if stream.to_u64() >= o.stream_limit { return .BadStream }
+    let len = std.num.max(data.len, 1)
+    if o.unsent + o.waiting * SCTP_MESSAGE_COST + len > o.buffer { return .Full }
+    let i = o.open(stream)
+    if o.streams[i].tail - o.streams[i].sent + len > o.stream_buffer { return .Full }
+    // SCTP cannot carry an empty message, so WebRTC sends one zero byte and says so in the PPID.
+    if data.len == 0 { o.streams[i].write([0u8]) } else { o.streams[i].write(data) }
+    o.streams[i].messages.push_back(SctpQueued {
+        len, sent: 0,
+        expires: if how.lifetime_ms is .Some(ms) { now + ms.to_u64() * 1000 } else { SCTP_NEVER },
+        tries: if how.max_retransmits is .Some(n) { n.to_u32() } else { std.u32.MAX },
+        ppid, unordered: !how.ordered,
+    })
+    o.unsent += len
+    o.waiting += 1
+    o.list(i)
+    .Queued
+}
+
+/// Appends to the ring, growing it when full.
+priv fn SctpOutStream.write(mut st: SctpOutStream, data: [u8]) {
+    let need = st.tail - st.head + data.len
+    if need > st.ring.len() {
+        let size: u64 = 1024
+        while size < need { size *= 2 }
+        let ring = Vec.zeroed_u8(size)
+        let at = st.head
+        while at < st.tail {
+            let from_ = at & (st.ring.len() - 1)
+            let to = at & (size - 1)
+            let n = std.num.min(std.num.min(st.tail - at, st.ring.len() - from_), size - to)
+            let _ = std.slice.copy_bytes(mut ring[to..to + n], st.ring[from_..from_ + n])
+            at += n
+        }
+        st.ring = ring
+    }
+    let at = st.tail & (st.ring.len() - 1)
+    let n = std.num.min(data.len, st.ring.len() - at)
+    let _ = std.slice.copy_bytes(mut st.ring[at..at + n], data[..n])
+    if n < data.len { let _ = std.slice.copy_bytes(mut st.ring[0..data.len - n], data[n..]) }
+    st.tail += data.len
+}
+
+@inline
+priv fn SctpOutStream.sendable(st: SctpOutStream) -> bool { !st.messages.is_empty() && (!st.closing || st.before > 0) }
+
+priv fn SctpOutbox.list(mut o: SctpOutbox, i: u64) {
+    if !o.streams[i].listed && o.streams[i].sendable() {
+        o.streams[i].listed = true
+        o.ready.push_back(i.to_u32())
+    }
+}
+
+fn SctpOutbox.buffered(o: SctpOutbox, stream: u16) -> u64 {
+    if o.slot(stream) is .Some(i) { o.streams[i].tail - o.streams[i].sent } else { 0 }
+}
+
+/// Records that `n` more bytes of a stream have left the queue.
+priv fn SctpOutbox.took(mut o: SctpOutbox, i: u64, n: u64, mut io: SctpIo) {
+    let before = o.streams[i].tail - o.streams[i].sent
+    o.streams[i].sent += n
+    o.unsent -= n
+    if before > o.streams[i].low && before - n <= o.streams[i].low { io.events.push(.BufferedLow(o.streams[i].id)) }
+}
+
+/// The front message of stream `i` is fully sent, or given up.
+priv fn SctpOutbox.finish(mut o: SctpOutbox, i: u64) {
+    if o.streams[i].messages.pop_front() is .Some(m) {
+        if m.sent > 0 && o.spans(m.len) {
+            o.opened -= m.len
+            // One may have room now. If not, it is parked again until the next one finishes.
+            while o.parked.pop_front() is .Some(p) {
+                o.ready.push_back(p)
+                if o.opened > 0 { break }
+            }
+        }
+    }
+    o.waiting -= 1
+    if o.streams[i].closing { o.streams[i].before -= 1 }
+    o.note_drained(i)
+}
+
+/// Whether a message of `len` bytes needs more than one packet.
+@inline
+priv fn SctpOutbox.spans(o: SctpOutbox, len: u64) -> bool { len > o.mtu - 32 }
+
+priv fn SctpOutbox.note_drained(mut o: SctpOutbox, i: u64) {
+    let st = o.streams[i]
+    if st.closing && st.before == 0 && st.in_flight == 0 { o.resets_ready = true }
+}
+
+/// Resets a stream once what is queued on it has been delivered. Messages sent afterwards wait,
+/// and then start the stream anew.
+fn SctpOutbox.close_stream(mut o: SctpOutbox, stream: u16) {
+    let id = stream.to_u64()
+    while o.index.len() <= id { o.index.push(0) }
+    if o.index[id] == SCTP_RESETTING { return }
+    if o.slot(stream) is .Some(i) {
+        if o.streams[i].closing {
+            // Closed again before it reopened: what was queued in between was never seen.
+            while o.streams[i].messages.len() > o.streams[i].before {
+                if o.streams[i].messages.pop_back() is .Some(m) {
+                    o.streams[i].tail -= m.len
+                    o.unsent -= m.len
+                    o.waiting -= 1
+                }
+            }
+            return
+        }
+        // The threshold was the last user's. One that is set from here on is the next one's.
+        o.streams[i].low = o.low
+        o.streams[i].closing = true
+        o.streams[i].before = o.streams[i].messages.len()
+        o.resets.push(stream)
+        o.note_drained(i)
+        return
+    }
+    o.index[id] = SCTP_RESETTING
+    o.resets.push(stream)
+    o.resets_ready = true
+}
+
+/// Moves up to `max` streams that are ready to be reset into `out`.
+fn SctpOutbox.take_resets(mut o: SctpOutbox, max: u64, mut out: Vec<u16>) {
+    o.resets_ready = false
+    let kept: u64 = 0
+    for r in 0..o.resets.len() {
+        let id = o.resets[r]
+        let drained = if o.slot(id) is .Some(i) { o.streams[i].before == 0 && o.streams[i].in_flight == 0 } else { true }
+        if drained && out.len() < max {
+            out.push(id)
+        } else {
+            if drained { o.resets_ready = true }
+            o.resets[kept] = id
+            kept += 1
+        }
+    }
+    o.resets.truncate(kept)
+}
+
+/// The peer answered: stream `id` starts from zero, or just carries on when it refused.
+fn SctpOutbox.reopen(mut o: SctpOutbox, id: u16, renumber: bool) {
+    let at = id.to_u64()
+    let found = o.slot(id)
+    let .Some(i) = found else {
+        if at < o.index.len() { o.index[at] = 0 }
+        return
+    }
+    o.streams[i].closing = false
+    if renumber {
+        o.streams[i].next_mid = 0
+        o.streams[i].next_mid_unordered = 0
+        if o.streams[i].messages.is_empty() && o.streams[i].in_flight == 0 && !o.streams[i].listed && o.streams[i].low == o.low {
+            o.index[at] = 0
+            o.streams[i].ring = []
+            o.streams[i].messages = std.VecDeque.new()
+            o.free_slots.push(i.to_u32())
+            return
+        }
+    }
+    o.list(i)
+}
+
+/// The peer answered, but the stream is to be reset once more before anything else is sent on it.
+fn SctpOutbox.keep_closed(mut o: SctpOutbox, id: u16, renumber: bool) {
+    if renumber && o.slot(id) is .Some(i) {
+        o.streams[i].next_mid = 0
+        o.streams[i].next_mid_unordered = 0
+    }
+    o.resets.push(id)
+    o.resets_ready = true
+}
+
+/// Adds as many chunks as fit to the packet that began at `start`: retransmissions first, then
+/// new data, one stream after another.
+fn SctpOutbox.fill(mut o: SctpOutbox, start: u64, now: u64, mut io: SctpIo) {
+    if o.lost.is_empty() && o.ready.is_empty() {
+        o.limited = false
+        return
+    }
+    if !o.free_packet && o.flight >= o.cwnd {
+        o.limited = true
+        return
+    }
+    let end = start + o.mtu
+    let flags_at: u64 = 0
+    while o.lost.front() is .Some(t) {
+        let tsn = t.to_owned()
+        let c = o.chunk(tsn)
+        if tsn <= o.acked || c.fate != .Lost {
+            let _ = o.lost.pop_front()
+            continue
+        }
+        if o.forwards && now >= c.expires {
+            let _ = o.lost.pop_front()
+            o.abandon(tsn, mut io)
+            continue
+        }
+        if io.buf.len() + o.header() + c.len.to_u64() > end { break }
+        let _ = o.lost.pop_front()
+        c.tries += 1
+        c.fate = .Sent
+        c.when = now.to_u32()
+        o.set_chunk(tsn, c)
+        o.flight += c.len.to_u64()
+        o.resent.push_back((tsn, o.next))
+        if o.timed == tsn { o.timed = 0 }
+        if tsn == o.acked + 1 { o.timer = now + o.rto }
+        flags_at = io.buf.len() + 1
+        o.write_chunk(tsn, mut io)
+    }
+    if o.lost.is_empty() {
+        while o.add_new(end, now, mut io) is .Some(at) { flags_at = at }
+    }
+    if flags_at == 0 { return }
+    o.free_packet = false
+    o.sent_at = now
+    if o.timer == SCTP_NEVER { o.timer = now + o.rto }
+    if o.probed == 0 { o.plan_probe(now) }
+    // Nothing follows until this is acknowledged, so ask for that at once (RFC 7053).
+    if o.flight >= o.cwnd { io.buf[flags_at] = io.buf[flags_at] | 8 }
+}
+
+@inline
+priv fn SctpOutbox.header(o: SctpOutbox) -> u64 { if o.interleaved { 20 } else { 16 } }
+
+@inline
+priv fn SctpOutbox.chunk(o: SctpOutbox, tsn: u64) -> SctpSent { o.chunks[tsn & (o.chunks.len() - 1)] }
+
+@inline
+priv fn SctpOutbox.set_chunk(mut o: SctpOutbox, tsn: u64, c: SctpSent) {
+    let at = tsn & (o.chunks.len() - 1)
+    o.chunks[at] = c
+}
+
+/// Sends the next fragment, or whole message, of the stream whose turn it is. Returns where its
+/// flags are, or `None` when nothing more fits or may be sent.
+priv fn SctpOutbox.add_new(mut o: SctpOutbox, end: u64, now: u64, mut io: SctpIo) -> Option<u64> {
+    let head = o.header()
+    while o.ready.front() is .Some(f) {
+        let slot = f.to_owned()
+        let i = slot.to_u64()
+        if !o.streams[i].sendable() {
+            let _ = o.ready.pop_front()
+            o.streams[i].listed = false
+            continue
+        }
+        let front = o.streams[i].messages.front()
+        let .Some(m) = front else { return .None }
+        let msg = m.to_owned()
+        if now >= msg.expires || o.streams[i].id.to_u64() >= o.stream_limit {
+            if msg.sent == 0 {
+                o.took(i, msg.len, mut io)
+                o.finish(i)
+                o.settle_head(i)
+                continue
+            }
+            if o.forwards {
+                let last = o.streams[i].last_tsn
+                if last > o.acked { o.abandon(last, mut io) } else { o.cut_short(i, mut io) }
+                continue
+            }
+        }
+        let whole = o.spans(msg.len)
+        if msg.sent == 0 && whole && o.opened > 0 && o.opened + msg.len > o.largest_window / 2 {
+            // Half-sent messages fill the peer's window until they are complete, so too many at
+            // once could fill it with messages that can never finish.
+            let _ = o.ready.pop_front()
+            o.parked.push_back(slot)
+            continue
+        }
+        let used = io.buf.len() + head
+        if used >= end || o.next - o.acked > SCTP_CHUNKS_MAX { return .None }
+        let room = end - used
+        let len = msg.len - msg.sent
+        if len > room {
+            if !whole || room < SCTP_MIN_FRAGMENT { return .None }
+            len = room
+        }
+        // With nothing in flight, one chunk probes a closed window.
+        if o.flight > 0 && o.flight + len > o.window {
+            o.limited = false
+            return .None
+        }
+        o.append(i, msg, len, now, mut io)
+        let at = io.buf.len() + 1
+        o.write_chunk(o.next - 1, mut io)
+        if o.interleaved || msg.sent + len == msg.len {
+            let _ = o.ready.pop_front()
+            o.streams[i].listed = false
+            o.list(i)
+        }
+        return .Some(at)
+    }
+    .None
+}
+
+/// Gives the next `len` bytes of `m`, the front message of stream `i`, a TSN.
+priv fn SctpOutbox.append(mut o: SctpOutbox, i: u64, m: SctpQueued, len: u64, now: u64, mut io: SctpIo) {
+    if o.next - o.acked > o.chunks.len() { o.grow_chunks() }
+    let tsn = o.next
+    let flags: u8 = if m.unordered { 4 } else { 0 }
+    let prev: u32 = 0
+    if m.sent == 0 {
+        flags |= 2
+        if m.unordered {
+            o.streams[i].mid = o.streams[i].next_mid_unordered
+            o.streams[i].next_mid_unordered = o.streams[i].mid.wrapping_add(1)
+        } else {
+            o.streams[i].mid = o.streams[i].next_mid
+            o.streams[i].next_mid = o.streams[i].mid.wrapping_add(1)
+        }
+        o.streams[i].part = 0
+        if o.spans(m.len) { o.opened += m.len }
+    } else {
+        let d = tsn - o.streams[i].last_tsn
+        prev = d.to_u32()
+        if o.streams[i].last_tsn > o.acked {
+            let at = o.streams[i].last_tsn & (o.chunks.len() - 1)
+            o.chunks[at].next = prev
+        }
+    }
+    let done = m.sent + len == m.len
+    if done { flags |= 1 }
+    o.set_chunk(tsn, SctpSent {
+        pos: o.streams[i].sent, expires: m.expires, stream: i.to_u32(), mid: o.streams[i].mid,
+        word: if o.interleaved && m.sent > 0 { o.streams[i].part } else { m.ppid }, len: len.to_u32(), prev, next: 0,
+        tries: 1, max_tries: m.tries.saturating_add(1), when: now.to_u32(), flags, fate: .Sent,
+    })
+    o.next += 1
+    o.flight += len
+    o.streams[i].in_flight += 1
+    o.streams[i].last_tsn = tsn
+    o.streams[i].part += 1
+    if o.timed == 0 {
+        o.timed = tsn
+        o.timed_at = now
+    }
+    if o.streams[i].messages.pop_front() is .Some(q) { o.streams[i].messages.push_front(SctpQueued { sent: m.sent + len, ..q }) }
+    o.took(i, len, mut io)
+    if done { o.finish(i) }
+}
+
+priv fn SctpOutbox.grow_chunks(mut o: SctpOutbox) {
+    let size = std.num.max(2 * o.chunks.len(), 32)
+    let blank = SctpSent {
+        pos: 0, expires: 0, stream: 0, mid: 0, word: 0, len: 0, prev: 0, next: 0, tries: 0, max_tries: 0, when: 0, flags: 0,
+        fate: .Acked,
+    }
+    let chunks = Vec.filled(size, blank)
+    for t in o.acked + 1..o.next { chunks[t & (size - 1)] = o.chunk(t) }
+    o.chunks = chunks
+}
+
+priv fn SctpOutbox.write_chunk(mut o: SctpOutbox, tsn: u64, mut io: SctpIo) {
+    let c = o.chunk(tsn)
+    let len = c.len.to_u64()
+    let kind: u32 = if o.interleaved { 64 } else { 0 }
+    io.buf.push_u32_be((kind << 24) | (c.flags.to_u32() << 16) | (o.header() + len).to_u32())
+    io.buf.push_u32_be(tsn.to_u32())
+    let st = o.streams[c.stream.to_u64()]
+    if o.interleaved {
+        io.buf.push_u32_be(st.id.to_u32() << 16)
+        io.buf.push_u32_be(c.mid)
+    } else {
+        io.buf.push_u32_be((st.id.to_u32() << 16) | (c.mid & 0xffff))
+    }
+    io.buf.push_u32_be(c.word)
+    let at = c.pos & (st.ring.len() - 1)
+    let n = std.num.min(len, st.ring.len() - at)
+    io.buf.push_bytes(st.ring[at..at + n])
+    if n < len { io.buf.push_bytes(st.ring[0..len - n]) }
+    sctp_pad(mut io.buf)
+}
+
+/// Moves `head` over bytes that were never sent, when nothing before them is in flight.
+priv fn SctpOutbox.settle_head(mut o: SctpOutbox, i: u64) {
+    if o.streams[i].in_flight == 0 { o.streams[i].head = o.streams[i].sent }
+}
+
+fn SctpOutbox.on_sack(mut o: SctpOutbox, cum: u32, window: u32, blocks: [u8], now: u64, mut io: SctpIo) {
+    let to = sctp_extend(o.acked, cum)
+    if to < o.acked || to >= o.next { return }
+    let moved = to > o.acked
+    let gained: u64 = 0
+    let newest: u64 = 0
+    while o.acked < to {
+        let t = o.acked + 1
+        let c = o.chunk(t)
+        if c.fate == .Sent { o.flight -= c.len.to_u64() }
+        if c.fate == .Sent || c.fate == .Lost {
+            gained += c.len.to_u64()
+            newest = t
+        }
+        if t == o.timed { o.sample(now) }
+        let i = c.stream.to_u64()
+        o.streams[i].head = c.pos + c.len.to_u64()
+        o.streams[i].in_flight -= 1
+        o.acked = t
+        o.settle_head(i)
+        o.note_drained(i)
+    }
+    let highest = to
+    let fresh = std.mem.take(mut o.spare_reported)
+    fresh.clear()
+    let j: u64 = 0
+    for b in 0..blocks.len / 4 {
+        let low = to + std.bytes.load_u16_be(blocks, 4 * b).to_u64()
+        let high = to + std.bytes.load_u16_be(blocks, 4 * b + 2).to_u64()
+        if low <= highest || low > high || high >= o.next { break }
+        let t = low
+        while t <= high {
+            // Only what the last report did not cover is new. Walking every range in full would
+            // cost the whole window on every SACK.
+            while j < o.reported.len() && o.reported[j].high < t { j += 1 }
+            if j < o.reported.len() && o.reported[j].low <= t {
+                t = o.reported[j].high + 1
+                continue
+            }
+            let c = o.chunk(t)
+            if c.fate == .Sent || c.fate == .Lost {
+                if c.fate == .Sent { o.flight -= c.len.to_u64() }
+                c.fate = .Acked
+                o.set_chunk(t, c)
+                gained += c.len.to_u64()
+                newest = t
+                if t == o.timed { o.sample(now) }
+            }
+            t += 1
+        }
+        highest = high
+        fresh.push(SctpRange { low, high })
+    }
+    o.spare_reported = std.mem.replace(mut o.reported, move fresh)
+    o.window = window.to_u64()
+    o.largest_window = std.num.max(o.largest_window, o.window)
+    if moved || gained > 0 || o.window < o.mtu { o.errors = 0 }
+    // Progress ends the back-off, or one bad spell would leave every later loss waiting for long.
+    if moved { o.rto = o.usual_rto() }
+    // What is still to be skipped is announced with each step, and again when that got lost.
+    if moved || now >= o.forwarded_at + o.srtt + o.rttvar { o.forwarded = o.acked }
+    if o.recovering && o.acked >= o.recovery_exit { o.recovering = false }
+    if moved && gained > 0 && o.limited && !o.recovering { o.grow(gained) }
+    if newest > 0 {
+        o.report(if o.recovering && moved { highest } else { newest })
+        o.find_lost(mut io)
+    }
+    if o.probed > 0 && (o.probed <= o.acked || o.chunk(o.probed).fate == .Acked) { o.probe_answered(now, mut io) }
+    o.advance()
+    if o.acked + 1 == o.next {
+        o.timer = SCTP_NEVER
+    } else if moved {
+        o.timer = now + o.rto
+    }
+    if moved || gained > 0 { o.plan_probe(now) }
+}
+
+/// A lost chunk that too little follows would wait for the timeout, many round trips on a short
+/// path. As in TCP's tail loss probe (RFC 8985 section 7), silence for longer than answers take
+/// has the oldest chunk sent again.
+priv fn SctpOutbox.plan_probe(mut o: SctpOutbox, now: u64) {
+    o.probed = 0
+    o.probe_at = SCTP_NEVER
+    if o.flight == 0 || o.srtt == 0 || o.errors > 0 { return }
+    let wait = o.quiet_wait()
+    if o.reported.is_empty() && o.flight <= o.mtu { wait += SCTP_PEER_DELAY_US }
+    if now + wait < o.timer { o.probe_at = now + wait }
+    o.probe_wait = wait
+}
+
+/// How long an answer that is not held back may take before it has probably been lost.
+fn SctpOutbox.quiet_wait(o: SctpOutbox) -> u64 {
+    if o.srtt == 0 { return o.rto }
+    std.num.max(std.num.max(2 * o.srtt, o.srtt + 4 * o.rttvar), SCTP_PROBE_MIN_US)
+}
+
+fn SctpOutbox.probe(mut o: SctpOutbox, now: u64, mut io: SctpIo) {
+    o.probe_at = SCTP_NEVER
+    let t = o.acked + 1
+    while t < o.next && o.chunk(t).fate != .Sent { t += 1 }
+    if t >= o.next { return }
+    let again = o.chunk(t).max_tries == std.u32.MAX
+    o.lose(t, mut io)
+    o.probed = t
+    o.probed_at = now
+    o.free_packet = true
+    // Again after twice as long, unless that would use up the few tries a message has.
+    o.probe_wait *= 2
+    if again && now + o.probe_wait < o.timer { o.probe_at = now + o.probe_wait }
+}
+
+/// Whatever was sent before the probe should have been acknowledged before it.
+priv fn SctpOutbox.probe_answered(mut o: SctpOutbox, now: u64, mut io: SctpIo) {
+    o.probed = 0
+    // An answer this quick is to the first copy, which was only late.
+    if now < o.probed_at + o.srtt / 2 { return }
+    for t in o.acked + 1..o.next {
+        let c = o.chunk(t)
+        if c.fate == .Sent && o.probed_at.to_u32().wrapping_sub(c.when) < (1u32 << 31) {
+            o.lose(t, mut io)
+        }
+    }
+    o.slow_down()
+}
+
+priv fn SctpOutbox.grow(mut o: SctpOutbox, gained: u64) {
+    if o.cwnd <= o.ssthresh {
+        o.cwnd += std.num.min(gained, SCTP_GROWTH_PACKETS * o.mtu)
+    } else {
+        o.partial += gained
+        if o.partial >= o.cwnd {
+            o.partial -= o.cwnd
+            o.cwnd += o.mtu
+        }
+    }
+    // Sent bytes stay in memory until acknowledged, so this also bounds what a peer can pin.
+    o.cwnd = std.num.min(o.cwnd, std.num.max(o.buffer, SCTP_INITIAL_PACKETS * o.mtu))
+}
+
+/// Keeps `newest` as the three highest values it was given.
+priv fn SctpOutbox.report(mut o: SctpOutbox, tsn: u64) {
+    let n = o.newest
+    if tsn >= n[0] {
+        o.newest = [tsn, n[0], n[1]]
+    } else if tsn >= n[1] {
+        o.newest = [n[0], tsn, n[1]]
+    } else if tsn > n[2] {
+        o.newest = [n[0], n[1], tsn]
+    }
+}
+
+/// Marks what three SACKs have passed over. Every chunk is looked at once, not once per SACK.
+priv fn SctpOutbox.find_lost(mut o: SctpOutbox, mut io: SctpIo) {
+    let passed = o.newest[2]
+    if passed == 0 { return }
+    let any = false
+    let t = std.num.max(o.scanned, o.acked + 1)
+    while t < passed {
+        let c = o.chunk(t)
+        if c.fate == .Sent && c.tries == 1 {
+            o.lose(t, mut io)
+            any = true
+        }
+        t += 1
+    }
+    o.scanned = t
+    // RFC 9260 leaves a lost retransmission to the timer. But if three SACKs report chunks first
+    // sent after it, the evidence is the same, and waiting would stall ordered streams.
+    while o.resent.front() is .Some(r) {
+        let tsn = r.0
+        let after = r.1
+        if tsn > o.acked {
+            if after > passed { break }
+            if o.chunk(tsn).fate == .Sent {
+                o.lose(tsn, mut io)
+                any = true
+            }
+        }
+        let _ = o.resent.pop_front()
+    }
+    if any { o.slow_down() }
+}
+
+/// Halves the window, once for all that was lost in one round trip.
+priv fn SctpOutbox.slow_down(mut o: SctpOutbox) {
+    if o.recovering { return }
+    o.ssthresh = std.num.max(o.cwnd / 2, 4 * o.mtu)
+    o.cwnd = o.ssthresh
+    o.partial = 0
+    o.recovering = true
+    o.recovery_exit = o.next - 1
+    o.free_packet = true
+}
+
+/// Queues a chunk to be sent again, or gives its message up.
+priv fn SctpOutbox.lose(mut o: SctpOutbox, tsn: u64, mut io: SctpIo) {
+    let c = o.chunk(tsn)
+    if c.fate == .Sent { o.flight -= c.len.to_u64() }
+    c.fate = .Lost
+    o.set_chunk(tsn, c)
+    if o.forwards && c.tries >= c.max_tries {
+        o.abandon(tsn, mut io)
+    } else {
+        o.lost.push_back(tsn)
+    }
+}
+
+/// Gives up the message that chunk `tsn` belongs to, with whatever of it is still unsent.
+priv fn SctpOutbox.abandon(mut o: SctpOutbox, tsn: u64, mut io: SctpIo) {
+    let t = tsn
+    while true {
+        let back = o.chunk(t).prev.to_u64()
+        if back == 0 || t - back <= o.acked { break }
+        t -= back
+    }
+    while true {
+        let c = o.chunk(t)
+        if c.fate == .Sent { o.flight -= c.len.to_u64() }
+        c.fate = .Abandoned
+        o.set_chunk(t, c)
+        if t == o.timed { o.timed = 0 }
+        if c.next == 0 {
+            if c.flags & 1 == 0 { o.cut_short(c.stream.to_u64(), mut io) }
+            break
+        }
+        t += c.next.to_u64()
+    }
+    o.advance()
+}
+
+/// Drops what is unsent of the message under way on stream `i`. It gets a last fragment that is
+/// never sent, so that skipping it tells the peer the message will not be completed.
+priv fn SctpOutbox.cut_short(mut o: SctpOutbox, i: u64, mut io: SctpIo) {
+    let front = o.streams[i].messages.front()
+    let .Some(f) = front else { return }
+    let m = f.to_owned()
+    o.took(i, m.len - m.sent, mut io)
+    if o.next - o.acked > o.chunks.len() { o.grow_chunks() }
+    o.set_chunk(o.next, SctpSent {
+        pos: o.streams[i].sent, expires: SCTP_NEVER, stream: i.to_u32(), mid: o.streams[i].mid, word: 0, len: 0, prev: 0,
+        next: 0, tries: 0, max_tries: 0, when: 0, flags: if m.unordered { 5 } else { 1 }, fate: .Abandoned,
+    })
+    o.next += 1
+    o.streams[i].in_flight += 1
+    o.finish(i)
+    o.advance()
+}
+
+/// Moves the point the peer may skip to over abandoned chunks.
+priv fn SctpOutbox.advance(mut o: SctpOutbox) {
+    if o.advanced < o.acked { o.advanced = o.acked }
+    while o.advanced + 1 < o.next && o.chunk(o.advanced + 1).fate == .Abandoned { o.advanced += 1 }
+}
+
+/// Whether the peer should be told of messages given up since it last was.
+@inline
+fn SctpOutbox.must_forward(o: SctpOutbox) -> bool { o.advanced > o.acked && o.advanced > o.forwarded }
+
+/// Writes a FORWARD-TSN or I-FORWARD-TSN of at most `room` bytes.
+fn SctpOutbox.write_forward(mut o: SctpOutbox, room: u64, now: u64, mut io: SctpIo) {
+    let start = io.buf.len()
+    let size: u64 = if o.interleaved { 8 } else { 4 }
+    let max = (room - 8) / size
+    io.buf.push_u32_be(if o.interleaved { 0xc200_0000 } else { 0xc000_0000 })
+    io.buf.push_u32_be(0)
+    let n: u64 = 0
+    let t = o.acked
+    while t < o.advanced {
+        let c = o.chunk(t + 1)
+        let unordered = c.flags & 4 != 0
+        let i = c.stream.to_u64()
+        if o.interleaved || !unordered {
+            let seen = if unordered { o.streams[i].skip_unordered } else { o.streams[i].skip }
+            let id = o.streams[i].id
+            // The entry is this stream's if it lies within what is written so far and says so.
+            let at = start + 8 + (std.num.max(seen, 1) - 1) * size
+            let known = seen > 0 && seen <= n && std.bytes.load_u16_be(io.buf, at) == id
+            if known && o.interleaved { known = (io.buf[at + 3] & 1 != 0) == unordered }
+            if !known {
+                if n == max { break }
+                at = io.buf.len()
+                n += 1
+                if unordered { o.streams[i].skip_unordered = n } else { o.streams[i].skip = n }
+                if o.interleaved {
+                    io.buf.push_u32_be((id.to_u32() << 16) | (if unordered { 1 } else { 0 }))
+                    io.buf.push_u32_be(c.mid)
+                } else {
+                    io.buf.push_u32_be((id.to_u32() << 16) | (c.mid & 0xffff))
+                }
+            } else if o.interleaved {
+                io.buf.put_u32_be(at + 4, c.mid)
+            } else {
+                io.buf.put_u16_be(at + 2, c.mid.to_u16())
+            }
+        }
+        t += 1
+    }
+    io.buf.put_u16_be(start + 2, (io.buf.len() - start).to_u16())
+    io.buf.put_u32_be(start + 4, t.to_u32())
+    // Entries that did not fit follow once the peer has acknowledged these.
+    o.forwarded = o.advanced
+    o.forwarded_at = now
+    if o.timer == SCTP_NEVER { o.timer = now + o.rto }
+}
+
+/// The retransmission timer ran out: everything unacknowledged counts as lost.
+fn SctpOutbox.on_timeout(mut o: SctpOutbox, now: u64, mut io: SctpIo) {
+    o.errors += 1
+    o.rto = std.num.min(2 * o.rto, SCTP_RTO_MAX_US)
+    o.ssthresh = std.num.max(o.cwnd / 2, 4 * o.mtu)
+    o.cwnd = o.mtu
+    o.partial = 0
+    o.recovering = false
+    o.probed = 0
+    o.probe_at = SCTP_NEVER
+    o.lost.clear()
+    o.resent.clear()
+    o.timed = 0
+    let j: u64 = 0
+    for t in o.acked + 1..o.next {
+        while j < o.reported.len() && o.reported[j].high < t { j += 1 }
+        let held = j < o.reported.len() && o.reported[j].low <= t
+        let c = o.chunk(t)
+        // A chunk missing from the latest report was discarded again by the peer.
+        if c.fate == .Sent || c.fate == .Lost || (c.fate == .Acked && !held) { o.lose(t, mut io) }
+    }
+    o.newest = [0; 3]
+    o.scanned = o.next
+    o.advance()
+    o.forwarded = o.acked
+    o.timer = if o.acked + 1 == o.next { SCTP_NEVER } else { now + o.rto }
+}
+
+priv fn SctpOutbox.sample(mut o: SctpOutbox, now: u64) {
+    let rtt = now - std.num.min(o.timed_at, now)
+    o.timed = 0
+    o.measured(rtt)
+}
+
+/// Takes in one round-trip measurement (RFC 9260 section 6.3.1).
+fn SctpOutbox.measured(mut o: SctpOutbox, rtt: u64) {
+    if o.srtt == 0 {
+        o.srtt = std.num.max(rtt, 1)
+        o.rttvar = rtt / 2
+    } else {
+        let off = if rtt > o.srtt { rtt - o.srtt } else { o.srtt - rtt }
+        o.rttvar = (3 * o.rttvar + off) / 4
+        o.srtt = std.num.max((7 * o.srtt + rtt) / 8, 1)
+    }
+    o.rto = o.usual_rto()
+}
+
+/// The retransmission timeout before any back-off.
+fn SctpOutbox.usual_rto(o: SctpOutbox) -> u64 {
+    if o.srtt == 0 { return SCTP_RTO_INITIAL_US }
+    std.num.min(std.num.max(o.srtt + 4 * o.rttvar, SCTP_RTO_MIN_US), SCTP_RTO_MAX_US)
+}
+
+/// An unused window says little about the path, so it shrinks by half every timeout spent idle.
+fn SctpOutbox.decay(mut o: SctpOutbox, now: u64) {
+    let least = SCTP_INITIAL_PACKETS * o.mtu
+    if o.flight > 0 || o.sent_at == 0 { return }
+    while o.cwnd > least && o.sent_at + o.rto <= now {
+        o.cwnd = std.num.max(o.cwnd / 2, least)
+        o.sent_at += o.rto
+    }
+}
+
+/// Returns the memory of a past burst.
+fn SctpOutbox.trim(mut o: SctpOutbox) {
+    if !o.idle() { return }
+    o.chunks = []
+    o.lost = std.VecDeque.new()
+    o.resent = std.VecDeque.new()
+    o.reported = []
+    o.spare_reported = []
+    for i in 0..o.streams.len() {
+        o.streams[i].ring = []
+        o.streams[i].messages = std.VecDeque.new()
+    }
+}

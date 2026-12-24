@@ -1,0 +1,29 @@
+namespace soup
+
+test "a header extension nobody knows is left out" {
+    let f = Fb.new()
+    let root = f.begin(6)
+    let exts = f.set_vec(root, PARAMS_EXTS, 3)
+    for i in 0..3u64 {
+        let x = f.put_table(exts, i, 2)
+        f.set_u8(x, 0, [255u8, EXT_COUNT.to_u8(), EXT_MID.to_u8()][i])
+        f.set_u8(x, 1, i.to_u8() + 1)
+    }
+    let m = f.finish()[4..]
+    let p = read_params(m, fb_root(m))
+    assert p.exts[1] == 0 && p.exts[2] == 0 && p.exts[3] == EXT_MID.to_u8() + 1
+}
+
+test "a dump names the channels only where there are several" {
+    let f = Fb.new()
+    let codecs = f.set_vec(f.begin(6), PARAMS_CODECS, 3)
+    for i in 0..3u64 { f.set_u8(f.put_table(codecs, i, 6), 3, i.to_u8()) }
+    let m = f.finish()[4..].to_vec()
+    let out = Fb.new()
+    let root = out.begin(1)
+    copy_params(m, fb_root(m), mut out, root, 0)
+    let b = out.finish()[4..]
+    let given: Vec<bool> = []
+    for i in 0..3u64 { given.push(fb_root(b).child(b, 0).item(b, PARAMS_CODECS, i).has(b, 3)) }
+    assert given == [false, false, true]
+}

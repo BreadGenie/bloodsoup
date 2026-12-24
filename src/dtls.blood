@@ -1,0 +1,271 @@
+/// DTLS 1.2 for WebRTC (RFC 5764, RFC 8827) through OpenSSL: it agrees SRTP keys and carries SCTP
+/// packets for data channels.
+///
+/// A [[Dtls]] holds one transport's session and never touches a socket. After every call that can
+/// answer the peer (`start`, `feed`, `read`, `write`, `expect`, `tick`, `close`), send what
+/// `next_datagram` returns until it returns `.None`.
+///
+/// **The clock is OpenSSL's.** It reads the wall clock to time its retransmissions, so a caller
+/// cannot simulate time. [[Dtls.due]] turns the wait into a deadline on the caller's own clock:
+/// ask again after every call, and call `tick` once the deadline has passed.
+namespace soup
+
+/// `soup_dtls_ctx` and `soup_dtls` in `native/dtls.c`. `.None` is one that has been freed.
+@repr(C)
+struct DtlsNativeContext { opaque: u8 }
+@repr(C)
+struct DtlsNative { opaque: u8 }
+
+pub extern service Ssl {
+    fn ctx_new(cert: std.ffi.CStr, key: std.ffi.CStr, suites: [u16], mut why: [u8]) -> Option<std.ffi.MutPtr<DtlsNativeContext>> = "soup_dtls_ctx_new"
+    fn ctx_free(c: Option<std.ffi.MutPtr<DtlsNativeContext>>) = "soup_dtls_ctx_free"
+    fn ctx_digest(c: Option<std.ffi.MutPtr<DtlsNativeContext>>, mut out: [u8]) -> i32 = "soup_dtls_ctx_digest"
+    fn open(c: Option<std.ffi.MutPtr<DtlsNativeContext>>) -> Option<std.ffi.MutPtr<DtlsNative>> = "soup_dtls_new"
+    fn free(s: Option<std.ffi.MutPtr<DtlsNative>>) = "soup_dtls_free"
+    fn state(s: Option<std.ffi.MutPtr<DtlsNative>>) -> i32 = "soup_dtls_state"
+    fn start(s: Option<std.ffi.MutPtr<DtlsNative>>, client: i32, mtu: u32) -> i32 = "soup_dtls_start"
+    fn expect(s: Option<std.ffi.MutPtr<DtlsNative>>, digest: [u8]) -> i32 = "soup_dtls_expect"
+    fn feed(s: Option<std.ffi.MutPtr<DtlsNative>>, data: [u8]) -> i32 = "soup_dtls_feed"
+    fn read(s: Option<std.ffi.MutPtr<DtlsNative>>, mut out: [u8]) -> i32 = "soup_dtls_read"
+    fn write(s: Option<std.ffi.MutPtr<DtlsNative>>, data: [u8]) -> i32 = "soup_dtls_write"
+    fn next(s: Option<std.ffi.MutPtr<DtlsNative>>, mut out: [u8]) -> i32 = "soup_dtls_next"
+    fn wait(s: Option<std.ffi.MutPtr<DtlsNative>>) -> i64 = "soup_dtls_wait"
+    fn tick(s: Option<std.ffi.MutPtr<DtlsNative>>) -> i32 = "soup_dtls_tick"
+    fn keys(s: Option<std.ffi.MutPtr<DtlsNative>>, mut out: [u8]) -> i32 = "soup_dtls_keys"
+    fn peer_pem(s: Option<std.ffi.MutPtr<DtlsNative>>, mut out: [u8]) -> i32 = "soup_dtls_peer_pem"
+    fn why(s: Option<std.ffi.MutPtr<DtlsNative>>, mut out: [u8]) -> i32 = "soup_dtls_why"
+    fn close(s: Option<std.ffi.MutPtr<DtlsNative>>) = "soup_dtls_close"
+}
+
+/// Numbered as in mediasoup's `FingerprintAlgorithm`.
+@derive(Copy, Eq)
+pub enum DtlsHash { Sha1, Sha224, Sha256, Sha384, Sha512 }
+
+pub fn DtlsHash.from_fbs(n: u8) -> Option<DtlsHash> {
+    match n {
+        0 => .Some(.Sha1),
+        1 => .Some(.Sha224),
+        2 => .Some(.Sha256),
+        3 => .Some(.Sha384),
+        4 => .Some(.Sha512),
+        _ => .None,
+    }
+}
+
+pub fn DtlsHash.to_fbs(h: DtlsHash) -> u8 {
+    match h { .Sha1 => 0, .Sha224 => 1, .Sha256 => 2, .Sha384 => 3, .Sha512 => 4 }
+}
+
+/// Bytes in a digest.
+pub fn DtlsHash.len(h: DtlsHash) -> u64 {
+    match h { .Sha1 => 20, .Sha224 => 28, .Sha256 => 32, .Sha384 => 48, .Sha512 => 64 }
+}
+
+/// Parses `AB:CD:…` in either case. False unless it is exactly `out.len` bytes.
+priv fn dtls_parse_fingerprint(text: [u8], mut out: [u8]) -> bool {
+    if out.len == 0 || text.len != out.len * 3 - 1 { return false }
+    for i in 0..out.len {
+        let at = i * 3
+        if i > 0 && text[at - 1] != ':' { return false }
+        let .Some(high) = std.enc.hex_nibble(text[at]) else { return false }
+        let .Some(low) = std.enc.hex_nibble(text[at + 1]) else { return false }
+        out[i] = high * 16 + low
+    }
+    true
+}
+
+priv fn dtls_format_fingerprint(digest: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(digest.len * 3)
+    for i in 0..digest.len {
+        if i > 0 { out.push_byte(':') }
+        out.push_byte(std.enc.hex_digit_upper((digest[i] >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_upper((digest[i] & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// The protection profile's number in RFC 5764 and RFC 7714.
+priv fn dtls_suite_id(s: Suite) -> u16 {
+    match s { .Aes128Gcm => 7, .Aes256Gcm => 8, .AesCmSha1_80 => 1, .AesCmSha1_32 => 2 }
+}
+
+priv fn dtls_suite_of(id: i32) -> Option<Suite> {
+    match id {
+        1 => .Some(.AesCmSha1_80),
+        2 => .Some(.AesCmSha1_32),
+        7 => .Some(.Aes128Gcm),
+        8 => .Some(.Aes256Gcm),
+        _ => .None,
+    }
+}
+
+/// Our order of preference. AES-GCM is by far the cheapest for us to seal, and AES-128 is secure
+/// enough to be WebRTC's own default. When we are the server, our order decides.
+pub const DTLS_SUITES: [Suite; 4] = [.Aes128Gcm, .Aes256Gcm, .AesCmSha1_80, .AesCmSha1_32]
+
+/// Why a context could not be made, for the application to read.
+pub struct DtlsError { pub reason: str }
+
+/// The certificate and settings every session shares. Making one takes about 5 ms and adds
+/// 5 MB to the worker's RSS, so wait for the first WebRTC transport. A `Cell` holds the pointer so that this
+/// cannot be cloned.
+pub struct DtlsContext { priv raw: std.cell.Cell<Option<std.ffi.MutPtr<DtlsNativeContext>>> }
+
+/// Uses the certificate and key in two PEM files, or makes a new ECDSA P-256 certificate when both
+/// names are empty. `suites` are offered and accepted in that order.
+pub fn DtlsContext.new(cert_file: str, key_file: str, suites: [Suite]) -> DtlsContext needs { Ssl } fails { DtlsError } {
+    let ids: Vec<u16> = []
+    for s in suites { ids.push(dtls_suite_id(s)) }
+    let why: [u8; 256] = [0; 256]
+    let raw: Option<std.ffi.MutPtr<DtlsNativeContext>> = .None
+    provide { std.mem.Arena } {
+        let cert = try { std.ffi.CStr.from_str(cert_file)? } catch { std.Malformed { .. } => fail DtlsError { reason: "bad certificate file name" } }
+        let key = try { std.ffi.CStr.from_str(key_file)? } catch { std.Malformed { .. } => fail DtlsError { reason: "bad private key file name" } }
+        raw = Ssl.ctx_new(cert, key, ids, mut why)
+    }
+    if raw is .None {
+        let end = std.bytes.find_byte(why, 0, why.len, 0)
+        fail DtlsError { reason: std.text.from_utf8_lossy(why[..end]) }
+    }
+    DtlsContext { raw: std.cell.Cell.new(raw) }
+}
+
+/// Our certificate's fingerprint, for the application to signal.
+pub fn DtlsContext.fingerprint(c: DtlsContext, hash: DtlsHash) -> str needs { Ssl } {
+    let digest: [u8; 64] = [0; 64]
+    let n = Ssl.ctx_digest(c.raw.get(), mut digest[..hash.len()])
+    if n.to_i64() != hash.len().to_i64() { return "" }
+    dtls_format_fingerprint(digest[..hash.len()])
+}
+
+/// Sessions already made keep working.
+pub fn DtlsContext.free(mut c: DtlsContext) needs { Ssl } {
+    Ssl.ctx_free(c.raw.replace(.None))
+}
+
+@derive(Copy, Eq)
+pub enum DtlsRole { Client, Server }
+
+/// Numbered as in mediasoup's `DtlsState`.
+@derive(Copy, Eq)
+pub enum DtlsState { New, Connecting, Connected, Failed, Closed }
+
+pub fn DtlsState.to_fbs(s: DtlsState) -> u8 {
+    match s { .New => 0, .Connecting => 1, .Connected => 2, .Failed => 3, .Closed => 4 }
+}
+
+priv fn dtls_state_of(n: i32) -> DtlsState {
+    match n { 0 => .New, 1 => .Connecting, 2 => .Connected, 3 => .Failed, _ => .Closed }
+}
+
+/// SRTP master keys, each a key followed by its salt, as [[Srtp.with_suite]] takes them.
+pub struct DtlsKeys {
+    pub suite: Suite
+    priv ours: [u8; 44]
+    priv theirs: [u8; 44]
+}
+
+/// For the packets we send.
+pub fn DtlsKeys.local(k: DtlsKeys) -> [u8] { k.ours[..k.suite.master_len()] }
+
+/// For the packets the peer sends.
+pub fn DtlsKeys.remote(k: DtlsKeys) -> [u8] { k.theirs[..k.suite.master_len()] }
+
+/// One DTLS session. Blood has no destructors, so call [[Dtls.free]] when the transport goes.
+/// Every function is safe on a freed session, which counts as closed. OpenSSL's memory goes back
+/// as soon as a session fails or closes, so a forgotten `free` leaks about 200 bytes.
+pub struct Dtls { priv raw: std.cell.Cell<Option<std.ffi.MutPtr<DtlsNative>>> }
+
+pub fn Dtls.new(c: DtlsContext) -> Dtls needs { Ssl } { Dtls { raw: std.cell.Cell.new(Ssl.open(c.raw.get())) } }
+
+pub fn Dtls.free(mut d: Dtls) needs { Ssl } { Ssl.free(d.raw.replace(.None)) }
+
+pub fn Dtls.state(d: Dtls) -> DtlsState needs { Ssl } { dtls_state_of(Ssl.state(d.raw.get())) }
+
+/// Begins the handshake. `mtu` is the largest datagram to send, from 256 to 4,096 bytes; 1,200 is
+/// safe on the internet. Returns false if that is out of range or the session has already begun.
+pub fn Dtls.start(mut d: Dtls, role: DtlsRole, mtu: u32) -> bool needs { Ssl } {
+    Ssl.start(d.raw.get(), if role is .Client { 1 } else { 0 }, mtu) == 0
+}
+
+/// Names the only certificate to accept, before or after the handshake finishes. Until then the
+/// session stays `.Connecting`, gives no keys and throws away application data. Returns false,
+/// changing nothing, if `value` is not a fingerprint of that kind.
+pub fn Dtls.expect(mut d: Dtls, hash: DtlsHash, value: str) -> bool needs { Ssl } {
+    let digest: [u8; 64] = [0; 64]
+    if !dtls_parse_fingerprint(value, mut digest[..hash.len()]) { return false }
+    Ssl.expect(d.raw.get(), digest[..hash.len()]) == 0
+}
+
+/// Handles one datagram from the peer. Call `read` until it returns `.None` before the next
+/// `feed`, which drops whatever application data was not read.
+pub fn Dtls.feed(mut d: Dtls, datagram: [u8]) -> DtlsState needs { Ssl } { dtls_state_of(Ssl.feed(d.raw.get(), datagram)) }
+
+/// Takes one application record, which is one SCTP packet, and returns its length. Records longer
+/// than `out` are dropped.
+pub fn Dtls.read(mut d: Dtls, mut out: [u8]) -> Option<u64> needs { Ssl } {
+    let n = Ssl.read(d.raw.get(), mut out)
+    if n > 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// Seals up to 2,048 bytes as one datagram, 37 bytes longer. False unless `.Connected`.
+pub fn Dtls.write(mut d: Dtls, data: [u8]) -> bool needs { Ssl } { Ssl.write(d.raw.get(), data) == 0 }
+
+/// Takes one datagram to send and returns its length. Datagrams longer than `out` are dropped, so
+/// give it the MTU or 2,085 bytes, whichever is more.
+pub fn Dtls.next_datagram(mut d: Dtls, mut out: [u8]) -> Option<u64> needs { Ssl } {
+    let n = Ssl.next(d.raw.get(), mut out)
+    if n > 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// When to call `tick`, on the clock `now` came from, or `std.u64.MAX` for never.
+pub fn Dtls.due(d: Dtls, now: u64) -> u64 needs { Ssl } {
+    let wait = Ssl.wait(d.raw.get())
+    if wait < 0 { std.u64.MAX } else { now.saturating_add(wait.to_u64()) }
+}
+
+/// Resends the last flight if its time has come, and does nothing if not. The wait starts at 200 ms
+/// and doubles up to 3 s. After 30 s without progress the session fails.
+pub fn Dtls.tick(mut d: Dtls) -> DtlsState needs { Ssl } { dtls_state_of(Ssl.tick(d.raw.get())) }
+
+/// The SRTP keys, once `.Connected`. `.None` then means the peer did not negotiate SRTP.
+pub fn Dtls.srtp_keys(d: Dtls) -> Option<DtlsKeys> needs { Ssl } {
+    let both: [u8; 88] = [0; 88]
+    let .Some(suite) = dtls_suite_of(Ssl.keys(d.raw.get(), mut both)) else { return .None }
+    let k = DtlsKeys { suite, ours: [0; 44], theirs: [0; 44] }
+    let _ = std.slice.copy_bytes(mut k.ours, both[..44])
+    let _ = std.slice.copy_bytes(mut k.theirs, both[44..])
+    std.mem.volatile_zero(mut both)
+    .Some(k)
+}
+
+/// The peer's certificate as PEM, or empty unless `.Connected`.
+pub fn Dtls.peer_certificate(d: Dtls) -> str needs { Ssl } {
+    let none: [u8; 0] = []
+    let n = Ssl.peer_pem(d.raw.get(), mut none)
+    if n <= 0 { return "" }
+    let pem = Vec.zeroed_u8(n.to_u64())
+    if Ssl.peer_pem(d.raw.get(), mut pem) != n { return "" }
+    std.text.from_utf8_lossy(pem)
+}
+
+/// Why the session failed, for the log.
+pub fn Dtls.reason(d: Dtls) -> str needs { Ssl } {
+    let text: [u8; 128] = [0; 128]
+    let n = Ssl.why(d.raw.get(), mut text)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(text[..n.to_u64()]) }
+}
+
+/// Ends the session, leaving a close_notify in `next_datagram` if there were keys to send it with.
+pub fn Dtls.close(mut d: Dtls) needs { Ssl } { Ssl.close(d.raw.get()) }
+
+/// Whether a datagram on a shared socket is DTLS (RFC 7983): a DTLS 1.0 to 1.2 record header, and
+/// all of the record it announces.
+@inline
+pub fn is_dtls(data: [u8]) -> bool {
+    if data.len < 13 { return false }
+    let kind = data[0]
+    if kind < 20 || kind > 63 || data[1] != 0xfe { return false }
+    let len = std.bytes.load_u16_be(data, 11).to_u64()
+    len > 0 && len <= data.len - 13
+}

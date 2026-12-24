@@ -1,0 +1,16 @@
+namespace soup
+
+test "a rate is that of the last second" {
+    let m = Meter.new()
+    // 1000 bytes every 10 ms, then a tenth of that.
+    for i in 0..300u64 { m.add(1000, 1_000_000 + i * 10_000) }
+    let full = m.rate(3_990_000)
+    assert full > 780_000 && full < 820_000
+    for i in 0..100u64 {
+        let now = 4_000_000 + i * 10_000
+        m.add(100, now)
+        // Half a second later half of it is new.
+        if i == 50 { assert m.rate(now) > 380_000 && m.rate(now) < 500_000 }
+    }
+    assert m.rate(4_990_000) < 100_000 && m.rate(9_000_000) == 0
+}

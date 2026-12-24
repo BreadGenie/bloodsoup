@@ -1,0 +1,927 @@
+/// Choosing which packets of a producer one consumer gets, and numbering them as if they were all
+/// there ever was.
+///
+/// A `Feed` is the shared side: one per incoming stream, updated once per packet at ingest. A
+/// `Selector` is the consumer's side. It never stores packets. It cuts what it forwards into
+/// `Stretch`es, and everything that differs between a packet in the log and the packet a consumer
+/// receives follows from the stretch it falls in. That is what makes a resend identical to the
+/// first send, which AES-GCM depends on.
+namespace soup
+
+/// Stands for "no layer" and "no stream".
+pub const NO_LAYER: u8 = 255
+/// The spatial layer of a stretch that takes every one, and of one that takes all but Opus DTX.
+const EVERY_LAYER: u8 = 8
+const EVERY_SOUND: u8 = 9
+
+const FEED_BINS: u64 = 8
+const FEED_BIN_US: u64 = 125_000
+/// Less history than this says nothing about a bitrate, since a stream opens with a key frame.
+const FEED_LEAST_US: u64 = 500_000
+/// This many pictures cut short, none longer after the last than the gap, are a habit.
+const FEED_CUTS_MANY: u32 = 5
+const FEED_CUTS_GAP_US: u64 = 1_000_000
+/// How long after the last one the lower layers may be left out again.
+const FEED_CUTS_REST_US: u64 = 10_000_000
+
+/// A stream is only judged by its pictures while a smaller one has this many a second.
+const THIN_LEAST_FPS: u64 = 6
+
+/// What ingest learns about one incoming stream on behalf of every consumer.
+pub struct Feed {
+    pub state: CodecState
+    /// The stream's last sender report. Zero until there is one.
+    pub sr_ntp: u64
+    pub sr_rtp: u32
+    spatial: u8
+    temporal: u8
+    /// Payload bytes by time bin, spatial layer and temporal layer, and those of rare key frames by
+    /// bin and spatial layer. The first counts as an ordinary picture, or a new stream would seem to
+    /// cost next to nothing. So do those that come more than once a second.
+    cells: Vec<u32>
+    keys: Vec<u32>
+    /// The timestamp of the last rare one, and when it came.
+    key_ts: u32
+    key_at: u64
+    /// Which bin of time each eighth of them holds, plus one.
+    stamps: [u64; 8]
+    /// Pictures by bin.
+    pictures: [u32; 8]
+    began: u64
+    /// When it began after it was last silent.
+    since: u64
+    /// Whether it is a simulcast stream that has few pictures next to a smaller one, see
+    /// `feeds_judge`, and what keeps it from being tried again too soon.
+    pub thin: bool
+    climb: Climb
+    /// When each spatial layer was last heard, plus one.
+    heard: [u64; 8]
+    /// One past the newest packet.
+    next: u64
+    /// Pictures the encoder ended below its top layer, and when it last did.
+    cuts: u32
+    cut_at: u64
+    /// Whether upper layers are sent together with those below, for the sake of such pictures.
+    joined: bool
+}
+
+priv fn layers_count(n: u8) -> u8 { std.num.clamp(n, 1, 8) }
+
+/// `spatial` and `temporal` are how many layers this one stream may have, at most 8 of each.
+pub fn Feed.new(format: MediaFormat, spatial: u8, temporal: u8) -> Feed {
+    let s = layers_count(spatial)
+    let t = layers_count(temporal)
+    Feed {
+        state: CodecState.new(format), sr_ntp: 0, sr_rtp: 0, spatial: s, temporal: t,
+        cells: Vec.filled(FEED_BINS * s.to_u64() * t.to_u64(), 0u32), keys: Vec.filled(FEED_BINS * s.to_u64(), 0u32), key_ts: 0, key_at: 0, stamps: [0; 8],
+        pictures: [0; 8], began: 0, since: 0, thin: false, climb: Climb {}, heard: [0; 8],
+        next: 0, cuts: 0, cut_at: 0, joined: false,
+    }
+}
+
+/// Describes a packet (see `describe`) and counts it.
+pub fn Feed.take(
+    mut f: Feed, seq: u64, ts: u32, marker: bool, payload: [u8], dd: [u8], now: u64, mut stored: std.bytes.Bytes,
+) -> PacketInfo {
+    let d = describe(mut f.state, seq, ts, marker, payload, dd, mut stored)
+    if f.spatial > 1 { f.join_layers(seq, marker, mut d, now) }
+    f.next = std.num.max(f.next, seq + 1)
+    let bin = now / FEED_BIN_US
+    let slot = bin % FEED_BINS
+    let spatial = f.spatial.to_u64()
+    let temporal = f.temporal.to_u64()
+    let base = slot * spatial * temporal
+    if f.stamps[slot] != bin + 1 {
+        f.stamps[slot] = bin + 1
+        f.pictures[slot] = 0
+        for i in base..base + spatial * temporal { f.cells[i] = 0 }
+        for s in 0..spatial { f.keys[slot * spatial + s] = 0 }
+    }
+    if f.began == 0 {
+        f.began = now + 1
+        f.key_at = now
+    }
+    if d.has(PKT_KEY) && ts != f.key_ts && now >= f.key_at + FEED_BINS * FEED_BIN_US {
+        f.key_ts = ts
+        f.key_at = now
+    }
+    let is_key = ts == f.key_ts && f.key_at >= f.began
+    let own = std.num.min(d.spatial().to_u64(), spatial - 1)
+    if now >= f.heard[own] + SILENT_US { f.since = now }
+    f.heard[own] = now + 1
+    if marker { f.pictures[slot] += 1 }
+    let t = std.num.min(d.temporal().to_u64(), temporal - 1)
+    let len = payload.len.to_u32()
+    // A packet counts toward every spatial layer that needs it, so a layer's cost is one row.
+    for s in 0..spatial {
+        if spatial > 1 && (d.need >> s.to_u8()) & 1 == 0 { continue }
+        if is_key {
+            f.keys[slot * spatial + s] = f.keys[slot * spatial + s].wrapping_add(len)
+        } else {
+            let i = base + s * temporal + t
+            f.cells[i] = f.cells[i].wrapping_add(len)
+        }
+    }
+    d
+}
+
+/// An encoder that is short of bits leaves the upper spatial layers out of some pictures. When layers
+/// only build on each other in key pictures, a receiver of an upper layer gets nothing below it, so
+/// it would miss those pictures altogether, which can be half of them. Then it gets the lower layers
+/// too. They build on their own past, so this can only begin with a key picture.
+priv fn Feed.join_layers(mut f: Feed, seq: u64, marker: bool, mut d: PacketInfo, now: u64) {
+    let own = d.spatial() & 7
+    let above = 0xffu8 << own
+    if marker && d.need & above != above {
+        let missed = false
+        for s in own + 1..f.spatial { if f.is_heard(s, now, FEED_CUTS_GAP_US) { missed = true } }
+        if missed {
+            f.cuts = if now < f.cut_at + FEED_CUTS_GAP_US { f.cuts.saturating_add(1) } else { 1 }
+            f.cut_at = now
+        }
+    }
+    // Not if it comes late: receivers have already gone without what followed it.
+    if own == 0 && seq >= f.next && d.has(PKT_FIRST) && d.has(PKT_FRESH) {
+        f.joined = f.cuts >= FEED_CUTS_MANY && now < f.cut_at + FEED_CUTS_REST_US
+    }
+    if f.joined { d.need = d.need | above }
+}
+
+/// Whether receivers of upper layers would be better off with a new key picture, see `join_layers`.
+pub fn Feed.wants_joining(f: Feed, now: u64) -> bool { !f.joined && f.cuts >= FEED_CUTS_MANY && now < f.cut_at + FEED_CUTS_GAP_US }
+
+/// Bits per second of payload that a receiver of `spatial` and `temporal` gets from this stream.
+pub fn Feed.rate(f: Feed, spatial: u8, temporal: u8, now: u64) -> u64 { f.sum(spatial, temporal, true, now) }
+
+/// The same without key frames, which says what these layers cost in the long run. Going up to a
+/// layer takes a key frame, and with that counted the layer would at once seem too expensive to keep.
+pub fn Feed.cost(f: Feed, spatial: u8, temporal: u8, now: u64) -> u64 { f.sum(spatial, temporal, false, now) }
+
+priv fn Feed.sum(f: Feed, spatial: u8, temporal: u8, keys: bool, now: u64) -> u64 {
+    if f.began == 0 || spatial >= f.spatial { return 0 }
+    let bin = now / FEED_BIN_US
+    let row = f.temporal.to_u64()
+    let sum: u64 = 0
+    for slot in 0..FEED_BINS {
+        let stamp = f.stamps[slot]
+        if stamp == 0 || stamp + FEED_BINS <= bin + 1 { continue }
+        let at = slot * f.spatial.to_u64() + spatial.to_u64()
+        let base = at * row
+        if keys { sum += f.keys[at].to_u64() }
+        for t in 0..std.num.min(temporal.to_u64() + 1, row) { sum += f.cells[base + t].to_u64() }
+    }
+    let opened = std.num.max((bin + 1).saturating_sub(FEED_BINS) * FEED_BIN_US, f.began - 1)
+    sum * 8_000_000 / std.num.max(now.saturating_sub(opened), FEED_LEAST_US)
+}
+
+/// Whether spatial layer `spatial` sent anything in the last `within` microseconds.
+pub fn Feed.is_heard(f: Feed, spatial: u8, now: u64, within: u64) -> bool {
+    let at = f.heard[(spatial & 7).to_u64()]
+    at != 0 && at + within > now
+}
+
+/// When stream `i`, or spatial layer `i` of an only stream, was last heard, plus one; 0 for never.
+pub fn feeds_heard(feeds: [Feed], i: u8) -> u64 {
+    if feeds.len == 1 { return feeds[0].heard[(i & 7).to_u64()] }
+    if i.to_u64() < feeds.len { feeds[i.to_u64()].heard[0] } else { 0 }
+}
+
+/// Pictures that began in bins `from_` to `to`, without the last.
+priv fn Feed.pictures_in(f: Feed, from_: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for bin in from_..to { if f.stamps[bin % FEED_BINS] == bin + 1 { n += f.pictures[bin % FEED_BINS].to_u64() } }
+    n
+}
+
+/// A browser short of bandwidth goes on with its largest stream at a few pictures a second, while
+/// the smaller ones still move. Such a stream looks cheap, but nobody is better off with it. Marks
+/// streams with less than a third of a smaller one's pictures, until they have two fifths again.
+/// Returns whether anything changed.
+pub fn feeds_judge(mut feeds: Vec<Feed>, now: u64) -> bool {
+    let changed = false
+    let to = now / FEED_BIN_US
+    for i in 1..feeds.len() {
+        // Only whole bins, and none from before the stream began.
+        let from_ = std.num.max((to + 1).saturating_sub(FEED_BINS), feeds[i].since / FEED_BIN_US + 1)
+        if feeds[i].began == 0 || from_ + 2 > to { continue }
+        let own = feeds[i].pictures_in(from_, to)
+        let most: u64 = 0
+        for j in 0..i { if !feeds[j].thin { most = std.num.max(most, feeds[j].pictures_in(from_, to)) } }
+        if feeds[i].thin {
+            if 5 * own < 2 * most || !feeds[i].climb.may(now) { continue }
+            feeds[i].climb.rose(now)
+        } else {
+            if 3 * own >= most || from_ + 4 > to || most * 1_000_000 < THIN_LEAST_FPS * (to - from_) * FEED_BIN_US { continue }
+            // One that has stopped altogether is noticed as such.
+            if !feeds[i].is_heard(0, now, SILENT_US) { continue }
+            feeds[i].climb.fell(now)
+        }
+        feeds[i].thin = !feeds[i].thin
+        changed = true
+    }
+    changed
+}
+
+/// The streams that `feeds_judge` has marked, one bit each.
+pub fn feeds_thin(feeds: [Feed]) -> u8 {
+    let thin: u8 = 0
+    for i in 0..std.num.min(feeds.len, 8) { if feeds[i].thin { thin = thin | (1u8 << i.to_u8()) } }
+    thin
+}
+
+/// Which streams, or which spatial layers of an only stream, are being received well enough to be
+/// used: one bit each.
+pub fn feeds_alive(feeds: [Feed], now: u64, within: u64) -> u8 {
+    let alive: u8 = 0
+    for i in 0..8u8 {
+        let on = if feeds.len == 1 { feeds[0].is_heard(i, now, within) } else { i.to_u64() < feeds.len && feeds[i.to_u64()].is_heard(0, now, within) }
+        if on { alive = alive | (1u8 << i) }
+    }
+    let good = alive & ~feeds_thin(feeds)
+    if good == 0 { alive } else { good }
+}
+
+const CLIMB_WAIT_US: u64 = 2_000_000
+const CLIMB_WAIT_MOST_US: u64 = 16_000_000
+/// A layer kept for this long was no mistake.
+const CLIMB_PROOF_US: u64 = 10_000_000
+
+/// Keeps a consumer from going back too soon to a spatial layer that its link could not carry.
+/// Every climb costs a key frame, which can take a slow link most of a second, so trying over and
+/// over ruins the layer below as well.
+@derive(Copy)
+pub struct Climb {
+    /// When it last went up, or 0 once it came down again.
+    rose_at: u64 = 0
+    wait: u64 = 0
+    until: u64 = 0
+}
+
+pub fn Climb.may(c: Climb, now: u64) -> bool { now >= c.until }
+
+pub fn Climb.rose(mut c: Climb, now: u64) { c.rose_at = now }
+
+/// It came down for lack of bandwidth. Each climb that did not last doubles the wait.
+pub fn Climb.fell(mut c: Climb, now: u64) {
+    if c.rose_at != 0 {
+        c.wait = if now < c.rose_at + CLIMB_PROOF_US { std.num.min(2 * c.wait, CLIMB_WAIT_MOST_US) } else { 0 }
+        c.rose_at = 0
+    }
+    c.wait = std.num.max(c.wait, CLIMB_WAIT_US)
+    c.until = now + c.wait
+}
+
+/// A run of packets forwarded without a break, and all it takes to turn a logged packet of the run
+/// into the outgoing one. Numbers wrap at the width of the field they are added to.
+@derive(Copy)
+pub struct Stretch {
+    pub from_seq: u64
+    pub out: u64
+    /// Added to the RTP timestamp.
+    pub ts: u32
+    /// Decode targets this consumer can still decode.
+    mask: u32
+    /// Added to the picture id, the descriptor's frame number, TL0PICIDX and template ids.
+    pid: u16
+    frame: u16
+    tl0: u8
+    template: u8
+    /// `(templates generation << 4) | stream`.
+    source: u8
+    /// `(spatial << 4) | temporal`: the highest layers forwarded.
+    limits: u8
+}
+
+priv fn Stretch.none() -> Stretch {
+    Stretch {
+        from_seq: 0, out: 0, ts: 0, mask: std.u32.MAX, pid: 0, frame: 0, tl0: 0, template: 0, source: 0,
+        limits: (EVERY_LAYER << 4) | 15,
+    }
+}
+
+@inline
+pub fn Stretch.stream(s: Stretch) -> u64 { (s.source & 15).to_u64() }
+@inline
+priv fn Stretch.generation(s: Stretch) -> u8 { s.source >> 4 }
+@inline
+priv fn Stretch.spatial(s: Stretch) -> u8 { s.limits >> 4 }
+@inline
+priv fn Stretch.temporal(s: Stretch) -> u8 { s.limits & 15 }
+
+/// Whether this consumer gets a packet that falls in the stretch. Check it before a resend too: a
+/// gap may turn out to have been a layer this consumer does not get.
+@inline
+pub fn Stretch.takes(s: Stretch, d: PacketInfo) -> bool {
+    let n = s.spatial()
+    d.temporal() <= s.temporal() && (if n < EVERY_LAYER { (d.need >> n) & 1 == 1 } else { n == EVERY_LAYER || !d.has(PKT_DTX) })
+}
+
+/// The outgoing marker bit. When higher spatial layers are left out, the picture ends earlier.
+@inline
+pub fn Stretch.marks(s: Stretch, d: PacketInfo, marker: bool) -> bool { marker || (d.has(PKT_LAST) && d.spatial() == s.spatial()) }
+
+/// Writes this consumer's picture numbers into the payload `d` describes. They are written even
+/// when unchanged, since another consumer may have written its own into the same bytes.
+@inline
+pub fn Stretch.patch_payload(s: Stretch, d: PacketInfo, mut payload: [u8]) {
+    if d.pid_at != 0 {
+        let at = d.pid_at.to_u64()
+        let pid = d.pid.wrapping_add(s.pid)
+        if d.has(PKT_LONG_PID) {
+            payload[at] = (pid >> 8).to_u8() | 0x80
+            payload[at + 1] = pid.to_u8()
+        } else {
+            payload[at] = pid.to_u8() & 0x7f
+        }
+    }
+    if d.tl0_at != 0 { payload[d.tl0_at.to_u64()] = d.tl0.wrapping_add(s.tl0) }
+}
+
+/// Rewrites a copy of the stored dependency descriptor. The active decode targets lose those this
+/// consumer cannot decode. Across a change of stream, frame numbers go on and template ids do not
+/// mean two things.
+pub fn Stretch.patch_descriptor(s: Stretch, d: PacketInfo, mut dd: [u8]) {
+    if !d.has(PKT_DD) || dd.len < 3 { return }
+    if s.template != 0 {
+        dd[0] = (dd[0] & 0xc0) | (((dd[0] & 63) + s.template) & 63)
+        if d.has(PKT_STRUCTURE) { dd_put_bits(mut dd, 29, 6, dd_bits(dd, 29, 6) + s.template.to_u32()) }
+    }
+    if s.frame != 0 {
+        let frame = d.frame.wrapping_add(s.frame)
+        dd[1] = (frame >> 8).to_u8()
+        dd[2] = frame.to_u8()
+    }
+    if d.mask_at != 0 && s.mask != std.u32.MAX && d.generation() == s.generation() {
+        let n = d.targets.to_u64()
+        let left = dd_bits(dd, d.mask_at.to_u64(), n) & s.mask
+        if left != 0 { dd_put_bits(mut dd, d.mask_at.to_u64(), n, left) }
+    }
+}
+
+/// What a consumer chooses among. A pipe chooses nothing: give it one `All` selector per stream,
+/// each with a one-element slice of the feeds and stream 0.
+@derive(Copy, Eq)
+pub enum Choice {
+    All
+    /// Simulcast: each spatial layer is a stream.
+    Streams
+    /// SVC: the spatial layers share one stream.
+    Layers
+}
+
+/// What to do with one packet.
+@derive(Copy)
+pub struct Pick {
+    pub send: bool
+    /// The outgoing sequence number, extended.
+    pub out: u64
+    pub stretch: Stretch
+    /// The key frame that starts this stretch arrived after some of its own packets. Offer the next
+    /// `again` numbers of the stream once more, in order, as far as the log has them.
+    pub again: u32
+}
+
+const PICK_DROP: Pick = Pick {
+    send: false, out: 0, again: 0,
+    stretch: Stretch { from_seq: 0, out: 0, ts: 0, mask: 0, pid: 0, frame: 0, tl0: 0, template: 0, source: 0, limits: 0 },
+}
+
+/// Where a consumer is in a stream it is not on. Both are one past the last packet meant.
+@derive(Copy)
+priv struct Track {
+    offered: u64
+    covered: u64
+}
+
+/// Seconds that clocks may drift apart during a long pause.
+const CLOCK_SLACK_S: i64 = 10
+
+/// Leaving out layers starts about one stretch per picture, so this covers a second at 120 frames
+/// a second.
+const STRETCHES: u64 = 128
+
+/// A stream that leaps further ahead has started over or lost all that a decoder would need, and
+/// begins anew at a key frame. Passing the leap on would also make receivers of SRTP lose count of
+/// the rollovers. RFC 3550 appendix A.1 draws the line here too.
+pub const LEAP_MOST: u64 = 3000
+
+/// How many packets of a key frame may arrive before its first one. Without a limit, a publisher
+/// that leaps ahead and back has every consumer look for thousands each time.
+const AGAIN_MOST: u64 = 1000
+
+pub struct Selector {
+    choice: Choice
+    format: MediaFormat
+    clock: u32
+    spatial: u8
+    temporal: u8
+    want_spatial: u8
+    want_temporal: u8
+    /// The target within the preferred layers; `goal_spatial` is `NO_LAYER` to send nothing.
+    goal_spatial: u8
+    goal_temporal: u8
+    /// Streams or spatial layers being received, one bit each.
+    alive: u8
+    /// The stream being forwarded, or `NO_LAYER`.
+    current: u8
+    /// Whether the last packet was forwarded, so the next can follow it in the same stretch.
+    open: bool
+    /// Whether anything was ever sent.
+    sent: bool
+    /// Whether the spatial target is out of reach until the stream sends a key frame.
+    stuck: bool
+    /// Whether it has left a stream for a lower one, whose key frame must be about to come.
+    between: bool
+    /// Until when a key frame of a lower stream that went by unused is too recent for another.
+    passed: u64
+    /// Spatial layers whose every packet the receiver got since the key frame, and those that have
+    /// appeared since then. A layer is only decodable with both.
+    whole: u8
+    seen: u8
+    /// Whether the key picture is still coming in, so that there are layers yet to appear.
+    opening: bool
+    told: (u8, u8)
+    /// One past the newest packet of the current stream.
+    next: u64
+    ts: u32
+    before: PacketInfo
+    /// The newest stretch, and the one the next forwarded packet would start.
+    now: Stretch
+    plan: Stretch
+    pub top_out: u64
+    /// The outgoing numbers at which the newest picture began, and the newest key frame. A receiver
+    /// that has the key frame needs nothing from before it. When they come in quick succession, only
+    /// one now and then counts, so that there is time to send it.
+    picture_out: u64
+    pub key_out: u64
+    key_at: u64
+    /// Newest outgoing timestamp and when its first packet arrived.
+    pub last_ts: u32
+    pub last_us: u64
+    out_pid: u16
+    out_frame: u16
+    out_tl0: u8
+    /// Outgoing timestamp at NTP time zero, once a sender report allowed working it out.
+    anchored: bool
+    anchor: u32
+    tracks: Vec<Track>
+    /// Ring of stretches before `now`; `count` were ever put in.
+    older: Vec<Stretch>
+    count: u64
+}
+
+/// A consumer of `streams` streams whose packets will be numbered from `start + 1`. `spatial` and
+/// `temporal` are how many layers there are to choose from; with `Streams`, `spatial` is `streams`.
+/// It starts out preferring, and aiming for, the highest.
+pub fn Selector.new(choice: Choice, format: MediaFormat, streams: u64, spatial: u8, temporal: u8, clock: u32, start: u64) -> Selector {
+    let s = layers_count(if choice == .Streams { std.num.min(streams, 8).to_u8() } else { spatial })
+    let t = layers_count(temporal)
+    Selector {
+        choice, format, clock, spatial: s, temporal: t, want_spatial: s - 1, want_temporal: t - 1, goal_spatial: s - 1,
+        goal_temporal: t - 1, alive: 0xff, current: NO_LAYER, open: false, sent: false, stuck: false, between: false, passed: 0, whole: 0xff, seen: 0,
+        opening: false, told: (NO_LAYER, 0), next: 0, ts: 0, before: PacketInfo.none(), now: Stretch.none(), plan: Stretch.none(), top_out: start, picture_out: 0, key_out: 0, key_at: 0,
+        last_ts: 0, last_us: 0, out_pid: 0, out_frame: 0, out_tl0: 0, anchored: false, anchor: 0,
+        tracks: Vec.filled(if choice == .Streams { s.to_u64() } else { 1 }, Track { offered: 0, covered: 0 }),
+        // Without layers a stretch only ends at a pause.
+        older: Vec.filled(if choice == .All { 2 } else { STRETCHES }, Stretch.none()), count: 0,
+    }
+}
+
+/// Leaves out Opus DTX from now on. For a consumer that has not been sent anything yet.
+pub fn Selector.skip_dtx(mut s: Selector) {
+    s.plan.limits = (EVERY_SOUND << 4) | 15
+    // Every packet left out ends a stretch, but in silence there are few packets.
+    s.older = Vec.filled(8, Stretch.none())
+}
+
+/// Sets the preferred layers, clamped to those that exist. The target never exceeds them.
+pub fn Selector.prefer(mut s: Selector, spatial: u8, temporal: u8) {
+    s.want_spatial = std.num.min(spatial, s.spatial - 1)
+    s.want_temporal = std.num.min(temporal, s.temporal - 1)
+    if s.goal_spatial != NO_LAYER { s.aim(s.goal_spatial, s.goal_temporal) }
+}
+
+/// Sets the target, clamped to the preferred layers. Pass 255 twice for the best preferred.
+pub fn Selector.aim(mut s: Selector, spatial: u8, temporal: u8) {
+    s.goal_spatial = std.num.min(spatial, s.want_spatial)
+    s.goal_temporal = std.num.min(temporal, s.want_temporal)
+    s.stuck = s.is_stuck()
+}
+
+/// Sends nothing from the next picture on: there is no bandwidth even for the lowest layer.
+pub fn Selector.starve(mut s: Selector) {
+    s.goal_spatial = NO_LAYER
+    s.stuck = false
+}
+
+/// Tells which streams or spatial layers are being received, from `feeds_alive`. One that fell
+/// silent is replaced by the next lower.
+pub fn Selector.notice(mut s: Selector, alive: u8) {
+    s.alive = alive
+    s.stuck = s.is_stuck()
+}
+
+/// Leaves streams out as if they were silent.
+pub fn Selector.shun(mut s: Selector, streams: u8) { if s.alive & ~streams != 0 { s.notice(s.alive & ~streams) } }
+
+/// Stops until the next key frame, as after a pause.
+pub fn Selector.pause(mut s: Selector) { s.leave() }
+
+pub fn Selector.preferred(s: Selector) -> (u8, u8) { (s.want_spatial, s.want_temporal) }
+
+pub fn Selector.target(s: Selector) -> Option<(u8, u8)> {
+    if s.goal_spatial == NO_LAYER { .None } else { .Some((s.goal_spatial, s.goal_temporal)) }
+}
+
+/// The highest spatial layer that is aimed for or still being forwarded.
+pub fn Selector.spatial_at_most(s: Selector) -> u8 {
+    std.num.max((s.target() ?? (0u8, 0u8)).0, (s.layers() ?? (0u8, 0u8)).0)
+}
+
+/// The layers being forwarded, as mediasoup reports them. None while nothing is received.
+pub fn Selector.layers(s: Selector) -> Option<(u8, u8)> {
+    if s.current == NO_LAYER || s.choice == .All || s.alive == 0 { return .None }
+    .Some((if s.choice == .Streams { s.current } else { s.plan.spatial() }, s.plan.temporal()))
+}
+
+/// Whether `layers` changed since this was last asked.
+pub fn Selector.has_news(mut s: Selector) -> bool {
+    if s.between && s.goal_spatial != NO_LAYER && s.alive & layers_up_to(s.goal_spatial) != 0 { return false }
+    let x = s.layers() ?? (NO_LAYER, 0u8)
+    if x.0 == s.told.0 && x.1 == s.told.1 { return false }
+    s.told = x
+    true
+}
+
+/// The stream that must send a key frame before this consumer has what it should. Ask again until
+/// it stops saying so; the engine limits how often it passes that on.
+pub fn Selector.key_from(s: Selector) -> Option<u64> {
+    if s.goal_spatial == NO_LAYER || !s.format.has_key_frames() { return .None }
+    let best = if s.choice == .Streams { s.best() } else { 0u8 }
+    if s.current != best || s.stuck { .Some(best.to_u64()) } else { .None }
+}
+
+/// The bits for layers 0 to `n`.
+@inline
+priv fn layers_up_to(n: u8) -> u8 { 0xffu8 >> (7 - std.num.min(n, 7)) }
+
+@inline
+priv fn layers_highest(mask: u8) -> u8 { 7 - mask.leading_zeros() }
+
+/// The highest stream or spatial layer within the target that is being received.
+priv fn Selector.best(s: Selector) -> u8 {
+    let m = s.alive & layers_up_to(s.goal_spatial)
+    if m == 0 { s.goal_spatial } else { layers_highest(m) }
+}
+
+/// Whether the spatial layer to forward differs from the best one the receiver could decode now.
+priv fn Selector.is_stuck(s: Selector) -> bool {
+    if s.choice != .Layers || s.current == NO_LAYER || s.goal_spatial == NO_LAYER { return false }
+    let best = std.num.min(s.best(), s.before.top_spatial())
+    if s.opening && s.plan.spatial() == best { return false }
+    let usable = s.whole & s.seen & layers_up_to(best)
+    usable == 0 || layers_highest(usable) != best
+}
+
+/// Decides about one packet. Offer each packet of every stream once, in the order they arrived.
+/// `at` is when it arrived, in microseconds.
+pub fn Selector.offer(mut s: Selector, feeds: [Feed], stream: u64, seq: u64, ts: u32, d: PacketInfo, at: u64) -> Pick {
+    if stream == s.current.to_u64() {
+        if seq < s.next { return s.repeat(stream, seq, d) }
+        if seq - s.next <= LEAP_MOST { return s.advance(feeds, seq, ts, d, at, false) }
+        s.leave()
+    }
+    if stream >= s.tracks.len() || stream >= feeds.len { return PICK_DROP }
+    let track = s.tracks[stream]
+    if seq < track.covered { return s.repeat(stream, seq, d) }
+    if seq >= track.offered { s.tracks[stream].offered = seq + 1 }
+    if !d.has(PKT_KEY) { return PICK_DROP }
+    // It is back, and nobody may ask for another key frame if this one passes unused.
+    if s.choice == .Streams && !feeds[stream].thin { s.alive = s.alive | (1u8 << stream.to_u8()) }
+    if !s.may_start(stream) {
+        // Until then no other can be asked for.
+        if stream < s.current.to_u64() { s.passed = at + KEY_FRAME_INTERVAL_US }
+        return PICK_DROP
+    }
+    s.enter(feeds, stream, seq, ts, d, at)
+    let p = s.advance(feeds, seq, ts, d, at, true)
+    p.again = std.num.min(track.offered.saturating_sub(seq + 1), AGAIN_MOST).to_u32()
+    p
+}
+
+/// Whether a key frame of `stream`, which is not the current one, should be switched to.
+priv fn Selector.may_start(s: Selector, stream: u64) -> bool {
+    if s.goal_spatial == NO_LAYER { return false }
+    if s.choice != .Streams || stream == s.best().to_u64() { return true }
+    // With nothing to lose, anything allowed is better than waiting.
+    let idle = s.current == NO_LAYER || (s.alive >> s.current) & 1 == 0
+    idle && stream <= s.goal_spatial.to_u64()
+}
+
+/// Leaves the current stream, remembering what of it was covered.
+priv fn Selector.leave(mut s: Selector) {
+    s.between = false
+    if s.current == NO_LAYER { return }
+    s.tracks[s.current.to_u64()] = Track { offered: s.next, covered: s.next }
+    s.current = NO_LAYER
+    s.open = false
+    s.stuck = false
+}
+
+/// Moves to `stream` at a key frame, continuing every number a receiver watches.
+priv fn Selector.enter(mut s: Selector, feeds: [Feed], stream: u64, seq: u64, ts: u32, d: PacketInfo, at: u64) {
+    s.leave()
+    if s.sent {
+        s.plan.pid = s.out_pid.wrapping_add(1).wrapping_sub(d.pid)
+        s.plan.tl0 = s.out_tl0.wrapping_add(1).wrapping_sub(d.tl0)
+        s.plan.frame = s.out_frame.wrapping_add(1).wrapping_sub(d.frame)
+        let was = s.plan.stream()
+        if stream != was {
+            s.plan.ts = s.line_up(feeds[was], feeds[stream], ts, at)
+            s.plan.template = s.shift_templates(feeds[was].state, feeds[stream].state, d.generation())
+        } else {
+            s.keep_time(ts, at)
+        }
+    }
+    s.plan.source = (d.generation() << 4) | stream.to_u8()
+    s.current = stream.to_u8()
+    s.next = seq
+}
+
+/// Goes on from the last timestamp if the stream being entered again now tells time from somewhere
+/// else, as after its sender started over.
+priv fn Selector.keep_time(mut s: Selector, ts: u32, at: u64) {
+    let passed = std.num.max(rtp_ticks(at.saturating_sub(s.last_us), s.clock), 1)
+    let next = s.last_ts.wrapping_add(passed)
+    let off = ts.wrapping_add(s.plan.ts).wrapping_sub(next).to_i32().to_i64()
+    if off.abs() > CLOCK_SLACK_S * s.clock.to_i64() { s.plan.ts = next.wrapping_sub(ts) }
+}
+
+/// NTP time in units of an RTP clock, modulo 2^32.
+priv fn layers_ntp_ticks(ntp: u64, clock: u32) -> u32 {
+    let c = clock.to_u64()
+    ((ntp >> 32) * c + (((ntp & 0xffff_ffff) * c) >> 32)).to_u32()
+}
+
+/// What to add to the timestamps of the stream being entered at `ts`.
+///
+/// Sender reports give the true distance between two streams. Without them the time since the last
+/// picture arrived stands in. The result always moves forward, and reports that disagree with the
+/// arrival by half a second or more are not believed.
+priv fn Selector.line_up(mut s: Selector, was: Feed, to: Feed, ts: u32, at: u64) -> u32 {
+    let waited = (rtp_ticks(at.saturating_sub(s.last_us), s.clock) & 0x7fff_ffff).to_u64()
+    let step = std.num.max(waited, 1).to_u32()
+    if !s.anchored && was.sr_ntp != 0 {
+        s.anchor = was.sr_rtp.wrapping_add(s.plan.ts).wrapping_sub(layers_ntp_ticks(was.sr_ntp, s.clock))
+        s.anchored = true
+    }
+    if s.anchored && to.sr_ntp != 0 {
+        let true_ts = layers_ntp_ticks(to.sr_ntp, s.clock).wrapping_add(ts.wrapping_sub(to.sr_rtp)).wrapping_add(s.anchor)
+        let ahead = true_ts.wrapping_sub(s.last_ts).to_i32().to_i64()
+        let slack = (s.clock / 2).to_i64()
+        if ahead > -slack && ahead < waited.to_i64() + slack { step = std.num.max(ahead, 1).to_u32() }
+    }
+    s.last_ts.wrapping_add(step).wrapping_sub(ts)
+}
+
+/// What to add to template ids so those of the stream being entered follow the ones in use.
+priv fn Selector.shift_templates(s: Selector, was: CodecState, to: CodecState, generation: u8) -> u8 {
+    let .Some(a) = was.find_templates(s.plan.generation()) else { return 0 }
+    let .Some(b) = to.find_templates(generation) else { return 0 }
+    let end = was.templates[a].offset + s.plan.template + was.templates[a].count
+    (end + 64 - to.templates[b].offset) & 63
+}
+
+/// Decides about a packet newer than all before it on the current stream. `begin` marks the one the
+/// stream was entered at.
+@inline
+priv fn Selector.advance(mut s: Selector, feeds: [Feed], seq: u64, ts: u32, d: PacketInfo, at: u64, begin: bool) -> Pick {
+    // The silence is over. Which layers are back shows soon.
+    if s.alive == 0 { s.alive = 0xff }
+    if s.choice == .Streams && d.has(PKT_KEY) && !feeds[s.current.to_u64()].thin { s.alive = s.alive | (1u8 << s.current) }
+    let was = s.plan
+    let new_picture = begin || ts != s.ts
+    let changed = begin
+    let first = begin || d.has(PKT_FIRST)
+    if s.goal_spatial == NO_LAYER && first && new_picture {
+        s.next = seq + 1
+        s.leave()
+        return PICK_DROP
+    }
+    // Asked for a key frame of one stream, encoders send one on all of them. This one would be the
+    // largest there is, on a path that cannot even carry this stream's ordinary pictures.
+    if s.choice == .Streams && !begin && new_picture && d.has(PKT_KEY) && s.best() < s.current && at >= s.passed {
+        s.next = seq + 1
+        s.leave()
+        s.between = true
+        return PICK_DROP
+    }
+    if s.choice != .All {
+        // Limits only move where a frame begins, so that no frame is forwarded in part.
+        if first && s.goal_spatial != NO_LAYER {
+            s.retarget(d, new_picture, begin)
+            if s.choice == .Layers && s.plan.spatial() > 0 && feeds[0].wants_joining(at) { s.stuck = true }
+            if s.plan.limits != was.limits { changed = true }
+        }
+        if d.has(PKT_DD) && (changed || d.generation() != s.plan.generation()) {
+            changed = true
+            s.plan.source = (d.generation() << 4) | s.current
+            s.plan.mask = std.u32.MAX
+            let i = feeds[s.current.to_u64()].state.find_templates(d.generation())
+            if i is .Some(k) { s.plan.mask = feeds[s.current.to_u64()].state.templates[k].decodable(s.plan.spatial(), s.plan.temporal()) }
+        }
+    }
+    let keep = s.plan.takes(d)
+    if seq > s.next { s.bridge(was, seq - s.next, d, keep) }
+    if keep {
+        if !s.open || changed { s.begin(s.plan, seq) }
+        s.open = true
+        s.top_out += 1
+        if new_picture { s.picture_out = s.top_out }
+        if d.has(PKT_KEY) && s.format.has_key_frames() && (begin || at >= s.key_at + KEY_FRAME_INTERVAL_US) {
+            s.key_out = s.picture_out
+            s.key_at = at
+        }
+        s.seen = s.seen | (1u8 << (d.spatial() & 7))
+        // Padding has no picture numbers and must not reset them.
+        if d.pid_at != 0 { s.out_pid = d.pid.wrapping_add(s.now.pid) }
+        if d.tl0_at != 0 { s.out_tl0 = d.tl0.wrapping_add(s.now.tl0) }
+        if d.has(PKT_DD) { s.out_frame = d.frame.wrapping_add(s.now.frame) }
+        if new_picture {
+            // Codecs that reorder pictures send timestamps that go back and forth.
+            let out_ts = ts.wrapping_add(s.now.ts)
+            if begin || out_ts.wrapping_sub(s.last_ts) < 0x8000_0000 {
+                s.last_ts = out_ts
+                s.last_us = at
+            }
+        }
+    } else {
+        s.open = false
+        if new_picture && d.has(PKT_DENSE) { s.plan.pid = s.plan.pid.wrapping_sub(1) }
+        if d.temporal() <= s.plan.temporal() { s.whole = s.whole & ~d.need }
+    }
+    s.next = seq + 1
+    s.ts = ts
+    s.before = d
+    if keep { Pick { send: true, out: s.top_out, stretch: s.now, again: 0 } } else { PICK_DROP }
+}
+
+/// Moves the forwarded layers toward the target as far as this frame allows.
+priv fn Selector.retarget(mut s: Selector, d: PacketInfo, new_picture: bool, begin: bool) {
+    let svc = s.choice == .Layers
+    let spatial = s.plan.spatial()
+    let temporal = s.plan.temporal()
+    let best = if svc { std.num.min(s.best(), d.top_spatial()) } else { EVERY_LAYER }
+    let key = begin || (if svc { new_picture && d.has(PKT_FRESH) && d.spatial() == 0 } else { d.has(PKT_KEY) })
+    if key {
+        temporal = s.goal_temporal
+        spatial = best
+        s.whole = 0xff
+        s.seen = 0
+        s.opening = true
+        s.stuck = false
+    } else if new_picture {
+        s.opening = false
+        temporal = std.num.min(temporal, s.goal_temporal)
+        if svc {
+            let usable = s.whole & s.seen & layers_up_to(best)
+            if usable != 0 { spatial = layers_highest(usable) }
+            s.stuck = usable == 0 || spatial != best
+        }
+    }
+    // An encoder can bring a spatial layer back without a key frame, building it on the one below.
+    if svc && !key && d.has(PKT_FRESH) && d.spatial() > spatial && d.spatial() <= best {
+        if !d.has(PKT_LOWER) || (s.whole >> (d.spatial() - 1)) & 1 == 1 {
+            spatial = d.spatial()
+            s.whole = s.whole | (1u8 << spatial)
+            s.stuck = spatial != best
+        }
+    }
+    if (!svc || d.spatial() == spatial) && d.join_from() <= temporal && d.join_to() > temporal {
+        temporal = std.num.max(temporal, std.num.min(d.join_to(), s.goal_temporal))
+    }
+    s.plan.limits = (spatial << 4) | temporal
+}
+
+/// Accounts for `missing` packets between the last one and `d`. They leave a gap a receiver can see
+/// and ask about, unless they can only have been part of frames it does not get.
+priv fn Selector.bridge(mut s: Selector, was: Stretch, missing: u64, d: PacketInfo, keep: bool) {
+    if s.is_skipped(d, keep) {
+        s.open = false
+        return
+    }
+    // They are judged by the limits from before `d`.
+    if !s.open { s.begin(was, s.next) }
+    s.open = true
+    s.top_out += missing
+}
+
+/// Whether the packets missing before `d` are known to belong to frames that are left out: the end
+/// of the last frame, the start of this one, and no frame between them.
+priv fn Selector.is_skipped(s: Selector, d: PacketInfo, keep: bool) -> bool {
+    let b = s.before
+    let tail = !b.has(PKT_LAST)
+    let head = !d.has(PKT_FIRST)
+    if (tail && s.open) || (head && keep) { return false }
+    if b.has(PKT_DD) && d.has(PKT_DD) {
+        let step = d.frame.wrapping_sub(b.frame)
+        return step == 0 || (step == 1 && (tail || head))
+    }
+    if b.pid_at == 0 || d.pid_at == 0 { return false }
+    let step = d.pid.wrapping_sub(b.pid) & (if d.has(PKT_LONG_PID) { 0x7fff } else { 0x7f })
+    if step == 0 && d.spatial() == b.spatial() { return true }
+    let next = if step == 0 { d.spatial() == b.spatial() + 1 } else { step == 1 && d.spatial() == 0 && b.spatial() == b.top_spatial() }
+    next && (tail || head)
+}
+
+/// Starts a stretch at `seq`.
+@inline
+priv fn Selector.begin(mut s: Selector, like: Stretch, seq: u64) {
+    if s.sent {
+        s.older[s.count & (s.older.len() - 1)] = s.now
+        s.count += 1
+    }
+    s.now = Stretch { from_seq: seq, out: s.top_out + 1, ..like }
+    s.sent = true
+}
+
+/// Decides about a late packet, which is forwarded if its place was left open for it.
+@inline(never)
+priv fn Selector.repeat(s: Selector, stream: u64, seq: u64, d: PacketInfo) -> Pick {
+    let .Some(p) = s.find(stream, seq) else { return PICK_DROP }
+    if p.stretch.takes(d) { p } else { PICK_DROP }
+}
+
+/// The place of an incoming packet among those forwarded, if it had one.
+pub fn Selector.find(s: Selector, stream: u64, seq: u64) -> Option<Pick> {
+    if !s.sent { return .None }
+    let end = s.top_out + 1
+    let x = s.now
+    let left = std.num.min(s.count, s.older.len())
+    while true {
+        if x.stream() == stream && x.from_seq <= seq {
+            let out = x.out + (seq - x.from_seq)
+            return if out < end { .Some(Pick { send: true, out, stretch: x, again: 0 }) } else { .None }
+        }
+        if left == 0 { return .None }
+        end = x.out
+        x = s.older[(s.count - 1 - (std.num.min(s.count, s.older.len()) - left)) & (s.older.len() - 1)]
+        left -= 1
+    }
+    .None
+}
+
+/// The stretch and incoming number behind an outgoing one, for a resend. The stretch names the
+/// stream.
+pub fn Selector.unmap(s: Selector, out: u64) -> Option<(Stretch, u64)> {
+    if !s.sent || out > s.top_out { return .None }
+    if out >= s.now.out { return .Some((s.now, s.now.from_seq + (out - s.now.out))) }
+    // The last stretch that starts at or before `out`.
+    let size = s.older.len()
+    let low = s.count - std.num.min(s.count, size)
+    let high = s.count
+    let first = low
+    while low < high {
+        let mid = (low + high) / 2
+        if s.older[mid & (size - 1)].out <= out { low = mid + 1 } else { high = mid }
+    }
+    if low == first { return .None }
+    let x = s.older[(low - 1) & (size - 1)]
+    .Some((x, x.from_seq + (out - x.out)))
+}
+
+/// One rung for bandwidth allocation: everything up to these layers takes `bitrate` bits of payload
+/// a second.
+@derive(Copy)
+pub struct Step {
+    pub spatial: u8
+    pub temporal: u8
+    pub bitrate: u64
+}
+
+/// Appends what this consumer could be sent, from the lowest layers to its preferred ones. Layers
+/// that are not being received are left out, and so are larger pictures at a quarter of their frame
+/// rate: a smaller one that moves looks better.
+pub fn Selector.steps(s: Selector, feeds: [Feed], now: u64, mut out: Vec<Step>) {
+    if feeds.len == 0 { return }
+    if s.choice == .All {
+        out.push(Step { spatial: 0, temporal: 0, bitrate: feeds[0].cost(feeds[0].spatial - 1, 7, now) })
+        return
+    }
+    let first = out.len()
+    let many = s.choice == .Streams
+    for i in 0..s.want_spatial + 1 {
+        if many && i.to_u64() >= feeds.len { break }
+        if many && feeds[i.to_u64()].thin { continue }
+        if !many && !feeds[0].is_heard(i, now, FEED_BINS * FEED_BIN_US) { continue }
+        let from_ = out.len()
+        let last: u64 = 0
+        for t in 0..s.want_temporal + 1 {
+            let bitrate = if many { feeds[i.to_u64()].cost(0, t, now) } else { feeds[0].cost(i, t, now) }
+            if bitrate > last { out.push(Step { spatial: i, temporal: t, bitrate }) }
+            last = bitrate
+        }
+        // Not every encoder sends as many temporal layers as it may, so what counts is what came.
+        if from_ > first && out.len() >= from_ + 3 { let _ = try out.remove(from_) }
+    }
+}

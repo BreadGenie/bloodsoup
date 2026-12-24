@@ -1,0 +1,189 @@
+/// Has packets wait where all at once would be too much for a subscriber's path.
+///
+/// A key frame is many times as large as other pictures and arrives in one burst. Sent on like
+/// that, it overflows a path with a short queue. So once a path has shown how much it carries, video
+/// leaves at that pace. The path would have taken as long over it anyway, so nothing arrives later.
+///
+/// What subscribers report missing goes first, and always waits for its turn: to answer all at once
+/// would overflow the queue again, and a browser gives up on a packet after ten tries. It would also
+/// let one short report have thousands of packets sent.
+///
+/// While a path is narrow, nothing is sent that a newer key frame has made useless. When a viewer has
+/// to go down a layer, that is all that was still to come of the layer above.
+namespace soup
+
+/// A packet to send again: the consumer, which of its streams, and the packet's number.
+@derive(Copy)
+struct Repeat {
+    consumer: u32
+    ssrc: u32
+    stream: u16
+    seq: u16
+}
+
+/// A packet to send for the first time. Its number is given already, so it must go out once, and
+/// after those before it.
+@derive(Copy)
+struct Held {
+    consumer: u32
+    stream: u32
+    /// Tells whether that is still the same consumer, since its SSRC is not used twice.
+    ssrc: u32
+    size: u32
+    out: u64
+    /// From when on it no longer lets repeats go first.
+    by: u64
+}
+
+struct Pacer {
+    repeats: std.VecDeque<Repeat>
+    held: std.VecDeque<Held>
+    /// Bytes in `held`.
+    waiting: u64
+    /// How fast video may leave, in bits per second, zero for at once.
+    pace: u64
+    /// How fast what waits must leave to be gone in time.
+    least: u64
+    /// When the path will be done with everything that went through here.
+    busy_until: u64
+    /// When to send more, `u64.MAX` while nothing waits.
+    due: u64
+}
+
+/// What may go out ahead of time, so that ordinary pictures and a few repairs leave without delay.
+const PACE_AHEAD_US: u64 = 20_000
+const PACE_STEP_US: u64 = 5_000
+/// Who asks for more than this will ask again.
+const REPEAT_LINE: u64 = 512
+/// For a receiver whose bandwidth nobody estimates, unless it is sent even more than this.
+const REPEAT_BPS: u64 = 2_000_000
+/// Video leaves faster than the path seems to carry if it would wait for longer than this. We may
+/// be wrong about the path, and there may be nothing the publisher can send less of.
+const HELD_MOST_US: u64 = 300_000
+/// About what a header and authentication add to a packet.
+const HELD_HEAD: u32 = 40
+
+fn Pacer.new() -> Pacer {
+    Pacer { repeats: std.VecDeque.new(), held: std.VecDeque.new(), waiting: 0, pace: 0, least: 0, busy_until: 0, due: std.u64.MAX }
+}
+
+/// Decides how fast the next packets may leave.
+@inline
+fn Transport.set_pace(mut t: Transport) {
+    t.pacer.pace = if t.bwe.is_empty() { 0 } else { t.bwe[0].pace() }
+}
+
+/// Whether a packet would only take room away from the key frame that came after it.
+priv fn Engine.is_useless(e: Engine, t: u64, c: u64, o: u64, out: u64) -> bool {
+    e.transports[t].pacer.pace > 0 && out < e.consumers[c].outs[o].sel.key_out
+}
+
+/// Whether a packet of video has to wait. If so, it is kept and leaves later.
+@inline
+fn Pacer.hold(mut p: Pacer, h: Held, now: u64) -> bool {
+    if p.pace == 0 && p.held.is_empty() { return false }
+    if p.held.is_empty() && p.repeats.is_empty() && p.busy_until <= now + PACE_AHEAD_US {
+        p.spend(h.size.to_u64(), p.pace, now)
+        return false
+    }
+    p.held.push_back(h)
+    p.waiting += h.size.to_u64()
+    p.least = std.num.max(p.least, p.waiting * 8_000_000 / HELD_MOST_US)
+    p.due = std.num.min(p.due, std.num.max(now + 1, p.busy_until.saturating_sub(PACE_AHEAD_US)))
+    true
+}
+
+/// Counts `size` bytes that keep a path of `bps` busy. Zero stands for a path that seems endless.
+@inline
+fn Pacer.spend(mut p: Pacer, size: u64, bps: u64, now: u64) {
+    if bps > 0 { p.busy_until = std.num.max(p.busy_until, now) + size * 8_000_000 / bps }
+}
+
+/// Has a packet that a consumer reported missing sent again, once per round trip.
+fn Engine.ask_repeat(mut e: Engine, t: u64, c: u64, o: u64, seq: u16, now: u64) {
+    if e.transports[t].pacer.repeats.len() >= REPEAT_LINE { return }
+    let out = extend_seq(e.consumers[c].outs[o].sel.top_out, seq)
+    if !e.consumers[c].outs[o].may_repeat(out, now) { return }
+    e.consumers[c].outs[o].note_repeat(out, REPEAT_WAITS)
+    e.transports[t].pacer.repeats.push_back(Repeat { consumer: c.to_u32(), ssrc: e.consumers[c].outs[o].ssrc, stream: o.to_u16(), seq })
+}
+
+/// Sends what the path can take by now of what waits.
+fn Engine.send_waiting(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+    e.transports[t].pacer.due = std.u64.MAX
+    let .Some(d) = e.dest(t) else {
+        e.transports[t].pacer = Pacer.new()
+        return
+    }
+    let bps = if e.transports[t].bwe.is_empty() { std.num.max(e.transports[t].rtp_sent.rate(now), REPEAT_BPS) } else { e.transports[t].bwe[0].bitrate() }
+    e.transports[t].set_pace()
+    while e.transports[t].pacer.busy_until <= now + PACE_AHEAD_US {
+        let late = if e.transports[t].pacer.held.front() is .Some(h) { h.by <= now } else { false }
+        if !late && e.transports[t].pacer.repeats.pop_front() is .Some(r) {
+            let size = e.send_again(t, r, d, now, mut tx)
+            e.transports[t].pacer.spend(size, bps, now)
+            continue
+        }
+        let .Some(h) = e.transports[t].pacer.held.pop_front() else {
+            e.transports[t].pacer.least = 0
+            return
+        }
+        e.transports[t].pacer.waiting -= h.size.to_u64()
+        let size = e.send_held(t, h, d, now, mut tx)
+        // The path may have turned out to be free after all, and then none of it needs to wait.
+        let pace = e.transports[t].pacer.pace
+        e.transports[t].pacer.spend(size, if pace == 0 { 0 } else { std.num.max(pace, e.transports[t].pacer.least) }, now)
+    }
+    if e.transports[t].pacer.held.is_empty() {
+        e.transports[t].pacer.least = 0
+        if e.transports[t].pacer.repeats.is_empty() { return }
+    }
+    e.transports[t].pacer.due = std.num.max(now + PACE_STEP_US, e.transports[t].pacer.busy_until - PACE_AHEAD_US)
+    e.wake(t, e.transports[t].pacer.due)
+}
+
+/// Returns how many bytes that took.
+priv fn Engine.send_again(mut e: Engine, t: u64, r: Repeat, d: Dest, now: u64, mut tx: Tx) -> u64 {
+    let c = r.consumer.to_u64()
+    let o = r.stream.to_u64()
+    // It may have closed since, and another have its place.
+    if e.consumers[c].transport.to_u64() != t || o >= e.consumers[c].outs.len() || e.consumers[c].outs[o].ssrc != r.ssrc { return 0 }
+    let out = extend_seq(e.consumers[c].outs[o].sel.top_out, r.seq)
+    e.consumers[c].outs[o].note_repeat(out, now)
+    if e.is_useless(t, c, o, out) { return 0 }
+    let before = tx.at
+    e.repeat(c, o, r.seq, d, now, mut tx)
+    let size = tx.at - before
+    if size == 0 {
+        // It may still be on its way from the publisher, and the next request finds it here.
+        e.consumers[c].outs[o].forget_repeat(out)
+        return 0
+    }
+    e.consumers[c].outs[o].resent += 1
+    e.transports[t].sent.add(size, now)
+    e.transports[t].rtx_sent.add(size, now)
+    if e.transports[t].kind == TRANSPORT_DIRECT { e.hand_over(c, before, mut tx) }
+    size
+}
+
+/// Returns how many bytes that took.
+priv fn Engine.send_held(mut e: Engine, t: u64, h: Held, d: Dest, now: u64, mut tx: Tx) -> u64 {
+    let c = h.consumer.to_u64()
+    let o = h.stream.to_u64()
+    if o >= e.consumers[c].outs.len() || e.consumers[c].outs[o].ssrc != h.ssrc || e.consumers[c].transport.to_u64() != t { return 0 }
+    let .Some(found) = e.consumers[c].outs[o].sel.unmap(h.out) else { return 0 }
+    let p = e.consumers[c].producer.to_u64()
+    let s = if e.consumers[c].shape == TYPE_PIPE { o } else { found.0.stream() }
+    let .Some(entry) = e.producers[p].streams[s].log.find(found.1) else { return 0 }
+    if e.is_useless(t, c, o, h.out) {
+        // It counted as sent when it got its number.
+        e.consumers[c].outs[o].packets = e.consumers[c].outs[o].packets.saturating_sub(1)
+        e.consumers[c].outs[o].octets = e.consumers[c].outs[o].octets.saturating_sub(entry.len.to_u64())
+        return 0
+    }
+    let before = tx.at
+    e.write_media(c, p, s, o, entry, found.0, h.out, t, d, now, mut tx)
+    e.transports[t].sent.add(tx.at - before, now)
+    e.transports[t].rtp_sent.add(tx.at - before, now)
+    tx.at - before
+}

@@ -1,0 +1,1144 @@
+/// SCTP for data channels: RFC 9260 with partial reliability (RFC 3758), stream reset (RFC 6525),
+/// message interleaving (RFC 8260) and zero checksums over DTLS (RFC 9653).
+///
+/// An association does no I/O. Packets go in through `receive`, and `flush` writes what is due as
+/// a run of equal-sized packets, which suits GSO. Results of both land in a `SctpIo`, which all
+/// associations share so that an idle one owns almost nothing.
+///
+/// The caller's part: after any call that may have given an association something to say, and
+/// whenever `due` passes, run `while a.flush(now, mut io) { … }`, handling and clearing `io` each
+/// time round and once after.
+namespace soup
+
+const SCTP_COOKIE_LIFETIME_US: u64 = 60_000_000
+const SCTP_COOKIE_LEN: u64 = 60
+const SCTP_COOKIE_SIGNED: u64 = 44
+const SCTP_SACK_DELAY_US: u64 = 40_000
+/// SACKs sent at once when a hole appears. The peer needs three to resend early, and those that
+/// wait for a flush would be merged into one.
+const SCTP_HOLE_REPORTS: u32 = 4
+const SCTP_HEARTBEAT_US: u64 = 30_000_000
+const SCTP_MAX_COOKIE_TRIES: u32 = 8
+const SCTP_MAX_ERRORS: u32 = 10
+/// Replies waiting for the next flush. More are dropped: every one of them can be asked for again.
+const SCTP_CONTROL_MAX: u64 = 8192
+/// One burst is at most one GSO send.
+const SCTP_BURST_PACKETS: u64 = 64
+const SCTP_BURST_BYTES: u64 = 65_000
+
+pub struct SctpOptions {
+    /// Used at both ends, as WebRTC does.
+    pub port: u16 = 5000
+    /// Streams we may send on and accept, before the peer's own limits.
+    pub out_streams: u16 = 65535
+    pub in_streams: u16 = 65535
+    pub max_send: u64 = 262_144
+    /// Larger messages are acknowledged but not delivered.
+    pub max_receive: u64 = 262_144
+    /// Bytes that may wait to be sent, in all and on one stream.
+    pub send_buffer: u64 = 2_000_000
+    pub stream_buffer: u64 = 2_000_000
+    pub receive_window: u32 = 5_242_880
+    /// `BufferedLow` threshold of streams that did not set their own.
+    pub low_threshold: u64 = 1024
+    /// Largest packet to send. The default leaves room for DTLS in 1,200 bytes.
+    pub mtu: u64 = 1160
+    /// Alternate error detection method to offer (RFC 9653): 1 for DTLS, 0 to always use CRC32c.
+    pub zero_checksum: u32 = 0
+    /// Offer I-DATA, so that a large message on one stream does not hold up the others.
+    pub interleave: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum SctpState {
+    New,
+    Connecting,
+    Connected,
+    /// Never connected.
+    Failed,
+    /// Was connected, or was closed by us.
+    Closed,
+}
+
+@derive(Copy)
+pub enum SctpEvent {
+    State(SctpState),
+    /// `len` bytes from `at` in `SctpIo.data`.
+    Message { stream: u16, ppid: u32, at: u64, len: u64 },
+    /// The peer lost its state and connected again. Everything in flight or queued is gone.
+    Restarted,
+    /// The peer reset its outgoing stream. In WebRTC that closes the channel, and the answer is to
+    /// `reset` ours.
+    PeerReset(u16),
+    /// A stream's buffered amount fell to its threshold.
+    BufferedLow(u16),
+}
+
+/// Where associations put what they produce.
+pub struct SctpIo {
+    /// Packets to send, back to back, and their lengths.
+    pub buf: Vec<u8>
+    pub lens: Vec<u32>
+    pub events: Vec<SctpEvent>
+    /// The bytes of received messages.
+    pub data: Vec<u8>
+}
+
+pub fn SctpIo.new() -> SctpIo { SctpIo { buf: [], lens: [], events: [], data: [] } }
+
+pub fn SctpIo.clear(mut io: SctpIo) {
+    io.buf.clear()
+    io.lens.clear()
+    io.events.clear()
+    io.data.clear()
+}
+
+@inline
+fn SctpIo.deliver(mut io: SctpIo, stream: u16, ppid: u32, body: [u8]) {
+    let at = io.data.len()
+    io.data.push_bytes(body)
+    io.events.push(.Message { stream, ppid, at, len: body.len })
+}
+
+@derive(Copy, Eq)
+priv enum SctpPhase {
+    Closed,
+    CookieWait,
+    CookieEchoed,
+    Established,
+    ShutdownPending,
+    ShutdownSent,
+    ShutdownReceived,
+    ShutdownAckSent,
+}
+
+/// What a peer says about itself in INIT and INIT ACK.
+@derive(Copy)
+priv struct SctpPeer {
+    tag: u32
+    tsn: u32
+    window: u32
+    out_streams: u16
+    in_streams: u16
+    abilities: u32
+}
+
+const SCTP_CAN_FORWARD: u32 = 1
+const SCTP_CAN_RESET: u32 = 2
+const SCTP_CAN_INTERLEAVE: u32 = 4
+const SCTP_CAN_SKIP_CHECKSUM: u32 = 8
+
+/// A peer's stream reset that must wait for data it sent earlier.
+priv struct SctpDeferred {
+    seq: u32
+    last: u64
+    streams: Vec<u16>
+    /// The data arrived and the reset has been performed, which the peer may not know yet.
+    done: bool
+}
+
+pub struct Sctp {
+    options: SctpOptions
+    pub state: SctpState
+    /// Agreed stream counts, once connected.
+    pub out_streams: u16
+    pub in_streams: u16
+    phase: SctpPhase
+    seed: [u8; 32]
+    draws: u64
+    /// Signs cookies.
+    secret: [u8; 32]
+    tag: u32
+    tsn: u32
+    peer: SctpPeer
+    /// Names this association inside cookies, to recognise a peer that restarted.
+    tie: u64
+    skip_checksum: bool
+    /// The INIT or COOKIE ECHO chunk being repeated.
+    handshake: Vec<u8>
+    send_handshake: bool
+    /// Repeats the handshake or the shutdown.
+    timer: u64
+    tries: u32
+    rto: u64
+    /// Chunks to go out with the next packet.
+    control: Vec<u8>
+    inbox: SctpInbox
+    outbox: SctpOutbox
+    /// Packets with data since the last SACK, and when to stop waiting for more.
+    unreported: u32
+    sack_now: bool
+    sack_at: u64
+    hole_reports: u32
+    advertised: u64
+    heartbeat_at: u64
+    heartbeat_nonce: u64
+    /// When the unanswered heartbeat was sent, or 0.
+    heartbeat_sent: u64
+    /// Streams in the reset request the peer has yet to answer, and those of them that are to be
+    /// reset once more after that.
+    request: Vec<u16>
+    request_again: Vec<u16>
+    request_seq: u32
+    request_last: u32
+    request_at: u64
+    /// How long to wait for the answer, until that is as long as the timeout.
+    request_wait: u64
+    /// The peer has answered that it must wait for data.
+    request_waits: bool
+    /// The peer's next reset request, and our answer to its previous one.
+    peer_seq: u32
+    peer_answer: u32
+    deferred: Option<SctpDeferred>
+}
+
+/// `seed` is at least 32 random bytes that nobody else knows.
+pub fn Sctp.new(options: SctpOptions, seed: [u8]) -> Sctp {
+    let s = Sctp {
+        state: .New, out_streams: 0, in_streams: 0, phase: .Closed, seed: std.crypto.hmac_sha256(seed, b"sctp"), draws: 0,
+        secret: [0; 32], tag: 0, tsn: 0,
+        peer: SctpPeer { tag: 0, tsn: 0, window: 0, out_streams: 0, in_streams: 0, abilities: 0 }, tie: 0,
+        skip_checksum: false, handshake: [], send_handshake: false, timer: SCTP_NEVER, tries: 0, rto: SCTP_RTO_INITIAL_US,
+        control: [], inbox: SctpInbox.new(options.receive_window.to_u64(), options.max_receive, 0, 0),
+        outbox: SctpOutbox.new(options), unreported: 0, sack_now: false, sack_at: SCTP_NEVER, hole_reports: 0,
+        advertised: 0, heartbeat_at: SCTP_NEVER, heartbeat_nonce: 0, heartbeat_sent: 0, request: [], request_again: [], request_seq: 0,
+        request_last: 0, request_at: SCTP_NEVER, request_wait: 0, request_waits: false, peer_seq: 0, peer_answer: 0, deferred: .None, options: options.clone(),
+    }
+    s.renew()
+    s
+}
+
+/// Unpredictable bytes, each block used once.
+priv fn Sctp.draw(mut s: Sctp) -> [u8; 32] {
+    s.draws += 1
+    let n: Vec<u8> = []
+    n.push_u64_be(s.draws)
+    std.crypto.hmac_sha256(s.seed, n)
+}
+
+/// Takes a new identity and forgets the last association, so nothing meant for it is accepted.
+priv fn Sctp.renew(mut s: Sctp) {
+    let id = s.draw()
+    s.secret = s.draw()
+    s.tag = std.num.max(std.bytes.load_u32_be(id, 0), 1)
+    s.tsn = std.bytes.load_u32_be(id, 4)
+    s.peer.tag = 0
+    s.tie = 0
+    s.phase = .Closed
+    s.inbox = SctpInbox.new(
+        s.options.receive_window.to_u64(), s.options.max_receive, std.bytes.load_u64_be(id, 8), std.bytes.load_u64_be(id, 16),
+    )
+    s.outbox = SctpOutbox.new(s.options)
+    s.quiet()
+}
+
+/// Stops every timer and drops what was waiting to be said.
+priv fn Sctp.quiet(mut s: Sctp) {
+    s.handshake = []
+    s.send_handshake = false
+    s.control = []
+    s.timer = SCTP_NEVER
+    s.tries = 0
+    s.rto = SCTP_RTO_INITIAL_US
+    s.unreported = 0
+    s.sack_now = false
+    s.sack_at = SCTP_NEVER
+    s.hole_reports = 0
+    s.heartbeat_at = SCTP_NEVER
+    s.heartbeat_sent = 0
+    s.request = []
+    s.request_again = []
+    s.request_at = SCTP_NEVER
+    s.request_waits = false
+    s.deferred = .None
+}
+
+priv fn Sctp.set_state(mut s: Sctp, state: SctpState, mut io: SctpIo) {
+    if s.state == state { return }
+    s.state = state
+    io.events.push(.State(state))
+}
+
+/// The association is over.
+priv fn Sctp.end(mut s: Sctp, mut io: SctpIo) {
+    let was_up = s.is_up()
+    s.renew()
+    s.set_state(if was_up { .Closed } else { .Failed }, mut io)
+}
+
+@inline
+fn Sctp.is_up(s: Sctp) -> bool { s.phase != .Closed && s.phase != .CookieWait && s.phase != .CookieEchoed }
+
+/// Starts the handshake. An association that never calls this still answers a peer that does, and
+/// both sides may call it at once.
+pub fn Sctp.connect(mut s: Sctp, now: u64, mut io: SctpIo) {
+    if s.phase != .Closed || s.state == .Closed { return }
+    s.handshake.clear()
+    s.write_init(1, s.tag, s.tsn, [])
+    s.phase = .CookieWait
+    s.send_handshake = true
+    s.timer = now + s.rto
+    s.set_state(.Connecting, mut io)
+}
+
+/// Queues a message. Before the association is up it waits, and an empty one is sent as the single
+/// zero byte that PPIDs 56 and 57 announce.
+pub fn Sctp.send(mut s: Sctp, stream: u16, ppid: u32, data: [u8], how: SctpDelivery, now: u64) -> SctpSend {
+    if s.state == .Failed || s.state == .Closed { return .Closed }
+    if s.phase != .Closed && s.phase != .CookieWait && s.phase != .CookieEchoed && s.phase != .Established { return .Closed }
+    if data.len > s.options.max_send { return .TooBig }
+    s.outbox.push(stream, ppid, data, how, now)
+}
+
+/// Bytes of a stream that have not been sent yet.
+pub fn Sctp.buffered(s: Sctp, stream: u16) -> u64 { s.outbox.buffered(stream) }
+
+pub fn Sctp.set_low_threshold(mut s: Sctp, stream: u16, bytes: u64) { s.outbox.set_low(stream, bytes) }
+
+/// Resets our outgoing stream once everything queued on it has arrived, which closes the data
+/// channel at the peer. The stream can be used again at once: later messages wait their turn.
+///
+/// Only the answer to the last reset may be missing. The peer can have done it long ago, and have
+/// used the stream again since, so this one is not the same.
+pub fn Sctp.reset(mut s: Sctp, stream: u16) {
+    s.outbox.close_stream(stream)
+    if s.request.contains(stream) && !s.request_again.contains(stream) { s.request_again.push(stream) }
+}
+
+/// Closes after delivering what is queued.
+pub fn Sctp.close(mut s: Sctp, mut io: SctpIo) {
+    if s.phase == .Established {
+        s.phase = .ShutdownPending
+    } else if !s.is_up() {
+        s.renew()
+        s.set_state(.Closed, mut io)
+    }
+}
+
+/// Closes now and tells the peer.
+pub fn Sctp.abort(mut s: Sctp, mut io: SctpIo) {
+    if s.peer.tag != 0 && s.phase != .Closed { s.write_abort(12, mut io) }
+    s.renew()
+    s.set_state(.Closed, mut io)
+}
+
+/// When `flush` must next be called even if nothing happens before. `u64.MAX` for never.
+pub fn Sctp.due(s: Sctp) -> u64 {
+    let sending = std.num.min(s.outbox.timer, s.outbox.probe_at)
+    std.num.min(std.num.min(std.num.min(std.num.min(sending, s.timer), s.sack_at), s.heartbeat_at), s.request_at)
+}
+
+// Writing packets.
+
+fn sctp_pad(mut b: Vec<u8>) { while b.len() & 3 != 0 { b.push(0) } }
+
+priv fn Sctp.open_packet(s: Sctp, tag: u32, mut io: SctpIo) -> u64 {
+    let start = io.buf.len()
+    io.buf.push_u16_be(s.options.port)
+    io.buf.push_u16_be(s.options.port)
+    io.buf.push_u32_be(tag)
+    io.buf.push_u32_le(0)
+    start
+}
+
+/// `skip` leaves out the checksum, which only packets of an established association may do.
+priv fn sctp_close_packet(start: u64, skip: bool, mut io: SctpIo) {
+    if !skip {
+        let sum = std.hash.crc32c(io.buf.view_of()[start..])
+        io.buf.put_u32_le(start + 8, sum)
+    }
+    io.lens.push((io.buf.len() - start).to_u32())
+}
+
+/// A packet with a single small chunk, for replies outside the association.
+priv fn Sctp.write_lone(s: Sctp, tag: u32, kind: u8, flags: u8, body: [u8], mut io: SctpIo) {
+    let start = s.open_packet(tag, mut io)
+    sctp_push_chunk(mut io.buf, kind, flags, body)
+    sctp_close_packet(start, false, mut io)
+}
+
+priv fn sctp_push_chunk(mut b: Vec<u8>, kind: u8, flags: u8, body: [u8]) {
+    b.push(kind)
+    b.push(flags)
+    b.push_u16_be((4 + body.len).to_u16())
+    b.push_bytes(body)
+    sctp_pad(mut b)
+}
+
+/// Queues a chunk for the next flush.
+priv fn Sctp.reply(mut s: Sctp, kind: u8, flags: u8, body: [u8]) {
+    if s.control.len() + body.len > SCTP_CONTROL_MAX || body.len + 16 > s.outbox.mtu { return }
+    sctp_push_chunk(mut s.control, kind, flags, body)
+}
+
+priv fn Sctp.write_abort(s: Sctp, cause: u16, mut io: SctpIo) {
+    let body: Vec<u8> = []
+    body.push_u16_be(cause)
+    body.push_u16_be(4)
+    s.write_lone(s.peer.tag, 6, 0, body, mut io)
+}
+
+/// Aborts because of something the peer did.
+priv fn Sctp.fail(mut s: Sctp, cause: u16, mut io: SctpIo) {
+    s.write_abort(cause, mut io)
+    s.end(mut io)
+}
+
+/// Puts an INIT (1) or INIT ACK (2) chunk in `handshake`. `extra` is appended to its parameters.
+priv fn Sctp.write_init(mut s: Sctp, kind: u8, tag: u32, tsn: u32, extra: [u8]) {
+    let b: Vec<u8> = []
+    b.push_u32_be(tag)
+    b.push_u32_be(s.options.receive_window)
+    b.push_u16_be(s.options.out_streams)
+    b.push_u16_be(s.options.in_streams)
+    b.push_u32_be(tsn)
+    b.push_u32_be(0xc000_0004)
+    // Supported extensions: RE-CONFIG, FORWARD-TSN, and I-DATA with I-FORWARD-TSN.
+    b.push_u32_be(if s.options.interleave { 0x8008_0008 } else { 0x8008_0006 })
+    b.push_bytes(b"\x82\xc0")
+    b.push_bytes(if s.options.interleave { b"\x40\xc2" } else { b"\x00\x00" })
+    if s.options.zero_checksum != 0 {
+        b.push_u32_be(0x8001_0008)
+        b.push_u32_be(s.options.zero_checksum)
+    }
+    b.push_bytes(extra)
+    s.handshake.clear()
+    sctp_push_chunk(mut s.handshake, kind, 0, b)
+}
+
+/// Runs timers and writes the next burst to `io`. Returns whether there may be more to write.
+pub fn Sctp.flush(mut s: Sctp, now: u64, mut io: SctpIo) -> bool {
+    s.run_timers(now, mut io)
+    if s.phase == .Closed { return false }
+    if s.send_handshake {
+        s.send_handshake = false
+        let start = s.open_packet(if s.phase == .CookieWait { 0 } else { s.peer.tag }, mut io)
+        io.buf.push_bytes(s.handshake)
+        sctp_close_packet(start, false, mut io)
+    }
+    if !s.is_up() { return false }
+    s.outbox.decay(now)
+    if s.outbox.resets_ready && s.request.is_empty() { s.start_reset(now) }
+    s.shut_down(now)
+    let first = io.buf.len()
+    for _ in 0..SCTP_BURST_PACKETS {
+        if io.buf.len() - first + s.outbox.mtu > SCTP_BURST_BYTES { return true }
+        if !s.write_packet(now, mut io) { return false }
+    }
+    true
+}
+
+/// Writes one packet, unless there is nothing to say.
+priv fn Sctp.write_packet(mut s: Sctp, now: u64, mut io: SctpIo) -> bool {
+    let start = s.open_packet(s.peer.tag, mut io)
+    let end = start + s.outbox.mtu
+    if !s.control.is_empty() {
+        let at: u64 = 0
+        while at < s.control.len() {
+            let len = (std.bytes.load_u16_be(s.control, at + 2).to_u64() + 3) & ~3
+            if io.buf.len() + len > end { break }
+            io.buf.push_bytes(s.control[at..at + len])
+            at += len
+        }
+        s.control.consume(at)
+    }
+    if s.wants_sack() && end - io.buf.len() >= 64 { s.write_sack(end - io.buf.len(), mut io) }
+    if s.outbox.must_forward() && end - io.buf.len() >= 64 { s.outbox.write_forward(end - io.buf.len(), now, mut io) }
+    if s.control.is_empty() { s.outbox.fill(start, now, mut io) }
+    if io.buf.len() == start + 12 {
+        io.buf.truncate(start)
+        return false
+    }
+    sctp_close_packet(start, s.skip_checksum, mut io)
+    true
+}
+
+priv fn Sctp.wants_sack(s: Sctp) -> bool {
+    if s.sack_now || s.unreported >= 2 || (s.unreported > 0 && s.outbox.can_send()) { return true }
+    // The peer may be waiting for a window that has opened since it was told.
+    s.advertised < s.inbox.window / 4 && s.inbox.room() > s.inbox.window / 2
+}
+
+priv fn Sctp.write_sack(mut s: Sctp, room: u64, mut io: SctpIo) {
+    s.advertised = s.inbox.room()
+    s.inbox.write_sack(mut io.buf, room)
+    s.unreported = 0
+    s.sack_now = false
+    s.sack_at = SCTP_NEVER
+}
+
+// Timers.
+
+priv fn Sctp.run_timers(mut s: Sctp, now: u64, mut io: SctpIo) {
+    if now >= s.sack_at {
+        s.sack_now = true
+        s.sack_at = SCTP_NEVER
+    }
+    if now >= s.outbox.timer {
+        s.outbox.on_timeout(now, mut io)
+        if s.outbox.errors > SCTP_MAX_ERRORS { return s.fail(0, mut io) }
+    } else if now >= s.outbox.probe_at {
+        s.outbox.probe(now, mut io)
+    }
+    if now >= s.request_at {
+        if s.request_waits {
+            // Browsers repeat their answer to a number they know, so asking again takes a new one.
+            s.request_waits = false
+            s.request_seq = s.request_seq.wrapping_add(1)
+            s.request_wait = s.outbox.quiet_wait()
+        } else if s.request_wait < s.outbox.rto {
+            // Probably just lost. The answer to the peer's own request, sent along with ours, may
+            // have been lost with it, and a browser would wait for its timeout to ask again.
+            s.request_wait *= 2
+            if s.peer_answer != 0 { s.answer(s.peer_seq.wrapping_sub(1), s.peer_answer) }
+        } else if s.outbox.timer == SCTP_NEVER {
+            // With data under way, its timer is what counts and backs off.
+            s.outbox.errors += 1
+            if s.outbox.errors > SCTP_MAX_ERRORS { return s.fail(0, mut io) }
+            s.outbox.rto = std.num.min(2 * s.outbox.rto, SCTP_RTO_MAX_US)
+        }
+        s.write_reset(now)
+    }
+    if now >= s.heartbeat_at { s.beat(now, mut io) }
+    if now >= s.timer {
+        s.tries += 1
+        s.rto = std.num.min(2 * s.rto, SCTP_RTO_MAX_US)
+        s.timer = now + s.rto
+        // Nobody there yet is no failure: a browser may open its first data channel at any time.
+        if s.phase != .CookieWait && s.tries > (if s.is_up() { SCTP_MAX_ERRORS } else { SCTP_MAX_COOKIE_TRIES }) {
+            s.end(mut io)
+        } else if s.is_up() {
+            s.write_shutdown()
+        } else {
+            s.send_handshake = true
+        }
+    }
+}
+
+/// Checks on a peer that has nothing to acknowledge.
+priv fn Sctp.beat(mut s: Sctp, now: u64, mut io: SctpIo) {
+    if !s.outbox.idle() {
+        s.heartbeat_at = now + SCTP_HEARTBEAT_US
+        return
+    }
+    if s.heartbeat_sent != 0 {
+        s.outbox.errors += 1
+        if s.outbox.errors > SCTP_MAX_ERRORS { return s.fail(0, mut io) }
+        s.outbox.rto = std.num.min(2 * s.outbox.rto, SCTP_RTO_MAX_US)
+    }
+    s.outbox.trim()
+    s.inbox.trim()
+    s.heartbeat_nonce = std.bytes.load_u64_be(s.draw(), 0)
+    s.heartbeat_sent = now
+    s.heartbeat_at = now + s.outbox.rto
+    let body: Vec<u8> = []
+    body.push_u32_be(0x0001_000c)
+    body.push_u64_be(s.heartbeat_nonce)
+    s.reply(4, 0, body)
+}
+
+/// The peer is alive: the next heartbeat is a full interval away, give or take, so that many
+/// associations do not end up beating together.
+priv fn Sctp.heard(mut s: Sctp, now: u64) {
+    s.heartbeat_sent = 0
+    s.heartbeat_at = now + SCTP_HEARTBEAT_US + s.heartbeat_nonce % 1_000_000
+}
+
+// Receiving.
+
+/// Takes one packet from the peer.
+pub fn Sctp.receive(mut s: Sctp, b: [u8], now: u64, mut io: SctpIo) {
+    if b.len < 16 || b.len > 65535 { return }
+    if std.bytes.load_u16_be(b, 0) != s.options.port || std.bytes.load_u16_be(b, 2) != s.options.port { return }
+    let sum = std.bytes.load_u32_le(b, 8)
+    // Having offered to do without a checksum, zero means there is none.
+    if (sum != 0 || s.options.zero_checksum == 0) && sum != sctp_checksum(b) { return }
+    let tag = std.bytes.load_u32_be(b, 4)
+    let kind = b[12]
+    let len = std.bytes.load_u16_be(b, 14).to_u64()
+    if len < 4 || 12 + len > b.len { return }
+    let at: u64 = 12
+    if kind == 1 {
+        // An INIT travels alone.
+        if tag == 0 && 12 + ((len + 3) & ~3) >= b.len { s.on_init(b[12..12 + len], now, mut io) }
+        return
+    }
+    if kind == 10 {
+        if !s.on_cookie(b[16..12 + len], tag, now, mut io) { return }
+        at += (len + 3) & ~3
+    } else if s.phase == .Closed {
+        s.on_stray(b, tag, mut io)
+        return
+    } else if tag != s.tag {
+        // Only these may carry the receiver's own tag back, saying so in the T bit.
+        let reflected = (kind == 6 || kind == 14) && b[13] & 1 != 0 && tag == s.peer.tag && s.peer.tag != 0
+        if !reflected {
+            if kind == 8 && !s.is_up() { s.write_lone(tag, 14, 1, [], mut io) }
+            return
+        }
+    }
+    let data = false
+    let sacked = false
+    while at + 4 <= b.len {
+        let n = std.bytes.load_u16_be(b, at + 2).to_u64()
+        if n < 4 || at + n > b.len { break }
+        let c = b[at..at + n]
+        at += (n + 3) & ~3
+        if c[0] == 0 || c[0] == 64 { data = true }
+        if c[0] == 3 {
+            // One is all a packet needs, and each may have us walk everything in flight.
+            if sacked { continue }
+            sacked = true
+        }
+        if !s.on_chunk(c, now, mut io) || s.phase == .Closed { return }
+    }
+    if data && s.is_up() { s.after_data(now, mut io) }
+}
+
+/// CRC32c of a packet as if its checksum field were zero.
+priv fn sctp_checksum(b: [u8]) -> u32 {
+    let head = std.hash.crc32c_from(std.hash.crc32c(b[..8]), [0u8; 4])
+    std.hash.crc32c_from(head, b[12..])
+}
+
+/// A packet for an association we do not have. The answer is never larger than the question.
+priv fn Sctp.on_stray(s: Sctp, b: [u8], tag: u32, mut io: SctpIo) {
+    let at: u64 = 12
+    while at + 4 <= b.len {
+        let n = std.bytes.load_u16_be(b, at + 2).to_u64()
+        if n < 4 { return }
+        // Answering an ABORT, SHUTDOWN COMPLETE, ERROR or COOKIE ACK could go back and forth for ever.
+        if b[at] == 6 || b[at] == 14 || b[at] == 9 || b[at] == 11 { return }
+        at += (n + 3) & ~3
+    }
+    s.write_lone(tag, if b[12] == 8 { 14 } else { 6 }, 1, [], mut io)
+}
+
+/// Handles one chunk. Returns false to ignore the rest of the packet.
+priv fn Sctp.on_chunk(mut s: Sctp, c: [u8], now: u64, mut io: SctpIo) -> bool {
+    let kind = c[0]
+    if !s.is_up() {
+        // Until then only the handshake counts, and a refusal.
+        match kind {
+            2 => s.on_init_ack(c, now)
+            6 => {
+                s.end(mut io)
+                return false
+            }
+            9 => s.on_error(c, now)
+            11 => {
+                let peer = s.peer
+                if s.phase == .CookieEchoed {
+                    // Only if it was sent once does the answer time the path.
+                    let asked_at = if s.tries == 0 { s.timer - s.rto } else { 0 }
+                    s.establish(peer, asked_at, now, mut io)
+                }
+            }
+            _ => { return false }
+        }
+        return true
+    }
+    match kind {
+        0 => return s.on_data(c, mut io)
+        3 => s.on_sack(c, now, mut io)
+        4 => s.reply(5, 0, c[4..])
+        5 => s.on_heartbeat_ack(c, now)
+        6 => {
+            s.end(mut io)
+            return false
+        }
+        7 => s.on_shutdown(c, now, mut io)
+        8 => {
+            if s.phase == .ShutdownSent || s.phase == .ShutdownAckSent {
+                s.write_lone(s.peer.tag, 14, 0, [], mut io)
+                s.end(mut io)
+                return false
+            }
+        }
+        14 => {
+            if s.phase == .ShutdownAckSent {
+                s.end(mut io)
+                return false
+            }
+        }
+        // Handshake leftovers, congestion notes and errors need no action.
+        1 | 2 | 9 | 10 | 11 | 12 | 13 => {}
+        130 => s.on_reconfig(c, now, mut io)
+        _ => {
+            if kind == 64 && s.inbox.interleaved { return s.on_data(c, mut io) }
+            if kind == 192 || kind == 194 {
+                if (kind == 194) == s.inbox.interleaved { s.on_forward(c, now, mut io) }
+                return true
+            }
+            // The top bits say what to do with an unknown chunk: report it, and whether to go on.
+            if kind & 0x40 != 0 {
+                let e: Vec<u8> = []
+                e.push_u16_be(6)
+                e.push_u16_be((4 + c.len).to_u16())
+                e.push_bytes(c)
+                s.reply(9, 0, e)
+            }
+            return kind & 0x80 != 0
+        }
+    }
+    true
+}
+
+// Handshake.
+
+/// Reads the fixed part and parameters of an INIT or INIT ACK. `unknown` collects the parameters
+/// that must be reported, and `cookie` is where the state cookie is.
+priv fn Sctp.read_peer(s: Sctp, c: [u8], mut unknown: Vec<u8>, mut cookie: (u64, u64)) -> Option<SctpPeer> {
+    if c.len < 20 { return .None }
+    let p = SctpPeer {
+        tag: std.bytes.load_u32_be(c, 4), window: std.bytes.load_u32_be(c, 8),
+        out_streams: std.bytes.load_u16_be(c, 12), in_streams: std.bytes.load_u16_be(c, 14),
+        tsn: std.bytes.load_u32_be(c, 16), abilities: 0,
+    }
+    let at: u64 = 20
+    while at + 4 <= c.len {
+        let kind = std.bytes.load_u16_be(c, at)
+        let len = std.bytes.load_u16_be(c, at + 2).to_u64()
+        if len < 4 || at + len > c.len { return .None }
+        let v = c[at + 4..at + len]
+        match kind {
+            7 => cookie = (at + 4, at + len)
+            0xc000 => p.abilities |= SCTP_CAN_FORWARD
+            0x8001 => {
+                if v.len == 4 && s.options.zero_checksum != 0 && std.bytes.load_u32_be(v, 0) == s.options.zero_checksum {
+                    p.abilities |= SCTP_CAN_SKIP_CHECKSUM
+                }
+            }
+            0x8008 => {
+                for x in v {
+                    if x == 192 { p.abilities |= SCTP_CAN_FORWARD }
+                    if x == 130 { p.abilities |= SCTP_CAN_RESET }
+                    if x == 64 && s.options.interleave { p.abilities |= SCTP_CAN_INTERLEAVE }
+                }
+            }
+            // Addresses, their types, a cookie lifetime wish, ECN and unrecognised-parameter
+            // reports: understood, and of no use to us.
+            5 | 6 | 8 | 9 | 11 | 12 | 0x8000 => {}
+            _ => {
+                if kind & 0x4000 != 0 {
+                    unknown.push_u16_be(8)
+                    unknown.push_u16_be((4 + len).to_u16())
+                    unknown.push_bytes(c[at..at + len])
+                    sctp_pad(mut unknown)
+                }
+                if kind & 0x8000 == 0 { break }
+            }
+        }
+        at += (len + 3) & ~3
+    }
+    if p.tag == 0 { .None } else { .Some(p) }
+}
+
+/// Answers an INIT without remembering it: all state goes into a signed cookie.
+priv fn Sctp.on_init(mut s: Sctp, c: [u8], now: u64, mut io: SctpIo) {
+    let unknown: Vec<u8> = []
+    let none: (u64, u64) = (0, 0)
+    let found = s.read_peer(c, mut unknown, mut none)
+    let .Some(peer) = found else { return }
+    if peer.out_streams == 0 || peer.in_streams == 0 { return s.write_lone(peer.tag, 6, 0, [], mut io) }
+    if s.phase == .ShutdownAckSent { return s.write_shutdown() }
+    let tag = s.tag
+    let tsn = s.tsn
+    let tie: u64 = 0
+    if s.is_up() {
+        // Perhaps a peer that restarted. It must prove that it hears us before anything changes.
+        let id = s.draw()
+        tag = std.num.max(std.bytes.load_u32_be(id, 0), 1)
+        tsn = std.bytes.load_u32_be(id, 4)
+        tie = s.tie
+    }
+    let extra: Vec<u8> = []
+    extra.push_u16_be(7)
+    extra.push_u16_be((4 + SCTP_COOKIE_LEN).to_u16())
+    extra.push_u64_be(now)
+    extra.push_u64_be(tie)
+    extra.push_u32_be(tag)
+    extra.push_u32_be(tsn)
+    extra.push_u32_be(peer.tag)
+    extra.push_u32_be(peer.tsn)
+    extra.push_u32_be(peer.window)
+    extra.push_u16_be(peer.out_streams)
+    extra.push_u16_be(peer.in_streams)
+    extra.push_u32_be(peer.abilities)
+    let mac = std.crypto.hmac_sha256(s.secret, extra[4..])
+    extra.push_bytes(mac[..SCTP_COOKIE_LEN - SCTP_COOKIE_SIGNED])
+    extra.push_bytes(unknown)
+    let ours = std.mem.take(mut s.handshake)
+    s.write_init(2, tag, tsn, extra)
+    let start = s.open_packet(peer.tag, mut io)
+    io.buf.push_bytes(s.handshake)
+    sctp_close_packet(start, false, mut io)
+    s.handshake = ours
+}
+
+priv fn Sctp.on_init_ack(mut s: Sctp, c: [u8], now: u64) {
+    if s.phase != .CookieWait { return }
+    let unknown: Vec<u8> = []
+    let cookie: (u64, u64) = (0, 0)
+    let found = s.read_peer(c, mut unknown, mut cookie)
+    let .Some(peer) = found else { return }
+    if cookie.1 == 0 || peer.out_streams == 0 || peer.in_streams == 0 { return }
+    s.peer = peer
+    s.handshake.clear()
+    sctp_push_chunk(mut s.handshake, 10, 0, c[cookie.0..cookie.1])
+    s.phase = .CookieEchoed
+    s.send_handshake = true
+    s.tries = 0
+    s.rto = SCTP_RTO_INITIAL_US
+    s.timer = now + s.rto
+}
+
+/// Handles a COOKIE ECHO (RFC 9260 section 5.2.4). Returns whether the packet belongs to the
+/// association, which may be new.
+priv fn Sctp.on_cookie(mut s: Sctp, k: [u8], tag: u32, now: u64, mut io: SctpIo) -> bool {
+    if k.len != SCTP_COOKIE_LEN { return false }
+    let mac = std.crypto.hmac_sha256(s.secret, k[..SCTP_COOKIE_SIGNED])
+    if !sctp_same(mac[..SCTP_COOKIE_LEN - SCTP_COOKIE_SIGNED], k[SCTP_COOKIE_SIGNED..]) { return false }
+    let made = std.bytes.load_u64_be(k, 0)
+    let tie = std.bytes.load_u64_be(k, 8)
+    let ours = std.bytes.load_u32_be(k, 16)
+    let peer = SctpPeer {
+        tag: std.bytes.load_u32_be(k, 24), tsn: std.bytes.load_u32_be(k, 28), window: std.bytes.load_u32_be(k, 32),
+        out_streams: std.bytes.load_u16_be(k, 36), in_streams: std.bytes.load_u16_be(k, 38),
+        abilities: std.bytes.load_u32_be(k, 40),
+    }
+    if tag != ours { return false }
+    if s.is_up() && ours == s.tag {
+        if peer.tag != s.peer.tag { return false }
+        // Our COOKIE ACK was lost.
+        s.reply(11, 0, [])
+        return true
+    }
+    if now > made.saturating_add(SCTP_COOKIE_LIFETIME_US) {
+        let stale: Vec<u8> = []
+        stale.push_u32_be(0x0003_0008)
+        stale.push_u32_be(std.num.min(now - made - SCTP_COOKIE_LIFETIME_US, 0xffff_ffff).to_u32())
+        s.write_lone(peer.tag, 9, 0, stale, mut io)
+        return false
+    }
+    if s.is_up() {
+        // Only the peer that is now connected could have brought about this cookie, by restarting.
+        if tie != s.tie || peer.tag == s.peer.tag { return false }
+        if s.phase == .ShutdownAckSent {
+            s.write_shutdown()
+            return false
+        }
+        s.outbox = SctpOutbox.new(s.options)
+        s.quiet()
+        s.tag = ours
+        s.tsn = std.bytes.load_u32_be(k, 20)
+        io.events.push(.Restarted)
+    }
+    s.establish(peer, made, now, mut io)
+    s.reply(11, 0, [])
+    true
+}
+
+/// Compares without revealing, by how long it takes, where a guess goes wrong.
+priv fn sctp_same(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let diff: u8 = 0
+    for i in 0..a.len { diff |= a[i] ^ b[i] }
+    diff == 0
+}
+
+/// `asked_at` is when we sent what the peer has just answered.
+priv fn Sctp.establish(mut s: Sctp, peer: SctpPeer, asked_at: u64, now: u64, mut io: SctpIo) {
+    s.quiet()
+    s.peer = peer
+    s.phase = .Established
+    s.tie = std.bytes.load_u64_be(s.draw(), 0) | 1
+    s.out_streams = std.num.min(s.options.out_streams, peer.in_streams)
+    s.in_streams = std.num.min(s.options.in_streams, peer.out_streams)
+    let interleaved = peer.abilities & SCTP_CAN_INTERLEAVE != 0
+    s.skip_checksum = peer.abilities & SCTP_CAN_SKIP_CHECKSUM != 0
+    s.outbox.start(s.tsn, s.out_streams, peer.window, interleaved, peer.abilities & SCTP_CAN_FORWARD != 0)
+    // Without a round trip to go by, a loss among the first messages would cost a second. A longer
+    // one than that may include the peer's wait before it tried again.
+    let rtt = now - std.num.min(asked_at, now)
+    if rtt < SCTP_RTO_INITIAL_US { s.outbox.measured(rtt) }
+    s.inbox.start(peer.tsn, s.in_streams, interleaved)
+    s.advertised = s.inbox.window
+    s.request_seq = s.tsn
+    s.peer_seq = peer.tsn
+    s.peer_answer = 0
+    s.heard(now)
+    s.set_state(.Connected, mut io)
+}
+
+/// The only error that matters: the cookie we returned took too long.
+priv fn Sctp.on_error(mut s: Sctp, c: [u8], now: u64) {
+    if s.phase != .CookieEchoed || c.len < 8 || std.bytes.load_u16_be(c, 4) != 3 { return }
+    s.write_init(1, s.tag, s.tsn, [])
+    s.phase = .CookieWait
+    s.send_handshake = true
+    s.timer = now + s.rto
+}
+
+// Data.
+
+priv fn Sctp.on_data(mut s: Sctp, c: [u8], mut io: SctpIo) -> bool {
+    let i = s.inbox.interleaved
+    let head: u64 = if i { 20 } else { 16 }
+    // Mixing the two kinds, or leaving out the data, is a protocol violation.
+    if (c[0] == 64) != i || c.len < head {
+        s.fail(13, mut io)
+        return false
+    }
+    if c.len == head {
+        s.fail(9, mut io)
+        return false
+    }
+    let first = c[1] & 2 != 0
+    let word = std.bytes.load_u32_be(c, head - 4)
+    let d = SctpData {
+        tsn: std.bytes.load_u32_be(c, 4), stream: std.bytes.load_u16_be(c, 8), unordered: c[1] & 4 != 0, first,
+        last: c[1] & 1 != 0, mid: if i { std.bytes.load_u32_be(c, 12) } else { std.bytes.load_u16_be(c, 10).to_u32() },
+        part: if i && !first { word } else { 0 }, ppid: word,
+    }
+    if c[1] & 8 != 0 { s.sack_now = true }
+    match s.inbox.accept(d, c[head..], mut io) {
+        .Taken => {}
+        .Duplicate | .Refused => s.sack_now = true
+        .BadStream => {
+            let e: Vec<u8> = []
+            e.push_u32_be(0x0001_0008)
+            e.push_u32_be(d.stream.to_u32() << 16)
+            s.reply(9, 0, e)
+        }
+        .Overflow => {
+            s.fail(4, mut io)
+            return false
+        }
+    }
+    true
+}
+
+/// Sends a SACK at once, in a packet of its own.
+priv fn Sctp.report(mut s: Sctp, mut io: SctpIo) {
+    let start = s.open_packet(s.peer.tag, mut io)
+    s.write_sack(s.outbox.mtu - 12, mut io)
+    sctp_close_packet(start, s.skip_checksum, mut io)
+}
+
+/// Decides when to acknowledge a packet of data.
+priv fn Sctp.after_data(mut s: Sctp, now: u64, mut io: SctpIo) {
+    s.unreported += 1
+    if s.sack_at == SCTP_NEVER { s.sack_at = now + SCTP_SACK_DELAY_US }
+    if !s.inbox.ranges.is_empty() {
+        s.sack_now = true
+        if s.inbox.new_hole {
+            s.inbox.new_hole = false
+            s.hole_reports = SCTP_HOLE_REPORTS
+        }
+        if s.hole_reports > 0 {
+            s.hole_reports -= 1
+            s.report(mut io)
+        }
+    }
+    // Packets come in batches, and one SACK for a whole batch would be all that keeps a peer with a
+    // small window from waiting for its timeout. Counting the last packet as unreported has a SACK
+    // follow in case this one is lost.
+    if s.unreported > 2 {
+        s.report(mut io)
+        s.unreported = 1
+        s.sack_at = now + SCTP_SACK_DELAY_US
+    }
+    if s.phase == .ShutdownSent { s.write_shutdown() }
+    s.finish_deferred(mut io)
+}
+
+priv fn Sctp.on_sack(mut s: Sctp, c: [u8], now: u64, mut io: SctpIo) {
+    if c.len < 16 { return }
+    let blocks = std.bytes.load_u16_be(c, 12).to_u64()
+    if 16 + 4 * blocks > c.len { return }
+    s.outbox.on_sack(std.bytes.load_u32_be(c, 4), std.bytes.load_u32_be(c, 8), c[16..16 + 4 * blocks], now, mut io)
+    s.heard(now)
+}
+
+priv fn Sctp.on_heartbeat_ack(mut s: Sctp, c: [u8], now: u64) {
+    if s.heartbeat_sent == 0 || c.len != 16 || std.bytes.load_u64_be(c, 8) != s.heartbeat_nonce { return }
+    s.outbox.measured(now - std.num.min(s.heartbeat_sent, now))
+    s.outbox.errors = 0
+    s.heard(now)
+}
+
+priv fn Sctp.on_forward(mut s: Sctp, c: [u8], now: u64, mut io: SctpIo) {
+    if c.len < 8 { return }
+    s.inbox.forward(std.bytes.load_u32_be(c, 4), c[8..], now, mut io)
+    s.sack_now = true
+    s.finish_deferred(mut io)
+}
+
+// Shutdown.
+
+/// Moves a shutdown along once everything queued has been acknowledged.
+priv fn Sctp.shut_down(mut s: Sctp, now: u64) {
+    if (s.phase != .ShutdownPending && s.phase != .ShutdownReceived) || !s.outbox.idle() { return }
+    s.phase = if s.phase == .ShutdownPending { .ShutdownSent } else { .ShutdownAckSent }
+    s.tries = 0
+    s.rto = s.outbox.rto
+    s.timer = now + s.rto
+    s.write_shutdown()
+}
+
+/// Queues the SHUTDOWN or SHUTDOWN ACK that the phase calls for.
+priv fn Sctp.write_shutdown(mut s: Sctp) {
+    if s.phase == .ShutdownAckSent { return s.reply(8, 0, []) }
+    let cum: Vec<u8> = []
+    cum.push_u32_be(s.inbox.cum.to_u32())
+    s.reply(7, 0, cum)
+}
+
+priv fn Sctp.on_shutdown(mut s: Sctp, c: [u8], now: u64, mut io: SctpIo) {
+    if c.len < 8 { return }
+    s.outbox.on_sack(std.bytes.load_u32_be(c, 4), s.outbox.window.to_u32(), [], now, mut io)
+    if s.phase == .ShutdownSent {
+        s.phase = .ShutdownAckSent
+        s.write_shutdown()
+    } else if s.phase != .ShutdownAckSent {
+        s.phase = .ShutdownReceived
+    }
+}
+
+// Stream reset.
+
+/// Asks the peer to accept the reset of every stream that is ready for it.
+priv fn Sctp.start_reset(mut s: Sctp, now: u64) {
+    let streams: Vec<u16> = []
+    s.outbox.take_resets((s.outbox.mtu - 64) / 2, mut streams)
+    if streams.is_empty() { return }
+    if s.peer.abilities & SCTP_CAN_RESET == 0 {
+        // The peer cannot be told, so the streams simply carry on.
+        for id in streams { s.outbox.reopen(id, false) }
+        return
+    }
+    s.request = streams
+    s.request_last = (s.outbox.next - 1).to_u32()
+    s.request_wait = s.outbox.quiet_wait()
+    s.write_reset(now)
+}
+
+priv fn Sctp.write_reset(mut s: Sctp, now: u64) {
+    s.request_at = now + std.num.min(s.request_wait, s.outbox.rto)
+    let b: Vec<u8> = []
+    b.push_u16_be(13)
+    b.push_u16_be((16 + 2 * s.request.len()).to_u16())
+    b.push_u32_be(s.request_seq)
+    b.push_u32_be(s.peer_seq.wrapping_sub(1))
+    b.push_u32_be(s.request_last)
+    for id in s.request { b.push_u16_be(id) }
+    s.reply(130, 0, b)
+}
+
+priv fn Sctp.answer(mut s: Sctp, seq: u32, result: u32) {
+    let b: Vec<u8> = []
+    b.push_u32_be(0x0010_000c)
+    b.push_u32_be(seq)
+    b.push_u32_be(result)
+    s.reply(130, 0, b)
+}
+
+priv fn Sctp.on_reconfig(mut s: Sctp, c: [u8], now: u64, mut io: SctpIo) {
+    let at: u64 = 4
+    while at + 8 <= c.len {
+        let kind = std.bytes.load_u16_be(c, at)
+        let len = std.bytes.load_u16_be(c, at + 2).to_u64()
+        if len < 8 || at + len > c.len { return }
+        let p = c[at..at + len]
+        if kind == 16 {
+            if len >= 12 { s.on_reset_answer(std.bytes.load_u32_be(p, 4), std.bytes.load_u32_be(p, 8), now) }
+        } else if kind >= 13 && kind <= 18 {
+            s.on_reset_request(kind, p, mut io)
+        }
+        at += (len + 3) & ~3
+    }
+}
+
+/// Results are RFC 6525's: 0 nothing to do, 1 done, 2 denied, 5 wrong number, 6 in progress.
+priv fn Sctp.on_reset_request(mut s: Sctp, kind: u16, p: [u8], mut io: SctpIo) {
+    let seq = std.bytes.load_u32_be(p, 4)
+    if seq != s.peer_seq {
+        s.answer(seq, if seq == s.peer_seq.wrapping_sub(1) { s.peer_answer } else { 5 })
+        return
+    }
+    s.finish_deferred(mut io)
+    let result: u32 = 2
+    if kind == 13 && p.len >= 16 {
+        let last = sctp_extend(s.inbox.cum, std.bytes.load_u32_be(p, 12))
+        let streams: Vec<u16> = []
+        for i in 0..(p.len - 16) / 2 { streams.push(std.bytes.load_u16_be(p, 16 + 2 * i)) }
+        // A browser that was told to wait asks again under the next number, perhaps when its reset
+        // has just been done.
+        let again = if s.deferred is .Some(d) { d.done && d.last == last && d.streams == streams } else { false }
+        s.deferred = .None
+        result = 1
+        if last > s.inbox.cum {
+            s.deferred = .Some(SctpDeferred { seq, last, streams, done: false })
+            result = 6
+        } else if !again {
+            s.apply_reset(streams, mut io)
+        }
+    } else if kind == 14 {
+        // The peer wants us to reset streams it receives on.
+        result = 0
+        for i in 0..(p.len - 8) / 2 {
+            let id = std.bytes.load_u16_be(p, 8 + 2 * i)
+            if s.outbox.slot(id) is .Some(_) {
+                s.outbox.close_stream(id)
+                result = 1
+            }
+        }
+    }
+    s.answer(seq, result)
+    s.peer_answer = result
+    s.peer_seq = s.peer_seq.wrapping_add(1)
+}
+
+/// Performs a peer's reset that was waiting for data, if that has now arrived.
+priv fn Sctp.finish_deferred(mut s: Sctp, mut io: SctpIo) {
+    if s.deferred is .Some(d) && !d.done && d.last <= s.inbox.cum {
+        let seq = d.seq
+        let streams = d.streams.clone()
+        s.deferred = .Some(SctpDeferred { done: true, ..d.clone() })
+        s.apply_reset(streams, mut io)
+        s.answer(seq, 1)
+        if seq == s.peer_seq.wrapping_sub(1) { s.peer_answer = 1 }
+    }
+}
+
+priv fn Sctp.apply_reset(mut s: Sctp, streams: Vec<u16>, mut io: SctpIo) {
+    if streams.is_empty() {
+        // No list means every stream.
+        s.inbox.reset_all(mut io)
+        return
+    }
+    for id in streams {
+        if id >= s.in_streams { continue }
+        s.inbox.reset(id.to_u64())
+        io.events.push(.PeerReset(id))
+    }
+}
+
+priv fn Sctp.on_reset_answer(mut s: Sctp, seq: u32, result: u32, now: u64) {
+    if s.request.is_empty() || seq != s.request_seq { return }
+    s.outbox.errors = 0
+    s.outbox.rto = s.outbox.usual_rto()
+    if result == 6 || result == 4 {
+        s.request_waits = true
+        s.request_at = now + s.outbox.rto
+        return
+    }
+    s.request_waits = false
+    let again = std.mem.take(mut s.request_again)
+    for id in std.mem.take(mut s.request) {
+        if again.contains(id) { s.outbox.keep_closed(id, result <= 1) } else { s.outbox.reopen(id, result <= 1) }
+    }
+    s.request_seq = s.request_seq.wrapping_add(1)
+    s.request_at = SCTP_NEVER
+}

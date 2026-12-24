@@ -1,0 +1,294 @@
+/// RTP parsing (RFC 3550, RFC 8285) and the packet log every consumer of a stream shares.
+namespace soup
+
+/// Header extensions, numbered as mediasoup's `RtpHeaderExtensionUri`.
+pub const EXT_MID: u64 = 0
+pub const EXT_RID: u64 = 1
+pub const EXT_RRID: u64 = 2
+pub const EXT_ABS_SEND_TIME: u64 = 3
+pub const EXT_TWCC: u64 = 4
+pub const EXT_AUDIO_LEVEL: u64 = 5
+pub const EXT_DEPENDENCY: u64 = 6
+pub const EXT_ORIENTATION: u64 = 7
+pub const EXT_PACKET_ID: u64 = 10
+pub const EXT_COUNT: u64 = 11
+
+/// Where the parts of an RTP packet are. Offsets are from the start of the packet.
+@derive(Copy)
+pub struct Rtp {
+    pub ssrc: u32
+    pub ts: u32
+    pub seq: u16
+    pub pt: u8
+    pub marker: bool
+    pub padded: bool
+    /// Extension block body, empty when there is none.
+    pub ext: u64
+    pub ext_len: u64
+    pub ext_two_byte: bool
+    pub payload: u64
+}
+
+/// Whether a datagram is RTCP, by the payload type range RFC 5761 reserves.
+@inline
+pub fn is_rtcp(b: [u8]) -> bool { b.len >= 8 && b[0] >> 6 == 2 && b[1] >= 192 && b[1] <= 223 }
+
+pub fn rtp_parse(b: [u8]) -> Option<Rtp> {
+    if b.len < 12 || b[0] >> 6 != 2 { return .None }
+    let at: u64 = 12 + 4 * (b[0] & 15).to_u64()
+    let ext: u64 = 0
+    let ext_len: u64 = 0
+    let two = false
+    if b[0] & 16 != 0 {
+        if b.len < at + 4 { return .None }
+        let profile = std.bytes.load_u16_be(b, at)
+        ext_len = 4 * std.bytes.load_u16_be(b, at + 2).to_u64()
+        ext = at + 4
+        at = ext + ext_len
+        two = profile & 0xfff0 == 0x1000
+        if !two && profile != 0xbede { ext_len = 0 }
+    }
+    if at > b.len { return .None }
+    .Some(Rtp {
+        ssrc: std.bytes.load_u32_be(b, 8),
+        ts: std.bytes.load_u32_be(b, 4),
+        seq: std.bytes.load_u16_be(b, 2),
+        pt: b[1] & 127,
+        marker: b[1] & 128 != 0,
+        padded: b[0] & 32 != 0,
+        ext,
+        ext_len,
+        ext_two_byte: two,
+        payload: at,
+    })
+}
+
+/// Calls `f` with each extension's id and the range of its value within `b`.
+pub fn Rtp.each_ext(h: Rtp, b: [u8], f: (u8, u64, u64) -> ()) {
+    let at = h.ext
+    let end = h.ext + h.ext_len
+    while at < end {
+        let id: u8 = 0
+        let len: u64 = 0
+        if b[at] == 0 {
+            at += 1
+            continue
+        }
+        if h.ext_two_byte {
+            if at + 2 > end { return }
+            id = b[at]
+            len = b[at + 1].to_u64()
+            at += 2
+        } else {
+            id = b[at] >> 4
+            len = (b[at] & 15).to_u64() + 1
+            at += 1
+            if id == 15 { return }
+        }
+        if at + len > end { return }
+        f(id, at, at + len)
+        at += len
+    }
+}
+
+/// Where each known extension's value is within a packet; `len` 0 when absent.
+@derive(Copy)
+pub struct Exts {
+    pub at: [u16; 11]
+    pub len: [u8; 11]
+}
+
+/// Finds the extensions `ids` names, which maps an id to its URI plus one.
+@inline
+pub fn Rtp.find_exts(h: Rtp, ids: [u8], b: [u8]) -> Exts {
+    let found = Exts { at: [0; 11], len: [0; 11] }
+    if h.ext_len == 0 || ids.len < 256 { return found }
+    h.each_ext(b) { id, start, end =>
+        let uri = ids[id.to_u64()]
+        if uri > 0 && uri <= 11 {
+            found.at[uri.to_u64() - 1] = start.to_u16()
+            found.len[uri.to_u64() - 1] = (end - start).to_u8()
+        }
+    }
+    found
+}
+
+@inline
+pub fn Exts.has(x: Exts, uri: u64) -> bool { x.len[uri] != 0 }
+
+/// The value of one extension, empty when absent.
+@inline
+pub fn Exts.of(x: Exts, uri: u64, b: [u8]) -> [u8] { b[x.at[uri].to_u64()..x.at[uri].to_u64() + x.len[uri].to_u64()] }
+
+/// One logged packet. Its bytes are `[2 spare][payload]`, followed by its extension values.
+@derive(Copy)
+pub struct Entry {
+    /// Extended sequence number plus one, so zero means empty.
+    pub key: u64
+    /// Absolute byte position; the log's offset is this modulo its size.
+    pub pos: u64
+    pub at_us: u64
+    pub ts: u32
+    pub len: u32
+    pub ext_len: u16
+    /// The payload type consumers see.
+    pub pt: u8
+    pub marker: bool
+    /// The extension values are in RFC 8285's two-byte form.
+    pub two_byte: bool
+    /// Where the dependency descriptor is among them.
+    pub dd_at: u8
+    pub dd_len: u8
+    pub info: PacketInfo
+}
+
+/// Room before each payload for the original sequence number of an RTX packet, so a
+/// retransmission is sealed from the log without copying.
+pub const HEADROOM: u64 = 2
+
+/// The decrypted packets of one stream, stored once however many consumers it has.
+///
+/// Bytes and entries are rings that double while they hold less than the retention time, so the
+/// memory a stream uses follows its bitrate and not a worst case.
+pub struct Log {
+    pub bytes: Vec<u8>
+    entries: Vec<Entry>
+    written: u64
+    /// When each of `MARKS` equal parts of `bytes` was last written, so deciding whether to grow
+    /// never has to look at the packets themselves.
+    marks: Vec<u64>
+    /// How long to keep packets, and until when nobody nearer may shorten that.
+    retain: u64
+    retain_until: u64
+}
+
+const LOG_MIN_BYTES: u64 = 1 << 14
+const LOG_MAX_BYTES: u64 = 1 << 22
+const LOG_MIN_ENTRIES: u64 = 32
+const LOG_MAX_ENTRIES: u64 = 1 << 12
+const LOG_RETAIN_US: u64 = 1_000_000
+const LOG_RETAIN_MOST_US: u64 = 2_500_000
+const LOG_RETAIN_HOLD_US: u64 = 10_000_000
+const MARKS: u64 = 64
+
+priv fn no_entry() -> Entry { Entry { key: 0, pos: 0, at_us: 0, ts: 0, len: 0, ext_len: 0, pt: 0, marker: false, two_byte: false, dd_at: 0, dd_len: 0, info: PacketInfo.none() } }
+
+pub fn Log.new() -> Log {
+    Log {
+        bytes: Vec.zeroed_u8(LOG_MIN_BYTES), entries: Vec.filled(LOG_MIN_ENTRIES, no_entry()), written: 0,
+        marks: Vec.filled(MARKS, 0u64), retain: LOG_RETAIN_US, retain_until: 0,
+    }
+}
+
+/// A receiver that hears of a loss `rtt_us` after the packet left asks for it twice if the repeat
+/// is lost too, and the packet should still be here then.
+pub fn Log.keep_for(mut l: Log, rtt_us: u64, now: u64) {
+    let want = std.num.clamp(3 * rtt_us + rtt_us / 2, LOG_RETAIN_US, LOG_RETAIN_MOST_US)
+    if want < l.retain && now < l.retain_until { return }
+    l.retain = want
+    l.retain_until = now + LOG_RETAIN_HOLD_US
+}
+
+/// Whether the ring has not yet reused any of `e`'s bytes.
+priv fn intact(e: Entry, written: u64, size: u64) -> bool { e.key != 0 && e.pos + size >= written }
+
+@inline
+pub fn Log.find(l: Log, seq: u64) -> Option<Entry> {
+    let e = l.entries[seq & (l.entries.len() - 1)]
+    if e.key == seq + 1 && intact(e, l.written, l.bytes.len()) { .Some(e) } else { .None }
+}
+
+/// Whether a packet was here and had to make room for newer ones.
+pub fn Log.forgot(l: Log, seq: u64) -> bool {
+    let e = l.entries[seq & (l.entries.len() - 1)]
+    e.key > seq + 1 || (e.key == seq + 1 && !intact(e, l.written, l.bytes.len()))
+}
+
+/// Stores a packet. `ext` is its extension block as consumers will send it, with the dependency
+/// descriptor at `dd`. A packet so late that a newer one holds its place is dropped.
+pub fn Log.put(mut l: Log, seq: u64, h: Rtp, pt: u8, payload: [u8], ext: [u8], dd: (u8, u8), info: PacketInfo, now: u64) {
+    let need = HEADROOM + payload.len + ext.len
+    let old = l.entries[seq & (l.entries.len() - 1)]
+    if old.key > seq + 1 { return }
+    if old.key != 0 && old.at_us + l.retain > now && l.entries.len() < LOG_MAX_ENTRIES { l.grow_entries() }
+    while l.is_short(need, now) { l.grow_bytes() }
+    let size = l.bytes.len()
+    let off = l.written % size
+    if size - off < need { l.written += size - off }
+    let pos = l.written
+    let base = pos % size
+    let mid = base + HEADROOM + payload.len
+    let _ = std.slice.copy_bytes(mut l.bytes[base + HEADROOM..mid], payload)
+    if ext.len > 0 { let _ = std.slice.copy_bytes(mut l.bytes[mid..mid + ext.len], ext) }
+    l.written += need
+    let part = size / MARKS
+    for i in base / part..(base + need - 1) / part + 1 { l.marks[i] = now }
+    let slot = seq & (l.entries.len() - 1)
+    l.entries[slot] = Entry {
+        key: seq + 1, pos, at_us: now, ts: h.ts, len: payload.len.to_u32(), ext_len: ext.len.to_u16(), pt, marker: h.marker,
+        two_byte: h.ext_two_byte, dd_at: dd.0, dd_len: dd.1, info,
+    }
+}
+
+/// How far an RTP clock of `clock` Hz gets in `us` microseconds, modulo 2^32.
+@inline
+pub fn rtp_ticks(us: u64, clock: u32) -> u32 {
+    let c = clock.to_u64()
+    (us / 1_000_000 * c + us % 1_000_000 * c / 1_000_000).to_u32()
+}
+
+/// Whether storing `need` more bytes would overwrite a packet still worth keeping.
+priv fn Log.is_short(l: Log, need: u64, now: u64) -> bool {
+    let size = l.bytes.len()
+    if size >= LOG_MAX_BYTES { return false }
+    if need > size { return true }
+    if l.written + need <= size { return false }
+    let part = size / MARKS
+    let off = l.written % size
+    if size - off < need { off = 0 }
+    // A part already begun on this lap was checked when it began.
+    let from_ = (off + part - 1) / part
+    for i in from_..(off + need - 1) / part + 1 {
+        if l.marks[i] != 0 && l.marks[i] + l.retain > now { return true }
+    }
+    false
+}
+
+priv fn Log.grow_entries(mut l: Log) {
+    let n = 2 * l.entries.len()
+    let next = Vec.filled(n, no_entry())
+    for e in l.entries {
+        if e.key != 0 { next[(e.key - 1) & (n - 1)] = e }
+    }
+    l.entries = next
+}
+
+/// Doubles the byte ring, moving its live packets to the front in the order they arrived.
+priv fn Log.grow_bytes(mut l: Log) {
+    let size = l.bytes.len()
+    let next = Vec.zeroed_u8(2 * size)
+    let order: Vec<(u64, u64)> = []
+    for i in 0..l.entries.len() {
+        if intact(l.entries[i], l.written, size) {
+            order.push((l.entries[i].pos, i))
+        } else {
+            l.entries[i] = no_entry()
+        }
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let at: u64 = 0
+    let part = 2 * size / MARKS
+    for i in 0..MARKS { l.marks[i] = 0 }
+    for o in order {
+        let e = l.entries[o.1]
+        let n = HEADROOM + e.len.to_u64() + e.ext_len.to_u64()
+        let from_ = e.pos % size
+        let _ = std.slice.copy_bytes(mut next[at..at + n], l.bytes[from_..from_ + n])
+        e.pos = at
+        l.entries[o.1] = e
+        for i in at / part..(at + n - 1) / part + 1 { l.marks[i] = std.num.max(l.marks[i], e.at_us) }
+        at += n
+    }
+    l.bytes = next
+    l.written = at
+}

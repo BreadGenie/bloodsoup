@@ -1,0 +1,239 @@
+/// STUN messages (RFC 8489), as far as answering ICE connectivity checks needs them.
+namespace soup
+
+const STUN_COOKIE: u32 = 0x2112_a442
+const STUN_HEADER: u64 = 20
+const STUN_BINDING: u16 = 1
+
+const STUN_USERNAME: u16 = 0x0006
+const STUN_INTEGRITY: u16 = 0x0008
+const STUN_ERROR_CODE: u16 = 0x0009
+const STUN_UNKNOWN: u16 = 0x000a
+const STUN_XOR_MAPPED: u16 = 0x0020
+const STUN_PRIORITY: u16 = 0x0024
+const STUN_USE_CANDIDATE: u16 = 0x0025
+const STUN_FINGERPRINT: u16 = 0x8028
+const STUN_CONTROLLED: u16 = 0x8029
+const STUN_CONTROLLING: u16 = 0x802a
+/// What libwebrtc sends to nominate a pair again (draft-thatcher-ice-renomination).
+const STUN_NOMINATION: u16 = 0xc001
+
+/// Attributes RFC 8489 defines that say nothing in a connectivity check. They are understood, so
+/// they must not be reported as unknown.
+const STUN_IGNORED: [u16; 9] = [0x0001, 0x0009, 0x000a, 0x0014, 0x0015, 0x001c, 0x001d, 0x001e, 0x0020]
+
+@derive(Copy, Eq)
+pub enum StunClass { Request, Indication, Success, Error }
+
+/// A parsed message. Offsets are from its start, and zero means the attribute is absent.
+pub struct Stun {
+    pub class: StunClass
+    pub method: u16
+    /// The header was fine but some attribute was not, so a request deserves a 400.
+    pub malformed: bool
+    pub user: u64
+    pub user_len: u64
+    pub priority: Option<u32>
+    pub nomination: Option<u32>
+    pub use_candidate: bool
+    pub controlling: bool
+    pub controlled: bool
+    /// Where the MESSAGE-INTEGRITY attribute starts, header included.
+    pub integrity: u64
+    /// The first few attributes that must be understood and are not.
+    pub unknown: [u16; 8]
+    pub unknown_len: u64
+}
+
+/// Whether a datagram is STUN and not DTLS, RTP or RTCP (RFC 7983).
+@inline
+pub fn is_stun(b: [u8]) -> bool {
+    b.len >= STUN_HEADER && b[0] < 4 && std.bytes.load_u32_be(b, 4) == STUN_COOKIE && b.len % 4 == 0
+        && std.bytes.load_u16_be(b, 2).to_u64() == b.len - STUN_HEADER
+}
+
+/// Our own ufrag, which comes first in the USERNAME of a request sent to us. Checks nothing else, so
+/// that a socket shared by many transports can cheaply find whose request this is.
+pub fn stun_username_local(b: [u8]) -> Option<[u8]> from { b } {
+    if !is_stun(b) { return .None }
+    let at = STUN_HEADER
+    while at < b.len {
+        // Lengths and offsets are multiples of four, so an attribute's header always fits.
+        let value = at + 4
+        let len = std.bytes.load_u16_be(b, at + 2).to_u64()
+        if len > b.len - value { return .None }
+        if std.bytes.load_u16_be(b, at) == STUN_USERNAME {
+            let colon = std.bytes.find_byte(b, value, value + len, 0x3a)
+            return if colon < value + len { .Some(b[value..colon]) } else { .None }
+        }
+        at = value + (len + 3) / 4 * 4
+    }
+    .None
+}
+
+/// Parses a message, or returns `.None` when it is not STUN or fails its own FINGERPRINT.
+pub fn stun_parse(b: [u8]) -> Option<Stun> {
+    if !is_stun(b) { return .None }
+    let kind = std.bytes.load_u16_be(b, 0)
+    let class: StunClass = match kind & 0x0110 { 0 => .Request, 0x0010 => .Indication, 0x0100 => .Success, _ => .Error }
+    let s = Stun {
+        class, method: (kind & 0x000f) | ((kind & 0x00e0) >> 1) | ((kind & 0x3e00) >> 2), malformed: false,
+        user: 0, user_len: 0, priority: .None, nomination: .None, use_candidate: false, controlling: false,
+        controlled: false, integrity: 0, unknown: [0; 8], unknown_len: 0,
+    }
+    let at = STUN_HEADER
+    while at < b.len {
+        let id = std.bytes.load_u16_be(b, at)
+        let len = std.bytes.load_u16_be(b, at + 2).to_u64()
+        let value = at + 4
+        if len > b.len - value {
+            s.malformed = true
+            return .Some(s)
+        }
+        let next = value + (len + 3) / 4 * 4
+        if id == STUN_FINGERPRINT {
+            if len != 4 || next != b.len {
+                s.malformed = true
+                return .Some(s)
+            }
+            if std.bytes.load_u32_be(b, value) != stun_fingerprint(b[..at]) { return .None }
+        } else if s.integrity == 0 {
+            // Nothing but FINGERPRINT counts after MESSAGE-INTEGRITY, because anyone can add it.
+            s.take(b, id, at, len)
+        }
+        at = next
+    }
+    .Some(s)
+}
+
+/// Notes one attribute. Of a repeated one, only the first counts.
+priv fn Stun.take(mut s: Stun, b: [u8], id: u16, at: u64, len: u64) {
+    let value = at + 4
+    let want: u64 = 0
+    match id {
+        STUN_USERNAME => {
+            if s.user == 0 {
+                s.user = value
+                s.user_len = len
+            }
+            return
+        },
+        STUN_INTEGRITY => {
+            want = 20
+            if len == want { s.integrity = at }
+        },
+        STUN_PRIORITY => {
+            want = 4
+            if len == want && s.priority is .None { s.priority = .Some(std.bytes.load_u32_be(b, value)) }
+        },
+        STUN_NOMINATION => {
+            want = 4
+            if len == want && s.nomination is .None { s.nomination = .Some(std.bytes.load_u32_be(b, value)) }
+        },
+        STUN_USE_CANDIDATE => s.use_candidate = true,
+        STUN_CONTROLLED => {
+            want = 8
+            s.controlled = true
+        },
+        STUN_CONTROLLING => {
+            want = 8
+            s.controlling = true
+        },
+        _ => {
+            if id < 0x8000 && !stun_is_ignored(id) && s.unknown_len < 8 {
+                s.unknown[s.unknown_len] = id
+                s.unknown_len += 1
+            }
+            return
+        },
+    }
+    if len != want { s.malformed = true }
+}
+
+priv fn stun_is_ignored(id: u16) -> bool {
+    for known in STUN_IGNORED {
+        if known == id { return true }
+    }
+    false
+}
+
+priv fn stun_fingerprint(b: [u8]) -> u32 { std.hash.crc32(b) ^ 0x5354_554e }
+
+/// Whether the message carries a MESSAGE-INTEGRITY made with this key.
+pub fn Stun.is_signed_by(s: Stun, b: [u8], mac: HmacSha1) -> bool {
+    if s.integrity == 0 { return false }
+    // The signed header counts up to the end of MESSAGE-INTEGRITY, whatever comes after it.
+    let len = (s.integrity + 24 - STUN_HEADER).to_u16()
+    let head: [u8; 4] = [b[0], b[1], (len >> 8).to_u8(), len.to_u8()]
+    let digest = mac.sign(head, b[4..s.integrity], "")
+    std.crypto.ct_eq(digest, b[s.integrity + 4..s.integrity + 24])
+}
+
+/// Puts a message's header in `out`, replacing what was there. `id` is the cookie and transaction.
+fn stun_begin(mut out: std.bytes.Bytes, kind: u16, id: [u8]) requires id.len == 16 {
+    out.clear()
+    out.push_u16_be(kind)
+    out.push_u16_be(0)
+    out.push_bytes(id)
+}
+
+/// Adds one attribute, padded.
+fn stun_put(mut out: std.bytes.Bytes, id: u16, value: [u8]) requires value.len < 0x1_0000 {
+    out.push_u16_be(id)
+    out.push_u16_be(value.len.to_u16())
+    out.push_bytes(value)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+/// Adds MESSAGE-INTEGRITY, which signs everything before it.
+fn stun_sign(mut out: std.bytes.Bytes, mac: HmacSha1) {
+    out.put_u16_be(2, (out.len() + 24 - STUN_HEADER).to_u16())
+    let digest = mac.sign(out.view_of(), "", "")
+    stun_put(mut out, STUN_INTEGRITY, digest)
+}
+
+/// Adds FINGERPRINT, which must come last.
+fn stun_end(mut out: std.bytes.Bytes) {
+    out.put_u16_be(2, (out.len() + 8 - STUN_HEADER).to_u16())
+    let crc = stun_fingerprint(out.view_of())
+    out.push_u16_be(STUN_FINGERPRINT)
+    out.push_u16_be(4)
+    out.push_u32_be(crc)
+}
+
+/// Writes a success response that tells the sender of `request` which address it came from.
+fn stun_success(request: [u8], from_: Addr, mac: HmacSha1, mut out: std.bytes.Bytes) requires is_stun(request) {
+    stun_begin(mut out, std.bytes.load_u16_be(request, 0) | 0x0100, request[4..STUN_HEADER])
+    // One reserved byte, the family, the port and the address, the last two XORed with the cookie
+    // and transaction.
+    let value: [u8; 20] = [0; 20]
+    value[1] = if from_.v6 != 0 { 2 } else { 1 }
+    let len: u64 = if from_.v6 != 0 { 20 } else { 8 }
+    std.bytes.store_u16_be_slice(mut value, 2, from_.port ^ 0x2112)
+    for i in 4..len { value[i] = from_.ip[i - 4] ^ request[i] }
+    stun_put(mut out, STUN_XOR_MAPPED, value[..len])
+    stun_sign(mut out, mac)
+    stun_end(mut out)
+}
+
+/// Writes an error response, up to where MESSAGE-INTEGRITY goes. `unknown` belongs to a 420.
+fn stun_error(request: [u8], code: u16, unknown: [u16], mut out: std.bytes.Bytes) requires is_stun(request) {
+    stun_begin(mut out, std.bytes.load_u16_be(request, 0) | 0x0110, request[4..STUN_HEADER])
+    let reason: view str = match code {
+        401 => "Unauthenticated",
+        420 => "Unknown Attribute",
+        487 => "Role Conflict",
+        _ => "Bad Request",
+    }
+    let value: [u8; 24] = [0; 24]
+    value[2] = (code / 100).to_u8()
+    value[3] = (code % 100).to_u8()
+    let _ = std.slice.copy_bytes(mut value[4..4 + reason.len()], reason)
+    stun_put(mut out, STUN_ERROR_CODE, value[..4 + reason.len()])
+    if unknown.len > 0 {
+        let ids: [u8; 16] = [0; 16]
+        let n = std.num.min(unknown.len, 8u64)
+        for i in 0..n { std.bytes.store_u16_be_slice(mut ids, 2 * i, unknown[i]) }
+        stun_put(mut out, STUN_UNKNOWN, ids[..2 * n])
+    }
+}

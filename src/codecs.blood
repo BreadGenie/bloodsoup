@@ -1,0 +1,614 @@
+/// What one RTP packet means to a video codec, worked out once when it arrives and stored beside it
+/// for every consumer: VP8 (RFC 7741), VP9 (RFC 9628), H.264 (RFC 6184), AV1 and its dependency
+/// descriptor (the AV1 RTP payload specification), and Opus DTX (RFC 6716).
+///
+/// The descriptor is a header extension that describes any codec, so where a stream has one it
+/// decides the layers.
+namespace soup
+
+@derive(Copy, Eq)
+pub enum MediaFormat { Opus, Vp8, Vp9, H264, Av1, Other }
+
+pub fn MediaFormat.of(mime: str) -> MediaFormat {
+    match std.text.ascii_lower_str(mime) {
+        "audio/opus" => .Opus
+        "video/vp8" => .Vp8
+        "video/vp9" => .Vp9
+        "video/h264" => .H264
+        "video/av1" => .Av1
+        _ => .Other
+    }
+}
+
+/// Whether bloodsoup can tell which packets of this format a receiver may start on.
+pub fn MediaFormat.has_key_frames(f: MediaFormat) -> bool { f != .Opus && f != .Other }
+
+/// A receiver may start here. Only on the first packet of a key frame, or on any packet of a
+/// format without key frames.
+pub const PKT_KEY: u16 = 1
+/// First and last packet of a frame. A picture has one frame per spatial layer.
+pub const PKT_FIRST: u16 = 2
+pub const PKT_LAST: u16 = 4
+/// The frame uses no earlier picture, though it may use lower spatial layers of its own.
+pub const PKT_FRESH: u16 = 8
+/// The frame uses a lower spatial layer of the same picture.
+pub const PKT_LOWER: u16 = 16
+/// No other frame uses this one.
+pub const PKT_DISCARD: u16 = 32
+/// Opus sent this only to say that nobody is talking.
+pub const PKT_DTX: u16 = 64
+pub const PKT_LONG_PID: u16 = 128
+/// Picture ids count every picture sent, so leaving one out means renumbering the rest (VP8).
+pub const PKT_DENSE: u16 = 256
+/// The packet has a dependency descriptor, and that descriptor carries the template structure.
+pub const PKT_DD: u16 = 512
+pub const PKT_STRUCTURE: u16 = 1024
+
+/// One packet as its codec sees it. 16 bytes, since the log keeps one per packet.
+@derive(Copy)
+pub struct PacketInfo {
+    pub flags: u16
+    /// VP8 or VP9 picture id, meaningful when `pid_at` is not 0.
+    pub pid: u16
+    /// Frame number from the dependency descriptor.
+    pub frame: u16
+    /// Bit position of the active decode targets in the stored descriptor, 0 when absent.
+    pub mask_at: u16
+    /// Spatial layer in the high half, temporal in the low.
+    layers: u8
+    /// Bit `n` is set when a receiver of spatial layer `n` needs this packet.
+    pub need: u8
+    /// `(from << 4) | to`: a receiver that has had every temporal layer up to `from` may take all up
+    /// to `to` from here on.
+    join: u8
+    /// `(templates generation << 4) | highest spatial layer the stream says it sends`.
+    tops: u8
+    pub tl0: u8
+    pub pid_at: u8
+    pub tl0_at: u8
+    /// Decode targets in the descriptor's mask, 0 when the templates are unknown.
+    pub targets: u8
+}
+
+const JOIN_NEVER: u8 = 0xf0
+
+pub fn PacketInfo.none() -> PacketInfo {
+    PacketInfo {
+        flags: 0, pid: 0, frame: 0, mask_at: 0, layers: 0, need: 0xff, join: JOIN_NEVER, tops: 0, tl0: 0, pid_at: 0, tl0_at: 0,
+        targets: 0,
+    }
+}
+
+@inline
+pub fn PacketInfo.has(d: PacketInfo, flag: u16) -> bool { d.flags & flag != 0 }
+@inline
+pub fn PacketInfo.spatial(d: PacketInfo) -> u8 { d.layers >> 4 }
+@inline
+pub fn PacketInfo.temporal(d: PacketInfo) -> u8 { d.layers & 15 }
+@inline
+pub fn PacketInfo.join_from(d: PacketInfo) -> u8 { d.join >> 4 }
+@inline
+pub fn PacketInfo.join_to(d: PacketInfo) -> u8 { d.join & 15 }
+@inline
+pub fn PacketInfo.top_spatial(d: PacketInfo) -> u8 { d.tops & 15 }
+@inline
+pub fn PacketInfo.generation(d: PacketInfo) -> u8 { d.tops >> 4 }
+
+@inline
+priv fn PacketInfo.set(mut d: PacketInfo, flag: u16, on: bool) {
+    if on { d.flags = d.flags | flag } else { d.flags = d.flags & ~flag }
+}
+
+const DD_TEMPLATES: u64 = 64
+/// The longest value a one-byte and a two-byte header extension can hold.
+const DD_ONE_BYTE: u64 = 16
+const DD_TWO_BYTE: u64 = 255
+
+/// A template dependency structure, reduced to what forwarding needs. It is only sent on key
+/// frames, and every descriptor after it is an index into it.
+pub struct Templates {
+    generation: u8
+    pub offset: u8
+    pub count: u8
+    targets: u8
+    chains: u8
+    layers: [u8; 64]
+    need: [u8; 64]
+    join: [u8; 64]
+    /// The furthest back, in frames, that a template refers to.
+    reach: [u8; 64]
+    discard: [bool; 64]
+    target_layers: [u8; 32]
+    /// The templates each decode target is made of.
+    members: [u64; 32]
+}
+
+priv fn Templates.new() -> Templates {
+    Templates {
+        generation: 0xff, offset: 0, count: 0, targets: 0, chains: 0, layers: [0; 64], need: [0; 64], join: [0; 64], reach: [0; 64],
+        discard: [false; 64], target_layers: [0; 32], members: [0; 32],
+    }
+}
+
+/// The decode targets a receiver can still decode when it gets only `temporal` and below, and what
+/// spatial layer `spatial` needs. `spatial` above 7 means every spatial layer. All ones when there
+/// is nothing to leave out.
+pub fn Templates.decodable(t: Templates, spatial: u8, temporal: u8) -> u32 {
+    let sent: u64 = 0
+    for i in 0..t.count.to_u64() {
+        if t.layers[i] & 15 <= temporal && (spatial > 7 || (t.need[i] >> spatial) & 1 == 1) { sent = sent | (1u64 << i) }
+    }
+    let mask: u32 = 0
+    for i in 0..t.targets.to_u64() {
+        if t.members[i] & ~sent == 0 { mask = mask | (1u32 << i.to_u32()) }
+    }
+    // Telling a receiver that nothing is decodable would stop it, so say nothing instead.
+    if mask == 0 || mask == std.u32.MAX >> (32 - t.targets.to_u32()) { std.u32.MAX } else { mask }
+}
+
+/// Which spatial layers need a frame that is part of the targets in `present`.
+priv fn Templates.needed_by(t: Templates, spatial: u8, present: u32) -> u8 {
+    let need: u8 = 0
+    let described: u8 = 0
+    for i in 0..t.targets.to_u64() {
+        let bit = 1u8 << (t.target_layers[i] >> 4)
+        described = described | bit
+        if (present >> i.to_u32()) & 1 == 1 { need = need | bit }
+    }
+    // Layers no target describes are assumed to build on everything below them.
+    need | ((0xffu8 << spatial) & ~described)
+}
+
+/// How far a receiver of `layers` may climb in time here, from the targets marked as switches.
+priv fn Templates.climb(t: Templates, layers: u8, switches: u32) -> u8 {
+    let blocked: u8 = 16
+    for i in 0..t.targets.to_u64() {
+        let x = t.target_layers[i]
+        if x >> 4 == layers >> 4 && x & 15 > layers & 15 && (switches >> i.to_u32()) & 1 == 0 && x & 15 < blocked { blocked = x & 15 }
+    }
+    let to: u8 = 0
+    for i in 0..t.targets.to_u64() {
+        let x = t.target_layers[i]
+        if x >> 4 == layers >> 4 && x & 15 > to && x & 15 < blocked { to = x & 15 }
+    }
+    if to > layers & 15 { ((layers & 15) << 4) | to } else { JOIN_NEVER }
+}
+
+/// Up to 32 bits of `b` from bit `at`. Bits past the end read as zero.
+@inline
+priv fn dd_bits(b: [u8], at: u64, n: u64) -> u32 {
+    let v: u64 = 0
+    let start = at / 8
+    for i in start..start + 5 { v = (v << 8) | (if i < b.len { b[i] } else { 0u8 }).to_u64() }
+    ((v >> (40 - at % 8 - n)) & ((1u64 << n) - 1)).to_u32()
+}
+
+/// Overwrites `n` bits of `b`, up to 32, from bit `at`.
+@inline
+priv fn dd_put_bits(mut b: [u8], at: u64, n: u64, v: u32) {
+    let shift = 40 - at % 8 - n
+    let mask = ((1u64 << n) - 1) << shift
+    let value = (v.to_u64() << shift) & mask
+    for i in 0..5u64 {
+        let k = at / 8 + i
+        if k < b.len { b[k] = (b[k] & ~(mask >> (32 - 8 * i)).to_u8()) | (value >> (32 - 8 * i)).to_u8() }
+    }
+}
+
+/// The specification's `ns(n)`: a number below `n` in as few bits as will do.
+priv fn dd_ns(b: [u8], mut at: u64, n: u32) -> u32 {
+    let w: u64 = 0
+    let x = n
+    while x != 0 {
+        x = x >> 1
+        w += 1
+    }
+    let m = (1u32 << w.to_u32()) - n
+    let v = dd_bits(b, at, w - 1)
+    at += w - 1
+    if v < m { return v }
+    let extra = dd_bits(b, at, 1)
+    at += 1
+    (v << 1) - m + extra
+}
+
+/// Reads a `template_dependency_structure()` from bit `at`, moving `at` past it. False when it is
+/// malformed or uses more than eight spatial or temporal layers.
+priv fn Templates.read(mut t: Templates, b: [u8], mut at: u64) -> bool {
+    t.offset = dd_bits(b, at, 6).to_u8()
+    let targets = dd_bits(b, at + 6, 5).to_u64() + 1
+    at += 11
+    t.targets = targets.to_u8()
+    t.count = 0
+    let layer: u8 = 0
+    while true {
+        if t.count.to_u64() == DD_TEMPLATES || layer >> 4 > 7 || layer & 15 > 7 { return false }
+        t.layers[t.count.to_u64()] = layer
+        t.count += 1
+        let next = dd_bits(b, at, 2)
+        at += 2
+        if next == 3 { break }
+        if next == 1 { layer += 1 }
+        if next == 2 { layer = (layer & 0xf0) + 16 }
+    }
+    let count = t.count.to_u64()
+    let present: [u32; 64] = [0; 64]
+    let switches: [u32; 64] = [0; 64]
+    for i in 0..targets {
+        t.target_layers[i] = 0
+        t.members[i] = 0
+    }
+    for i in 0..count {
+        let kept = false
+        for j in 0..targets {
+            let dti = dd_bits(b, at, 2)
+            at += 2
+            if dti == 0 { continue }
+            present[i] = present[i] | (1u32 << j.to_u32())
+            if dti == 2 { switches[i] = switches[i] | (1u32 << j.to_u32()) }
+            if dti != 1 { kept = true }
+            t.members[j] = t.members[j] | (1u64 << i)
+            // A target's layers are the highest among its frames.
+            let x = t.target_layers[j]
+            let spatial = std.num.max(x >> 4, t.layers[i] >> 4)
+            let temporal = std.num.max(x & 15, t.layers[i] & 15)
+            t.target_layers[j] = (spatial << 4) | temporal
+        }
+        t.discard[i] = !kept
+    }
+    for i in 0..count {
+        t.reach[i] = 0
+        while dd_bits(b, at, 1) == 1 {
+            t.reach[i] = std.num.max(t.reach[i], dd_bits(b, at + 1, 4).to_u8() + 1)
+            at += 5
+        }
+        at += 1
+    }
+    let chains = dd_ns(b, mut at, targets.to_u32() + 1)
+    t.chains = chains.to_u8()
+    if chains > 0 {
+        if chains > 1 {
+            for _ in 0..targets { let _ = dd_ns(b, mut at, chains) }
+        }
+        at += 4 * count * chains.to_u64()
+    }
+    let sizes = dd_bits(b, at, 1)
+    at += 1
+    if sizes == 1 { at += 32 * ((t.layers[count - 1] >> 4).to_u64() + 1) }
+    if at > 8 * b.len { return false }
+    for i in 0..count {
+        t.need[i] = t.needed_by(t.layers[i] >> 4, present[i])
+        t.join[i] = t.climb(t.layers[i], switches[i])
+    }
+    true
+}
+
+/// What describing a stream's packets has to remember between them.
+pub struct CodecState {
+    pub format: MediaFormat
+    started: bool
+    top: u64
+    ts: u32
+    /// Nothing is missing of the newest picture so far, and no key frame has begun in it.
+    whole: bool
+    /// Number of the first frame of the newest picture, by the dependency descriptor.
+    picture: u16
+    top_spatial: u8
+    generation: u8
+    /// The decode targets the sender last said it was producing.
+    active: u32
+    /// The newest structure and the one before it, which late packets still refer to. Empty until a
+    /// stream turns out to use descriptors.
+    templates: Vec<Templates>
+}
+
+pub fn CodecState.new(format: MediaFormat) -> CodecState {
+    CodecState {
+        format, started: false, top: 0, ts: 0, whole: true, picture: 0, top_spatial: 0, generation: 0, active: std.u32.MAX, templates: [],
+    }
+}
+
+/// The structure a packet of that generation was described with, while it is remembered.
+pub fn CodecState.find_templates(st: CodecState, generation: u8) -> Option<u64> {
+    let i = (generation & 1).to_u64()
+    if i < st.templates.len() && st.templates[i].generation == generation { .Some(i) } else { .None }
+}
+
+/// Describes one packet. `dd` is the value of its dependency descriptor, empty when it has none.
+///
+/// `stored` is replaced with the descriptor consumers should be sent, empty when `dd` is. It says which decode targets
+/// are active in every packet, so that a consumer who drops layers can say so by clearing bits in
+/// place. A receiver that was not told would wait for the frames it is not getting.
+pub fn describe(mut st: CodecState, seq: u64, ts: u32, marker: bool, payload: [u8], dd: [u8], mut stored: std.bytes.Bytes) -> PacketInfo {
+    stored.clear()
+    let in_order = !st.started || seq > st.top
+    let opens = in_order && (!st.started || ts != st.ts)
+    if in_order {
+        st.whole = (opens || st.whole) && (!st.started || seq == st.top + 1)
+        st.started = true
+        st.top = seq
+        st.ts = ts
+    }
+    let d = PacketInfo.none()
+    d.set(PKT_FIRST, opens)
+    d.set(PKT_LAST, marker)
+    if payload.len > 0 {
+        match st.format {
+            .Vp8 => codecs_vp8(mut d, payload)
+            .Vp9 => codecs_vp9(mut st, mut d, payload)
+            .H264 => codecs_h264(mut st, mut d, payload)
+            .Av1 => {
+                // Z continues a unit from the packet before; N opens a coded video sequence.
+                d.set(PKT_FIRST, opens && payload[0] & 0x80 == 0)
+                d.set(PKT_KEY | PKT_FRESH, payload[0] & 0x88 == 0x08)
+            }
+            .Opus => {
+                d.flags = PKT_KEY | PKT_FIRST | PKT_LAST | PKT_FRESH
+                // Two bytes hold a frame of at most one, which RFC 6716 makes "nothing to decode".
+                d.set(PKT_DTX, payload.len <= 2)
+            }
+            .Other => d.set(PKT_KEY | PKT_FRESH, true)
+        }
+    }
+    if dd.len > 0 {
+        stored.push_bytes(dd)
+        if dd.len >= 3 { codecs_dependency(mut st, mut d, dd, in_order, opens, mut stored) }
+    }
+    d.tops = (st.generation << 4) | st.top_spatial
+    d
+}
+
+priv fn codecs_vp8(mut d: PacketInfo, b: [u8]) {
+    let at: u64 = 1
+    let x = if b[0] & 0x80 != 0 && b.len > 1 { b[1] } else { 0u8 }
+    if b[0] & 0x80 != 0 { at = 2 }
+    let info = PacketInfo { flags: d.flags & PKT_LAST, ..d }
+    if x & 0x80 != 0 {
+        if at + 2 > b.len { return }
+        info.pid_at = at.to_u8()
+        info.set(PKT_DENSE, true)
+        if b[at] & 0x80 != 0 {
+            info.set(PKT_LONG_PID, true)
+            info.pid = std.bytes.load_u16_be(b, at) & 0x7fff
+            at += 2
+        } else {
+            info.pid = b[at].to_u16()
+            at += 1
+        }
+    }
+    if x & 0x40 != 0 {
+        if at >= b.len { return }
+        info.tl0 = b[at]
+        info.tl0_at = at.to_u8()
+        at += 1
+    }
+    if x & 0x30 != 0 {
+        if at >= b.len { return }
+        let temporal = b[at] >> 6
+        if x & 0x20 != 0 {
+            info.layers = temporal
+            // Y: this frame needs only the base layer, and nothing later reaches behind that.
+            if temporal > 0 && b[at] & 0x20 != 0 { info.join = temporal }
+        }
+        at += 1
+    }
+    // A descriptor with nothing after it is not a VP8 packet.
+    if at >= b.len { return }
+    let first = b[0] & 0x17 == 0x10
+    info.set(PKT_FIRST, first)
+    info.set(PKT_KEY | PKT_FRESH, first && b[at] & 1 == 0)
+    info.set(PKT_DISCARD, b[0] & 0x20 != 0)
+    d = info
+}
+
+priv fn codecs_vp9(mut st: CodecState, mut d: PacketInfo, b: [u8]) {
+    let head = b[0]
+    let at: u64 = 1
+    let info = PacketInfo { flags: 0, ..d }
+    let flexible = head & 0x90 == 0x90
+    if head & 0x80 != 0 {
+        if at + 2 > b.len { return }
+        info.pid_at = 1
+        if b[at] & 0x80 != 0 {
+            info.set(PKT_LONG_PID, true)
+            info.pid = std.bytes.load_u16_be(b, at) & 0x7fff
+            at += 2
+        } else {
+            info.pid = b[at].to_u16()
+            at += 1
+        }
+    }
+    let spatial: u8 = 0
+    if head & 0x20 != 0 {
+        if at + 2 > b.len { return }
+        let x = b[at]
+        spatial = (x >> 1) & 7
+        info.layers = (spatial << 4) | (x >> 5)
+        // U: later pictures of higher layers do not reach behind this one.
+        if x & 0x10 != 0 { info.join = ((x >> 5) << 4) | 7 }
+        info.set(PKT_LOWER, x & 1 != 0)
+        at += 1
+        if !flexible {
+            info.tl0 = b[at]
+            info.tl0_at = at.to_u8()
+            at += 1
+        }
+    }
+    if flexible && head & 0x40 != 0 {
+        // Up to three references, each saying whether another follows.
+        for i in 0..3 {
+            if at >= b.len { return }
+            let more = b[at] & 1 != 0
+            at += 1
+            if !more { break }
+            if i == 2 { return }
+        }
+    }
+    if at >= b.len { return }
+    let fresh = head & 0x40 == 0
+    info.set(PKT_FIRST, head & 0x08 != 0)
+    info.set(PKT_LAST, head & 0x04 != 0)
+    info.set(PKT_FRESH, fresh)
+    info.set(PKT_KEY, fresh && head & 0x08 != 0 && spatial == 0)
+    // Z: higher spatial layers do not use this frame.
+    info.need = if head & 1 != 0 { 1u8 << spatial } else { 0xffu8 << spatial }
+    if head & 0x02 != 0 { st.top_spatial = b[at] >> 5 }
+    if spatial > st.top_spatial { st.top_spatial = spatial }
+    d = info
+}
+
+const NAL_IDR: u8 = 5
+const NAL_SPS: u8 = 7
+const NAL_STAP_A: u8 = 24
+const NAL_FU_A: u8 = 28
+
+/// A key frame is entered at its parameter sets. If it has none that is at its first slice, but not
+/// after a loss: they may still come, and slices are no use without them.
+priv fn codecs_h264(mut st: CodecState, mut d: PacketInfo, b: [u8]) {
+    let kind = b[0] & 31
+    let key = kind == NAL_SPS || (kind == NAL_IDR && st.whole)
+    if kind == NAL_FU_A { key = st.whole && b.len > 1 && b[1] & 0x80 != 0 && b[1] & 31 == NAL_IDR }
+    if kind == NAL_STAP_A {
+        let at: u64 = 1
+        while !key && at + 2 < b.len {
+            let unit = b[at + 2] & 31
+            key = unit == NAL_SPS || (unit == NAL_IDR && st.whole)
+            at += 2 + std.bytes.load_u16_be(b, at).to_u64()
+        }
+    }
+    if key { st.whole = false }
+    d.set(PKT_KEY | PKT_FRESH, key)
+    d.set(PKT_DISCARD, b[0] & 0x60 == 0)
+}
+
+/// Fills in `d` from a dependency descriptor of at least three bytes. A descriptor that refers to
+/// a structure we never received changes nothing but the frame number.
+priv fn codecs_dependency(mut st: CodecState, mut d: PacketInfo, dd: [u8], in_order: bool, opens: bool, mut stored: std.bytes.Bytes) {
+    let id = dd[0] & 63
+    d.set(PKT_DD, true)
+    d.frame = std.bytes.load_u16_be(dd, 1)
+    if opens { st.picture = d.frame }
+    let flags = if dd.len > 3 { dd[3] >> 3 } else { 0u8 }
+    let at: u64 = if dd.len > 3 { 29 } else { 24 }
+    let brings = flags & 16 != 0
+    if brings {
+        d.set(PKT_STRUCTURE, true)
+        if st.templates.is_empty() {
+            st.templates.push(Templates.new())
+            st.templates.push(Templates.new())
+        }
+        let next = (st.generation + 1) & 15
+        let slot = (next & 1).to_u64()
+        // Until it is read whole it belongs to no generation.
+        st.templates[slot].generation = 0xff
+        if !st.templates[slot].read(dd, mut at) { return }
+        st.templates[slot].generation = next
+        st.generation = next
+        let all = std.u32.MAX >> (32 - st.templates[slot].targets.to_u32())
+        codecs_activate(mut st, slot, all)
+    }
+    let .Some(newest) = st.find_templates(st.generation) else { return }
+    let slot = newest
+    let index = ((id + 64 - st.templates[slot].offset) & 63).to_u64()
+    if index >= st.templates[slot].count.to_u64() {
+        // A late packet may still belong to the structure before.
+        slot = 1 - slot
+        if in_order || st.templates[slot].generation == 0xff { return }
+        index = ((id + 64 - st.templates[slot].offset) & 63).to_u64()
+        if index >= st.templates[slot].count.to_u64() { return }
+    }
+    let targets = st.templates[slot].targets.to_u64()
+    let mask_at = at
+    if flags & 8 != 0 {
+        if in_order && slot == newest { codecs_activate(mut st, slot, dd_bits(dd, at, targets)) }
+        at += targets
+    }
+    let layers = st.templates[slot].layers[index]
+    let need = st.templates[slot].need[index]
+    let join = st.templates[slot].join[index]
+    let discard = st.templates[slot].discard[index]
+    let reach = st.templates[slot].reach[index].to_u32()
+    if flags & 4 != 0 {
+        let present: u32 = 0
+        let switches: u32 = 0
+        discard = true
+        for i in 0..targets {
+            let dti = dd_bits(dd, at, 2)
+            at += 2
+            if dti != 0 { present = present | (1u32 << i.to_u32()) }
+            if dti == 2 { switches = switches | (1u32 << i.to_u32()) }
+            if dti > 1 { discard = false }
+        }
+        need = st.templates[slot].needed_by(layers >> 4, present)
+        join = st.templates[slot].climb(layers, switches)
+    }
+    if flags & 2 != 0 {
+        reach = 0
+        while true {
+            let size = 4 * dd_bits(dd, at, 2).to_u64()
+            at += 2
+            if size == 0 { break }
+            reach = std.num.max(reach, dd_bits(dd, at, size) + 1)
+            at += size
+        }
+    }
+    if flags & 1 != 0 { at += 8 * st.templates[slot].chains.to_u64() }
+    if at > 8 * dd.len { return }
+
+    let first = dd[0] & 0x80 != 0
+    let into = d.frame.wrapping_sub(st.picture).to_u32()
+    // Frames of one picture are numbered in a row, so a reference this short stays inside it.
+    let fresh = reach == 0 || (into < 8 && reach <= into)
+    d.layers = layers
+    d.need = need
+    d.join = join
+    d.set(PKT_KEY, d.has(PKT_KEY) || (brings && first))
+    d.set(PKT_FIRST, first)
+    d.set(PKT_LAST, dd[0] & 0x40 != 0)
+    d.set(PKT_FRESH, fresh)
+    d.set(PKT_LOWER, fresh && reach > 0)
+    d.set(PKT_DISCARD, discard)
+    // A late packet of the structure before must not be masked as if it were of this one.
+    if slot != newest { return }
+    d.targets = targets.to_u8()
+    if targets > 1 { codecs_state_targets(st.active, mut d, dd, flags, mask_at, at, mut stored) }
+}
+
+/// Notes which decode targets are being produced, and so the highest spatial layer to expect.
+priv fn codecs_activate(mut st: CodecState, slot: u64, active: u32) {
+    st.active = active
+    let top: u8 = 0
+    for i in 0..st.templates[slot].targets.to_u64() {
+        if (active >> i.to_u32()) & 1 == 1 { top = std.num.max(top, st.templates[slot].target_layers[i] >> 4) }
+    }
+    st.top_spatial = top
+}
+
+/// Rewrites the stored descriptor to carry its active targets, unless it already does or would no
+/// longer fit the form of extension it came in.
+priv fn codecs_state_targets(active: u32, mut d: PacketInfo, dd: [u8], flags: u8, mask_at: u64, end: u64, mut stored: std.bytes.Bytes) {
+    if flags & 8 != 0 {
+        d.mask_at = mask_at.to_u16()
+        return
+    }
+    let targets = d.targets.to_u64()
+    let start: u64 = if dd.len > 3 { mask_at } else { 29 }
+    let rest = if dd.len > 3 { end - mask_at } else { 0u64 }
+    let size = (start + targets + rest + 7) / 8
+    if size > (if dd.len <= DD_ONE_BYTE { DD_ONE_BYTE } else { DD_TWO_BYTE }) { return }
+    // What follows the mask moves along by its length; what precedes it stays.
+    stored.truncate(std.num.min(dd.len, (start + 7) / 8))
+    stored.resize(size, 0)
+    let out = stored.slice_mut(0, size)
+    dd_put_bits(mut out, 24, 5, (flags | 8).to_u32())
+    dd_put_bits(mut out, start, targets, active)
+    let done: u64 = 0
+    while done < rest {
+        let n = std.num.min(rest - done, 32)
+        dd_put_bits(mut out, start + targets + done, n, dd_bits(dd, mask_at + done, n))
+        done += n
+    }
+    let tail = 8 * size - (start + targets + rest)
+    dd_put_bits(mut out, start + targets + rest, tail, 0)
+    d.mask_at = start.to_u16()
+}

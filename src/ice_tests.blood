@@ -1,0 +1,378 @@
+namespace soup
+
+const ICE_PWD: str = "VOkJxbRl1RmTxUk/WvJxBt"
+const ICE_SECOND: u64 = 1_000_000
+
+priv fn ice_path_of(sock: u32, port: u16) -> Path {
+    let a = Addr.none()
+    a.ip[0] = 192
+    a.ip[2] = 2
+    a.ip[3] = 1
+    a.port = port
+    a.set = 1
+    Path { sock, remote: a }
+}
+
+/// What a peer puts in its connectivity checks.
+struct IceCheck {
+    ufrag: str = "evtj"
+    pwd: str = "VOkJxbRl1RmTxUk/WvJxBt"
+    priority: bool = true
+    use_candidate: bool = false
+    nomination: Option<u32> = .None
+    controlled: bool = false
+    unknown: bool = false
+}
+
+priv fn IceCheck.bytes(c: IceCheck) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    stun_begin(mut out, 0x0001, hex("2112a442b7e7a701bc34d686fa87dfae"))
+    stun_put(mut out, 0x0006, "${c.ufrag}:h6vY")
+    if c.priority { stun_put(mut out, 0x0024, hex("6e0001ff")) }
+    if c.use_candidate { stun_put(mut out, 0x0025, "") }
+    if c.nomination is .Some(n) {
+        let v = std.bytes.Bytes.new()
+        v.push_u32_be(n)
+        stun_put(mut out, 0xc001, v)
+    }
+    stun_put(mut out, if c.controlled { 0x8029 } else { 0x802a }, hex("932ff9b151263b36"))
+    if c.unknown { stun_put(mut out, 0x7777, "?") }
+    stun_sign(mut out, HmacSha1.new(c.pwd))
+    stun_end(mut out)
+    out
+}
+
+priv fn ice_agent(consent: u8) -> Ice { Ice.new("evtj", ICE_PWD.clone(), consent) }
+
+/// The error code of a reply, 0 for a success and 1 for no reply. Checks that the reply is sound.
+priv fn ice_code_of(reply: [u8], pwd: str) -> u16 {
+    if reply.len == 0 { return 1 }
+    let .Some(s) = stun_parse(reply) else { return 2 }
+    if s.malformed || s.method != 1 || reply[4..20] != hex("2112a442b7e7a701bc34d686fa87dfae")[..] { return 3 }
+    if s.class == .Success { return if s.is_signed_by(reply, HmacSha1.new(pwd)) { 0 } else { 4 } }
+    let code = reply[26].to_u16() * 100 + reply[27].to_u16()
+    // Only a sender that proved who it is gets a signed error.
+    let signed = s.is_signed_by(reply, HmacSha1.new(pwd))
+    if s.class != .Error || code == 401 && s.integrity != 0 || (code == 420 || code == 487) && !signed { return 5 }
+    code
+}
+
+test "a request matches RFC 5769" {
+    let b = hex("000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf")
+    assert is_stun(b)
+    assert stun_username_local(b) is .Some(u) && u == b"evtj"[..]
+    let .Some(s) = stun_parse(b) else { assert false; return }
+    assert s.class == .Request && s.method == 1 && !s.malformed
+    assert b[s.user..s.user + s.user_len] == b"evtj:h6vY"[..]
+    assert s.priority is .Some(0x6e0001ff)
+    assert s.controlled && !s.controlling && !s.use_candidate
+    assert s.nomination is .None && s.unknown_len == 0
+    assert s.is_signed_by(b, HmacSha1.new(ICE_PWD))
+    assert !s.is_signed_by(b, HmacSha1.new("VOkJxbRl1RmTxUk/WvJxBu"))
+}
+
+test "responses match RFC 5769" {
+    // The samples also carry SOFTWARE, so compare the mapped addresses and sign the rest ourselves.
+    let request = IceCheck {}.bytes()
+    let mac = HmacSha1.new(ICE_PWD)
+    let out = std.bytes.Bytes.new()
+    stun_success(request, ice_path_of(0, 32853).remote, mac, mut out)
+    assert out.view_range(20, 32) == hex("002000080001a147e112a643")[..]
+    assert ice_code_of(out, ICE_PWD) == 0
+
+    let v6 = Addr { ip: [0; 16], port: 32853, v6: 1, set: 1 }
+    let ip = hex("20010db8123456780011223344556677")
+    for i in 0..16u64 { v6.ip[i] = ip[i] }
+    stun_success(request, v6, mac, mut out)
+    assert out.view_range(20, 44) == hex("002000140002a1470113a9faa5d3f179bc25f4b5bed2b9d9")[..]
+    assert ice_code_of(out, ICE_PWD) == 0
+
+    let sample = hex("0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96")
+    assert ice_code_of(sample, ICE_PWD) == 0
+}
+
+test "keys longer than a block are hashed first" {
+    // RFC 2202, test case 6.
+    let mac = HmacSha1.new(Vec.filled(80, 0xaau8))
+    assert mac.sign("Test Using Larger Than Block-Size Key", " - Hash Key ", "First")[..] == hex("aa4ae5e15272d00e95705637ce8a3b55ed402112")[..]
+}
+
+test "datagrams that are not stun are told apart" {
+    let b = IceCheck {}.bytes()
+    assert is_stun(b)
+    for n in 0..b.len() { assert !is_stun(b.view_range(0, n)) }
+    b.set(0, 0x16)
+    assert !is_stun(b)
+    b.set(0, 0)
+    b.set(4, 0)
+    assert !is_stun(b)
+    assert stun_username_local(b) is .None
+}
+
+test "a check connects and a nomination completes" {
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    let (a, b) = (ice_path_of(1, 1000), ice_path_of(1, 1001))
+    assert ice.state == .New && !ice.knows(a) && ice.deadline() == std.u64.MAX
+
+    let c = ice.receive(IceCheck {}.bytes(), a, ICE_SECOND, mut out)
+    assert ice_code_of(out, ICE_PWD) == 0
+    assert c.state && c.selected && c.added
+    assert ice.state == .Connected && ice.knows(a) && !ice.knows(b)
+
+    c = ice.receive(IceCheck {}.bytes(), b, ICE_SECOND, mut out)
+    assert !c.state && !c.selected && c.added
+    assert ice.knows(b) && ice.selected is .Some(s) && s.same(a)
+
+    c = ice.receive(IceCheck { use_candidate: true }.bytes(), b, ICE_SECOND, mut out)
+    assert ice_code_of(out, ICE_PWD) == 0
+    assert c.state && c.selected && !c.added
+    assert ice.state == .Completed && ice.selected is .Some(s) && s.same(b)
+
+    c = ice.receive(IceCheck { use_candidate: true }.bytes(), b, ICE_SECOND, mut out)
+    assert !c.state && !c.selected && !c.added
+}
+
+test "only a higher nomination moves the selection" {
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    let (a, b) = (ice_path_of(1, 1000), ice_path_of(2, 1000))
+    let c = ice.receive(IceCheck { nomination: .Some(5) }.bytes(), a, 0, mut out)
+    assert c.state && ice.state == .Completed
+    for late in 4..6u32 {
+        c = ice.receive(IceCheck { nomination: .Some(late), use_candidate: true }.bytes(), b, 0, mut out)
+        assert !c.selected && ice.selected is .Some(s) && s.same(a)
+    }
+    c = ice.receive(IceCheck { nomination: .Some(6) }.bytes(), b, 0, mut out)
+    assert c.selected && !c.state && ice.selected is .Some(s) && s.same(b)
+    // Peers without renomination just move USE-CANDIDATE.
+    c = ice.receive(IceCheck { use_candidate: true }.bytes(), a, 0, mut out)
+    assert c.selected && ice.selected is .Some(s) && s.same(a)
+}
+
+test "requests are refused for the right reasons" {
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    let p = ice_path_of(1, 1000)
+    let cases: Vec<(IceCheck, u16)> = [
+        (IceCheck { ufrag: "nope" }, 401),
+        (IceCheck { ufrag: "evt" }, 401),
+        (IceCheck { ufrag: "evtjj" }, 401),
+        (IceCheck { pwd: "nope" }, 401),
+        (IceCheck { priority: false }, 400),
+        (IceCheck { controlled: true }, 487),
+        (IceCheck { unknown: true }, 420),
+    ]
+    for case in cases {
+        let c = ice.receive(case.0.bytes(), p, 0, mut out)
+        assert ice_code_of(out, ICE_PWD) == case.1
+        assert !c.state && !c.selected && !c.added
+        assert ice.state == .New && !ice.knows(p)
+    }
+    // A 420 says which attribute it was.
+    assert out.view_range(48, 56) == hex("000a000277770000")[..]
+
+    // Without credentials, or with an attribute that runs past the end.
+    let bare = std.bytes.Bytes.new()
+    stun_begin(mut bare, 0x0001, hex("2112a442b7e7a701bc34d686fa87dfae"))
+    stun_end(mut bare)
+    let _ = ice.receive(bare, p, 0, mut out)
+    assert ice_code_of(out, ICE_PWD) == 400
+    let overrun = IceCheck {}.bytes()
+    overrun.put_u16_be(22, 500)
+    let _ = ice.receive(overrun, p, 0, mut out)
+    assert ice_code_of(out, ICE_PWD) == 400
+}
+
+test "messages that are not requests get no reply" {
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    let kinds: [u16; 3] = [0x0011, 0x0101, 0x0111]
+    for kind in kinds {
+        let b = std.bytes.Bytes.new()
+        stun_begin(mut b, kind, hex("2112a442b7e7a701bc34d686fa87dfae"))
+        stun_end(mut b)
+        let _ = ice.receive(b, ice_path_of(1, 1), 0, mut out)
+        assert out.len() == 0
+    }
+    // Nor does one whose fingerprint is wrong.
+    let b = IceCheck {}.bytes()
+    b.set(b.len() - 1, b.byte(b.len() - 1) ^ 1)
+    let _ = ice.receive(b, ice_path_of(1, 1), 0, mut out)
+    assert out.len() == 0 && ice.state == .New
+}
+
+test "attributes after the signature are ignored" {
+    let b = std.bytes.Bytes.new()
+    stun_begin(mut b, 0x0001, hex("2112a442b7e7a701bc34d686fa87dfae"))
+    stun_put(mut b, 0x0006, "evtj:h6vY")
+    stun_put(mut b, 0x0024, hex("6e0001ff"))
+    stun_sign(mut b, HmacSha1.new(ICE_PWD))
+    stun_put(mut b, 0x0025, "")
+    stun_put(mut b, 0x7777, "")
+    stun_end(mut b)
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    let _ = ice.receive(b, ice_path_of(1, 1), 0, mut out)
+    assert ice_code_of(out, ICE_PWD) == 0
+    assert ice.state == .Connected
+}
+
+test "silence ends consent" {
+    let ice = ice_agent(5)
+    let out = std.bytes.Bytes.new()
+    let p = ice_path_of(1, 1000)
+    let _ = ice.receive(IceCheck { use_candidate: true }.bytes(), p, 1 * ICE_SECOND, mut out)
+    assert ice.deadline() == 6 * ICE_SECOND
+    // Only a request with the right password counts.
+    let _ = ice.receive(IceCheck { pwd: "nope" }.bytes(), p, 3 * ICE_SECOND, mut out)
+    assert ice.deadline() == 6 * ICE_SECOND
+    let _ = ice.receive(IceCheck {}.bytes(), p, 4 * ICE_SECOND, mut out)
+    assert !ice.tick(6 * ICE_SECOND).state && ice.state == .Completed
+    let c = ice.tick(9 * ICE_SECOND)
+    assert c.state && c.selected && ice.state == .Disconnected
+    assert ice.selected is .None && !ice.knows(p) && ice.dropped.len() == 1
+    assert ice.deadline() == std.u64.MAX && !ice.tick(100 * ICE_SECOND).state
+
+    c = ice.receive(IceCheck {}.bytes(), p, 200 * ICE_SECOND, mut out)
+    assert c.state && c.selected && c.added && ice.state == .Connected && ice.dropped.len() == 0
+
+    let forever = ice_agent(0)
+    let _ = forever.receive(IceCheck {}.bytes(), p, 0, mut out)
+    assert forever.deadline() == std.u64.MAX && !forever.tick(1 << 62).state
+}
+
+test "closing the last connection disconnects" {
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    let _ = ice.receive(IceCheck {}.bytes(), ice_path_of(1, 1), 1, mut out)
+    let _ = ice.receive(IceCheck {}.bytes(), ice_path_of(2, 2), 3, mut out)
+    let _ = ice.receive(IceCheck {}.bytes(), ice_path_of(3, 3), 2, mut out)
+    let c = ice.remove(3)
+    assert !c.state && !c.selected && ice.dropped.len() == 1 && !ice.knows(ice_path_of(3, 3))
+    let _ = ice.receive(IceCheck {}.bytes(), ice_path_of(3, 3), 2, mut out)
+    c = ice.remove(1)
+    assert c.selected && !c.state && ice.selected is .Some(s) && s.sock == 2
+    c = ice.remove(2)
+    assert c.selected && !c.state && ice.selected is .Some(s) && s.sock == 3
+    c = ice.remove(3)
+    assert c.selected && c.state && ice.state == .Disconnected && ice.selected is .None
+    c = ice.remove(3)
+    assert !c.selected && !c.state
+}
+
+test "the longest silent path makes room and the selected one stays" {
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    for n in 0..8u16 { let _ = ice.receive(IceCheck {}.bytes(), ice_path_of(1, n), n.to_u64(), mut out) }
+    let _ = ice.receive(IceCheck {}.bytes(), ice_path_of(1, 1), 8, mut out)
+    assert ice.dropped.len() == 0
+    let c = ice.receive(IceCheck {}.bytes(), ice_path_of(1, 100), 9, mut out)
+    assert c.added && ice.dropped.len() == 1 && ice.dropped[0].remote.port == 2
+    assert ice.knows(ice_path_of(1, 0)) && ice.knows(ice_path_of(1, 1)) && !ice.knows(ice_path_of(1, 2)) && ice.knows(ice_path_of(1, 100))
+    for n in 200..300u16 { let _ = ice.receive(IceCheck {}.bytes(), ice_path_of(1, n), n.to_u64(), mut out) }
+    assert ice.knows(ice_path_of(1, 0)) && ice.selected is .Some(s) && s.remote.port == 0
+}
+
+test "a restart accepts the old credentials until the new ones are used" {
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    let p = ice_path_of(1, 1)
+    let _ = ice.receive(IceCheck { nomination: .Some(9) }.bytes(), p, 0, mut out)
+    ice.restart("second", "secondpassword12345678")
+    assert ice.ufrag == "second" && ice.state == .Completed
+    let _ = ice.receive(IceCheck {}.bytes(), p, 0, mut out)
+    assert ice_code_of(out, ICE_PWD) == 0
+
+    // Nobody used the second, so the first survives a third.
+    ice.restart("third", "thirdpassword123456789")
+    assert ice.dropped_ufrag == "second"
+    let _ = ice.receive(IceCheck { ufrag: "second", pwd: "secondpassword12345678" }.bytes(), p, 0, mut out)
+    assert ice_code_of(out, ICE_PWD) == 401
+    let _ = ice.receive(IceCheck {}.bytes(), p, 0, mut out)
+    assert ice_code_of(out, ICE_PWD) == 0 && ice.dropped_ufrag == ""
+
+    // Nominations count from the start again.
+    let third = IceCheck { ufrag: "third", pwd: "thirdpassword123456789", nomination: .Some(1) }
+    let c = ice.receive(third.bytes(), ice_path_of(2, 2), 0, mut out)
+    assert ice_code_of(out, "thirdpassword123456789") == 0
+    assert c.selected && !c.state && ice.dropped_ufrag == "evtj"
+    let _ = ice.receive(IceCheck {}.bytes(), p, 0, mut out)
+    assert ice_code_of(out, ICE_PWD) == 401
+}
+
+test "candidates are ranked in their order, preferred ones first" {
+    for k in 0..6u64 { assert ice_candidate_priority(k, false) > ice_candidate_priority(k + 1, false) }
+    assert ice_candidate_priority(0, true) > ice_candidate_priority(1, true)
+    assert ice_candidate_priority(9, true) > ice_candidate_priority(0, false)
+    assert ice_candidate_priority(std.u64.MAX, false) > 0
+    assert ice_candidate_priority(0, true) < 1 << 31
+}
+
+test "tcp frames wait until they are whole" {
+    let b = Vec.zeroed_u8(2 + 0xffff)
+    assert tcp_frame("") is .None && tcp_frame(b[..1]) is .None
+    assert tcp_frame(b[..2]) is .Some(0)
+    b[1] = 5
+    assert tcp_frame(b[..6]) is .None
+    assert tcp_frame(b[..7]) is .Some(5)
+    assert tcp_frame(b[..100]) is .Some(5)
+    b[0] = 0xff
+    b[1] = 0xff
+    assert tcp_frame(b[..65536]) is .None
+    assert tcp_frame(b) is .Some(65535)
+}
+
+test "random attributes neither trap nor connect" {
+    let rng = std.rand.seeded(41)
+    let ice = ice_agent(30)
+    let out = std.bytes.Bytes.new()
+    let noise: Vec<u8> = Vec.zeroed_u8(256)
+    for _ in 0..20000 {
+        // Small numbers make plausible kinds and lengths. Most have a valid header, to get past it.
+        let n = rng.below(257)
+        for i in 0..n { noise[i] = if rng.below(3) == 0 { rng.next().to_u8() } else { rng.below(41).to_u8() } }
+        if rng.below(8) != 0 && n >= 20 {
+            n = n / 4 * 4
+            let head = hex("000100002112a442")
+            let _ = std.slice.copy_bytes(mut noise[..8], head)
+            noise[3] = (n - 20).to_u8()
+            if rng.below(4) == 0 { noise[1] = rng.next().to_u8() }
+        }
+        let _ = stun_username_local(noise[..n])
+        let _ = tcp_frame(noise[..n])
+        let c = ice.receive(noise[..n], ice_path_of(1, 1), 0, mut out)
+        assert !c.state && !c.added && ice.state == .New
+        assert out.len() <= 80
+        assert out.is_empty() || stun_parse(out) is .Some(_)
+    }
+}
+
+test "damaged requests neither trap nor connect" {
+    let rng = std.rand.seeded(43)
+    let ice = ice_agent(30)
+    let good = IceCheck { use_candidate: true, nomination: .Some(1) }.bytes()
+    let signed = good.len() - 8
+    let out = std.bytes.Bytes.new()
+    for round in 0..10000u64 {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(good.view_range(0, signed))
+        for _ in 0..1 + rng.below(3) {
+            let at = rng.below(signed)
+            b.set(at, b.byte(at) ^ (1u8 << rng.below(8).to_u8()))
+        }
+        // A good fingerprint takes it as far as the signature.
+        if round % 4 != 0 { stun_end(mut b) } else { b.push_bytes(good.view_range(signed, signed + 8)) }
+        if round % 7 == 0 { b.truncate(rng.below(b.len())) }
+        // Two flips may cancel out, and finishing the message mends its length.
+        if b.view_of() == good.view_of() { continue }
+        let _ = stun_username_local(b)
+        let c = ice.receive(b, ice_path_of(1, 1), 0, mut out)
+        assert !c.state && !c.added && ice.state == .New
+        // The reply repeats the method and transaction, so 3 means those were hit.
+        let code = ice_code_of(out, ICE_PWD)
+        assert code == 1 || code == 400 || code == 401 || code == 3
+    }
+    let _ = ice.receive(good, ice_path_of(1, 1), 0, mut out)
+    assert ice.state == .Completed
+}

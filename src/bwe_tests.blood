@@ -1,0 +1,858 @@
+namespace soup
+
+/// Something that stands still for `long` out of every `every` microseconds.
+@derive(Copy)
+struct SimPause {
+    every: u64 = 0
+    long: u64 = 0
+}
+
+priv fn SimPause.is_on(p: SimPause, now: u64) -> bool { p.every > 0 && now % p.every < p.long }
+
+/// A bottleneck: a queue that drops its tail when full, in front of a link of `bps`.
+struct SimLink {
+    bps: u64
+    /// Bytes the queue holds.
+    room: u64
+    /// When the last queued packet will have left.
+    free_at: u64
+    /// When nothing gets through. Only for a link with plenty of room.
+    pause: SimPause = SimPause {}
+}
+
+/// When a packet entering now comes out, or `.None` if the queue is full.
+priv fn SimLink.push(mut l: SimLink, size: u64, now: u64) -> Option<u64> {
+    if l.free_at < now { l.free_at = now }
+    if l.pause.is_on(l.free_at) { l.free_at += l.pause.long - l.free_at % l.pause.every }
+    if (l.free_at - now) * l.bps / 8_000_000 + size > l.room { return .None }
+    l.free_at += size * 8_000_000 / l.bps
+    .Some(l.free_at)
+}
+
+/// When something due to leave the queue at `at` does so if the link changes to `bps`.
+priv fn SimLink.later(l: SimLink, at: u64, bps: u64, now: u64) -> u64 { if at > now { now + (at - now) * l.bps / bps } else { at } }
+
+priv fn SimLink.set_bps(mut l: SimLink, bps: u64, now: u64) {
+    l.free_at = l.later(l.free_at, bps, now)
+    l.bps = bps
+}
+
+/// One subscriber: our estimator, a video source that follows it, and a browser's feedback.
+struct SimFlow {
+    bwe: Bwe
+    browser: Arrivals
+    seq: u16
+    /// The most the application has to send. It sends the highest of `steps` that fits, or
+    /// exactly the estimate when there are none.
+    app: u64
+    steps: Vec<u64>
+    /// What it sends whatever the estimate says, as a consumer without layers does.
+    fixed: u64 = 0
+    owed: u64
+    /// Packets on their way to the browser and feedback on its way back.
+    media: std.VecDeque<(u64, u16)>
+    reports: std.VecDeque<(u64, Vec<u8>)>
+    media_us: u64
+    report_us: u64
+    loss: u64
+    report_loss: u64
+    jitter: u64
+    last_in: u64
+    /// When the browser does not get to read, and when our own process does not get to run.
+    asleep: SimPause
+    stuck: SimPause
+    /// Packets that others overtook when the browser woke.
+    overtaken: Vec<u16>
+    sent: u64
+    delivered: u64
+    padding: u64
+    /// Integral of the estimate, sampled every millisecond.
+    area: u64
+    samples: u64
+    lowest: u64
+}
+
+priv fn sim_flow(initial: u64, app: u64) -> SimFlow {
+    SimFlow {
+        bwe: Bwe.new(initial), browser: Arrivals.new(), seq: 65_000, app, steps: [], owed: 0,
+        media: std.VecDeque.new(), reports: std.VecDeque.new(), media_us: 20_000, report_us: 20_000, loss: 0,
+        report_loss: 0, jitter: 0, last_in: 0, asleep: SimPause {}, stuck: SimPause {}, overtaken: [], sent: 0, delivered: 0, padding: 0, area: 0, samples: 0, lowest: std.u64.MAX,
+    }
+}
+
+priv fn SimFlow.send(mut f: SimFlow, size: u64, now: u64, mut l: SimLink, mut r: std.rand.Rng) {
+    f.bwe.sent(f.seq, size, now)
+    f.sent += size
+    if l.push(size, now) is .Some(out) {
+        if r.below(1000) >= f.loss {
+            f.last_in = std.num.max(f.last_in, out + f.media_us + (if f.jitter > 0 { r.below(f.jitter) } else { 0 }))
+            f.media.push_back((f.last_in, f.seq))
+            f.delivered += size
+        }
+    }
+    f.seq = f.seq.wrapping_add(1)
+}
+
+/// Changes the link, and with it when the packets in its queue come out.
+priv fn SimFlow.change(mut f: SimFlow, mut l: SimLink, bps: u64, now: u64) {
+    for _ in 0..f.media.len() {
+        let p = f.media.pop_front() ?? (0, 0)
+        f.last_in = l.later(p.0 - f.media_us, bps, now) + f.media_us
+        f.media.push_back((f.last_in, p.1))
+    }
+    l.set_bps(bps, now)
+}
+
+/// What the application sends for the present estimate.
+priv fn SimFlow.target(f: SimFlow) -> u64 {
+    if f.fixed > 0 { return f.fixed }
+    let rate = std.num.min(f.bwe.bitrate(), f.app)
+    if f.steps.is_empty() { return rate }
+    let best: u64 = 0
+    for s in f.steps { if s <= rate { best = s } }
+    best
+}
+
+/// One millisecond. Frames come 30 times a second and vary in size by half either way. They
+/// arrive from the publisher at 2.5 times the bitrate, so they leave as bursts 4 ms apart.
+priv fn SimFlow.step(mut f: SimFlow, now: u64, mut l: SimLink, mut r: std.rand.Rng) {
+    let ms = now / 1000
+    if ms % 33 == 0 { f.owed += f.target() * (500 + r.below(1001)) / 1000 * 33 / 8000 }
+    if !f.stuck.is_on(now) {
+        // What came in meanwhile is dealt with at once, the feedback before or after the media.
+        let woke = f.stuck.is_on(now - 1000)
+        if ms % 2 == 0 { f.hear(now) }
+        if f.owed >= 300 && (woke || ms % 33 % 4 == 0) {
+            let left = if woke { f.owed } else { std.num.min(f.owed, std.num.max(f.target() / 8 * 10 / 1000, 1200)) }
+            while left >= 300 {
+                let size = std.num.min(left, 1200)
+                f.send(size, now, mut l, mut r)
+                left -= size
+                f.owed -= size
+            }
+        }
+        f.hear(now)
+        if now >= f.bwe.due {
+            let n = f.bwe.tick(now)
+            while n > 0 {
+                f.send(1200, now, mut l, mut r)
+                f.padding += 1200
+                n = n.saturating_sub(1200)
+            }
+        }
+    }
+    if !f.asleep.is_on(now) { f.receive(now, mut r) }
+    f.area += f.bwe.bitrate() / 1000
+    f.samples += 1
+    f.lowest = std.num.min(f.lowest, f.bwe.bitrate())
+}
+
+/// Our side of the feedback.
+priv fn SimFlow.hear(mut f: SimFlow, now: u64) {
+    while f.reports.front() is .Some(p) && p.0 <= now {
+        let _ = f.bwe.feedback(p.1, now)
+        let _ = f.reports.pop_front()
+    }
+}
+
+/// The browser. One that slept stamps everything it finds with the time it reads it, some twenty
+/// packets a millisecond, and it reports what it had before that. Chromium was seen to take in the
+/// oldest 17 so late that its next feedback called them missing, and the one after had them.
+priv fn SimFlow.receive(mut f: SimFlow, now: u64, mut r: std.rand.Rng) {
+    let woke = f.asleep.is_on(now - 1000)
+    if woke {
+        f.report(now, mut r)
+        while f.overtaken.len() < 17 && f.media.front() is .Some(p) && p.0 <= now {
+            f.overtaken.push(p.1)
+            let _ = f.media.pop_front()
+        }
+    }
+    let reads: u64 = 0
+    while f.media.front() is .Some(p) && p.0 <= now && reads < 20 {
+        let at = if f.asleep.every > 0 { now } else { p.0 }
+        let seq = p.1
+        let _ = f.media.pop_front()
+        f.browser.record(seq, at + 7_000_000_000)
+        reads += 1
+    }
+    let count = f.reports.len()
+    f.report(now, mut r)
+    if f.reports.len() > count || f.browser.due == std.u64.MAX {
+        for seq in f.overtaken { f.browser.record(seq, now + 7_000_000_000) }
+        f.overtaken.clear()
+    }
+}
+
+priv fn SimFlow.report(mut f: SimFlow, now: u64, mut r: std.rand.Rng) {
+    while f.browser.due <= now + 7_000_000_000 {
+        let out = std.bytes.Bytes.new()
+        f.browser.put_twcc(mut out, 1, 2)
+        if r.below(1000) >= f.report_loss { f.reports.push_back((now + f.report_us, out.into_vec())) }
+    }
+}
+
+priv fn SimFlow.clear_stats(mut f: SimFlow) {
+    f.sent = 0
+    f.delivered = 0
+    f.padding = 0
+    f.area = 0
+    f.samples = 0
+    f.lowest = std.u64.MAX
+}
+
+/// The mean estimate since `clear_stats`.
+priv fn SimFlow.mean(f: SimFlow) -> u64 { f.area * 1000 / std.num.max(f.samples, 1) }
+
+/// Queueing delay, sampled every millisecond.
+struct SimDelay {
+    /// How often each delay was seen, in milliseconds.
+    seen: Vec<u32>
+    total: u64
+}
+
+priv fn SimDelay.new() -> SimDelay { SimDelay { seen: Vec.filled(2000, 0u32), total: 0 } }
+
+priv fn SimDelay.add(mut d: SimDelay, l: SimLink, now: u64) {
+    let ms = if l.free_at > now { std.num.min((l.free_at - now) / 1000, 1999) } else { 0 }
+    d.seen[ms] += 1
+    d.total += 1
+}
+
+priv fn SimDelay.at(d: SimDelay, percent: u64) -> u64 {
+    let left = d.total * percent / 100
+    for i in 0..d.seen.len() {
+        let n = d.seen[i].to_u64()
+        if left < n { return i }
+        left -= n
+    }
+    1999
+}
+
+/// A browser that publishes at the bitrate our REMB allows, up to `app`.
+struct SimUpload {
+    inflow: Inflow
+    rate: u64
+    app: u64
+    owed: u64
+    media: std.VecDeque<(u64, u64, u64)>
+    orders: std.VecDeque<(u64, u64)>
+    loss: u64
+    /// When our own process does not get to run.
+    stuck: SimPause
+    area: u64
+    samples: u64
+}
+
+priv fn sim_upload(app: u64) -> SimUpload {
+    SimUpload { inflow: Inflow.new(), rate: 300_000, app, owed: 0, media: std.VecDeque.new(), orders: std.VecDeque.new(), loss: 0, stuck: SimPause {}, area: 0, samples: 0 }
+}
+
+priv fn SimUpload.change(mut u: SimUpload, mut l: SimLink, bps: u64, now: u64) {
+    for _ in 0..u.media.len() {
+        let p = u.media.pop_front() ?? (0, 0, 0)
+        u.media.push_back((l.later(p.0 - 20_000, bps, now) + 20_000, p.1, p.2))
+    }
+    l.set_bps(bps, now)
+}
+
+/// One millisecond. Browsers pace at 2.5 times the bitrate, in bursts 5 ms apart.
+priv fn SimUpload.step(mut u: SimUpload, now: u64, mut l: SimLink, mut r: std.rand.Rng) {
+    let ms = now / 1000
+    let rate = std.num.min(u.rate, u.app)
+    if ms % 33 == 0 { u.owed += rate * (500 + r.below(1001)) / 1000 * 33 / 8000 }
+    if ms % 5 == 0 {
+        let left = std.num.min(u.owed, std.num.max(rate / 8 * 12 / 1000, 1200))
+        while left >= 300 {
+            let size = std.num.min(left, 1200)
+            // The browser's clock has nothing to do with ours.
+            let stamp: [u8; 3] = [0; 3]
+            put_abs_send_time(mut stamp, now + 41_000_000)
+            if l.push(size, now) is .Some(out) && r.below(1000) >= u.loss { u.media.push_back((out + 20_000, abs_send_time_us(stamp) ?? 0, size)) }
+            left -= size
+            u.owed -= size
+        }
+    }
+    let runs = !u.stuck.is_on(now)
+    while runs && u.media.front() is .Some(p) && p.0 <= now {
+        u.inflow.record(p.1, p.2, if u.stuck.every > 0 { now } else { p.0 })
+        let _ = u.media.pop_front()
+    }
+    if runs && now >= u.inflow.due { u.orders.push_back((now + 20_000, u.inflow.announce(now))) }
+    while u.orders.front() is .Some(o) && o.0 <= now {
+        u.rate = o.1
+        let _ = u.orders.pop_front()
+    }
+    u.area += u.rate / 1000
+    u.samples += 1
+}
+
+/// Subscribers and other traffic on one link.
+struct SimWorld {
+    link: SimLink
+    flows: Vec<SimFlow>
+    /// Traffic that does not care what happens to it.
+    cross: u64
+    cross_owed: u64
+    rng: std.rand.Rng
+    delay: SimDelay
+    ms: u64
+}
+
+/// `room_ms` is how long the queue is when full.
+priv fn sim_world(bps: u64, room_ms: u64, flows: u64) -> SimWorld {
+    let w = SimWorld {
+        link: SimLink { bps, room: bps / 8000 * room_ms, free_at: 0 }, flows: [], cross: 0, cross_owed: 0, rng: std.rand.seeded(7),
+        delay: SimDelay.new(), ms: 0,
+    }
+    for _ in 0..flows {
+        let f = sim_flow(600_000, 1_000_000_000)
+        f.bwe.wants(1_000_000_000, 0)
+        w.flows.push(move f)
+    }
+    w
+}
+
+priv fn SimWorld.step(mut w: SimWorld) {
+    w.ms += 1
+    let now = w.ms * 1000
+    w.cross_owed += w.cross / 8000
+    while w.cross_owed >= 1200 {
+        let _ = w.link.push(1200, now)
+        w.cross_owed -= 1200
+    }
+    let n = w.flows.len()
+    for i in 0..n { w.flows[(i + w.ms) % n].step(now, mut w.link, mut w.rng) }
+    w.delay.add(w.link, now)
+}
+
+priv fn SimWorld.change(mut w: SimWorld, bps: u64) { w.flows[0].change(mut w.link, bps, w.ms * 1000) }
+
+priv fn SimWorld.run(mut w: SimWorld, seconds: u64) {
+    for f in 0..w.flows.len() { w.flows[f].clear_stats() }
+    w.delay = SimDelay.new()
+    for _ in 0..seconds * 1000 { w.step() }
+}
+
+/// Runs until the first flow's estimate is on the wanted side of `bps`. Returns the milliseconds.
+priv fn SimWorld.until(mut w: SimWorld, above: bool, bps: u64) -> u64 {
+    let start = w.ms
+    while w.ms < start + 60_000 {
+        w.step()
+        if (w.flows[0].bwe.bitrate() >= bps) == above { break }
+    }
+    w.ms - start
+}
+
+/// What stalls did to an estimate: the lowest it got, in percent of what it was when the stall
+/// began, and the most milliseconds it was below 90% after the end of one.
+@derive(Copy)
+struct SimDip {
+    low: u64 = 100
+    late: u64 = 0
+    before: u64 = 0
+    ended: u64 = 0
+}
+
+/// Notes the estimate at `ms`.
+priv fn SimDip.see(mut d: SimDip, stall: SimPause, ms: u64, bps: u64) {
+    if ms * 1000 % stall.every == 0 {
+        d.before = bps
+        d.ended = ms + stall.long / 1000
+    }
+    if d.before == 0 { return }
+    d.low = std.num.min(d.low, bps * 100 / d.before)
+    if ms >= d.ended && bps * 10 < d.before * 9 { d.late = std.num.max(d.late, ms - d.ended + 1) }
+}
+
+/// One flow for 20 s after a quiet start, while `stall` keeps coming to its browser (0), its link (1)
+/// or us (2).
+priv fn sim_stalls(mut w: SimWorld, whose: u64, stall: SimPause) -> SimDip {
+    w.run(8)
+    if whose == 0 { w.flows[0].asleep = stall }
+    if whose == 1 {
+        w.link.pause = stall
+        w.link.room = 1 << 30
+    }
+    if whose == 2 { w.flows[0].stuck = stall }
+    let d = SimDip {}
+    for f in 0..w.flows.len() { w.flows[f].clear_stats() }
+    for _ in 0..20_000u64 {
+        w.step()
+        d.see(stall, w.ms, w.flows[0].bwe.bitrate())
+    }
+    d
+}
+
+test "a 3 Mbit/s link is found in seconds, then used without a standing queue" {
+    let w = sim_world(3_000_000, 300, 1)
+    assert w.until(true, 2_400_000) < 2_000
+    w.run(5)
+    w.run(20)
+    let mean = w.flows[0].mean()
+    assert mean > 2_400_000 && mean <= 3_000_000
+    assert w.flows[0].delivered == w.flows[0].sent
+    assert w.delay.at(50) < 40
+    assert w.delay.at(95) < 100
+    // Probing costs next to nothing.
+    assert w.flows[0].padding * 50 < w.flows[0].sent
+}
+
+test "slow and fast links work too" {
+    let slow = sim_world(300_000, 500, 1)
+    slow.run(8)
+    slow.run(20)
+    assert slow.flows[0].mean() > 230_000 && slow.flows[0].mean() <= 300_000
+    assert slow.delay.at(95) < 200
+    let fast = sim_world(20_000_000, 200, 1)
+    assert fast.until(true, 16_000_000) < 3_000
+    fast.run(5)
+    assert fast.flows[0].mean() > 15_000_000 && fast.flows[0].mean() <= 20_000_000
+    assert fast.delay.at(95) < 100
+}
+
+test "random loss is not mistaken for congestion" {
+    for loss in [20u64, 50] {
+        let w = sim_world(3_000_000, 300, 1)
+        w.flows[0].loss = loss
+        w.run(8)
+        w.run(20)
+        assert w.flows[0].mean() > 2_250_000 && w.flows[0].mean() <= 3_000_000
+        assert w.flows[0].lowest > 1_000_000
+        assert w.delay.at(95) < 100
+    }
+}
+
+test "loss from a queue too short to notice still slows us down" {
+    let w = sim_world(3_000_000, 12, 1)
+    w.run(5)
+    w.run(20)
+    assert w.flows[0].mean() > 1_500_000 && w.flows[0].mean() <= 3_000_000
+    assert w.flows[0].delivered * 100 > w.flows[0].sent * 85
+}
+
+test "the estimate follows a link that halves and comes back" {
+    let w = sim_world(3_000_000, 300, 1)
+    w.run(10)
+    w.change(1_500_000)
+    assert w.until(false, 1_500_000) < 1_000
+    w.run(2)
+    w.run(10)
+    assert w.flows[0].mean() > 1_100_000 && w.flows[0].mean() <= 1_500_000
+    assert w.delay.at(95) < 100
+    w.change(3_000_000)
+    assert w.until(true, 2_400_000) < 10_000
+}
+
+test "a link that loses nine tenths of its capacity empties again" {
+    let w = sim_world(3_000_000, 1000, 1)
+    w.run(10)
+    w.change(300_000)
+    assert w.until(false, 300_000) < 1_000
+    w.run(10)
+    w.run(10)
+    assert w.flows[0].mean() > 100_000 && w.flows[0].mean() <= 300_000
+    assert w.delay.at(95) < 250
+}
+
+test "other traffic pushes us aside without a standing queue" {
+    let w = sim_world(3_000_000, 300, 1)
+    w.run(10)
+    w.cross = 1_500_000
+    w.run(4)
+    w.run(10)
+    assert w.flows[0].mean() > 1_000_000 && w.flows[0].mean() <= 1_600_000
+    assert w.delay.at(95) < 120
+}
+
+test "a longer route is not taken for a queue for long" {
+    let w = sim_world(3_000_000, 300, 1)
+    w.run(10)
+    w.flows[0].media_us += 60_000
+    w.run(10)
+    w.run(10)
+    assert w.flows[0].mean() > 2_100_000
+    assert w.delay.at(95) < 100
+}
+
+test "jitter and lost feedback do not stop it" {
+    let w = sim_world(3_000_000, 300, 1)
+    w.flows[0].jitter = 20_000
+    w.flows[0].report_loss = 200
+    w.run(10)
+    w.run(15)
+    assert w.flows[0].mean() > 2_250_000 && w.flows[0].mean() <= 3_000_000
+    assert w.delay.at(95) < 100
+}
+
+test "two flows share a link, and a third is let in" {
+    let w = sim_world(6_000_000, 300, 3)
+    let last = w.flows.pop() ?? sim_flow(1, 1)
+    w.run(20)
+    let a = w.flows[0].delivered
+    let b = w.flows[1].delivered
+    assert std.num.max(a, b) <= 3 * std.num.min(a, b)
+    w.flows.push(move last)
+    w.run(20)
+    w.run(25)
+    let all: u64 = 0
+    let least = std.u64.MAX
+    for f in w.flows {
+        all += f.delivered * 8 / 25
+        least = std.num.min(least, f.delivered * 8 / 25)
+    }
+    assert all > 4_800_000
+    assert least > 800_000
+    assert w.delay.at(95) < 120
+}
+
+test "the estimate does not run away from what the application sends" {
+    let w = sim_world(3_000_000, 300, 1)
+    w.flows[0].app = 500_000
+    w.flows[0].bwe.wants(500_000, 1)
+    w.run(60)
+    assert w.flows[0].bwe.bitrate() < 1_500_000
+    assert w.flows[0].padding == 0
+    assert w.delay.at(99) < 20
+}
+
+test "a ladder of layers is climbed to the top, or as far as it fits" {
+    for bps in [3_000_000u64, 2_000_000] {
+        let w = sim_world(bps, 300, 1)
+        w.flows[0].steps = [150_000, 500_000, 1_200_000, 2_500_000]
+        w.flows[0].app = 2_500_000
+        w.flows[0].bwe.wants(2_500_000, 1)
+        w.run(5)
+        w.run(20)
+        let got = w.flows[0].delivered * 8 / 20
+        if bps == 3_000_000 { assert got > 2_300_000 } else { assert got > 1_100_000 && got < 1_400_000 }
+        assert w.delay.at(95) < 50
+    }
+}
+
+test "silence lowers the estimate, and feedback brings it back" {
+    let w = sim_world(3_000_000, 300, 1)
+    w.run(5)
+    w.flows[0].report_loss = 1000
+    w.run(12)
+    assert w.flows[0].bwe.bitrate() < 100_000
+    w.flows[0].report_loss = 0
+    assert w.until(true, 2_400_000) < 15_000
+}
+
+test "the estimate survives stalls of the browser, the link and our own process" {
+    for app in [700_000u64, 2_500_000] {
+        for c in [(0u64, 2_000_000u64, 100_000u64), (0, 2_000_000, 300_000), (0, 2_000_000, 600_000), (1, 1_000_000, 200_000), (2, 2_000_000, 100_000), (2, 2_000_000, 300_000)] {
+            // On this link the queue of a pause comes out at 20 times the average rate and more.
+            let w = sim_world(50_000_000, 300, 1)
+            w.flows[0].app = app
+            w.flows[0].bwe.wants(app, 1)
+            if app == 700_000 { w.flows[0].bwe.set_limits(0, app) }
+            let d = sim_stalls(mut w, c.0, SimPause { every: c.1, long: c.2 })
+            assert d.low >= 90 && d.late == 0
+        }
+    }
+}
+
+test "stalls on a full link cost little more than its queue" {
+    for whose in 0..3u64 {
+        let w = sim_world(3_000_000, 1000, 1)
+        let d = sim_stalls(mut w, whose, SimPause { every: 2_000_000, long: 300_000 })
+        assert d.low >= 40
+        assert w.flows[0].mean() > 1_800_000 && w.flows[0].mean() <= 3_000_000
+    }
+}
+
+test "a link that is slow after a stall is not taken for a stall" {
+    let w = sim_world(3_000_000, 1000, 1)
+    w.run(12)
+    w.flows[0].asleep = SimPause { every: 12_000_000, long: 300_000 }
+    for _ in 0..300u64 { w.step() }
+    w.change(300_000)
+    assert w.until(false, 300_000) < 500
+}
+
+test "an outage costs half, and only until it is over" {
+    // The browser hears nothing for 2 s, and in the second case most of what we sent is lost.
+    for loss in [0u64, 950] {
+        let w = sim_world(50_000_000, 300, 1)
+        w.flows[0].app = 2_500_000
+        w.flows[0].bwe.wants(2_500_000, 1)
+        w.run(10)
+        let before = w.flows[0].bwe.bitrate()
+        w.flows[0].asleep = SimPause { every: 10_000_000, long: 2_000_000 }
+        w.flows[0].loss = loss
+        w.run(2)
+        assert w.flows[0].lowest * 100 >= before * 45 && w.flows[0].lowest * 100 < before * 90
+        w.flows[0].loss = 0
+        assert w.until(true, before / 10 * 9) < 300
+        w.run(5)
+        assert w.flows[0].lowest * 100 >= before * 85
+    }
+}
+
+test "a trickle does not show how narrow the link is" {
+    let w = sim_world(50_000_000, 300, 1)
+    w.flows[0].app = 2_500_000
+    w.flows[0].bwe.wants(2_500_000, 1)
+    w.run(10)
+    let before = w.flows[0].bwe.bitrate()
+    // Only sound for now, and the route gets longer, which looks like a queue.
+    w.flows[0].steps = [60_000]
+    w.flows[0].media_us += 60_000
+    w.run(20)
+    assert w.flows[0].lowest * 100 >= before * 90
+}
+
+test "a link that no longer carries what the application sends is noticed" {
+    for c in [(2_500_000u64, 2_100_000u64), (700_000, 600_000)] {
+        let w = sim_world(50_000_000, 25, 1)
+        w.flows[0].app = 2_500_000
+        w.flows[0].bwe.wants(2_500_000, 1)
+        w.run(10)
+        w.flows[0].app = c.0
+        w.run(5)
+        w.change(c.1)
+        assert w.until(false, c.1) < 2_500
+        w.run(3)
+        w.run(10)
+        assert w.flows[0].mean() <= c.1 * 5 / 4 && w.flows[0].delivered * 8 / 10 > c.1 * 3 / 4
+        assert w.delay.at(95) < 150
+    }
+}
+
+test "limits hold, whatever they are" {
+    let w = sim_world(3_000_000, 300, 1)
+    w.flows[0].bwe.set_limits(0, 1_000_000)
+    w.run(10)
+    assert w.flows[0].bwe.bitrate() <= 1_000_000 && w.flows[0].mean() > 900_000
+    assert w.flows[0].padding < 20_000
+    w.change(200_000)
+    w.flows[0].bwe.set_limits(400_000, 1_000_000)
+    w.run(5)
+    assert w.flows[0].lowest >= 400_000
+    let b = Bwe.new(std.u64.MAX)
+    b.wants(std.u64.MAX, 1)
+    b.set_limits(std.u64.MAX, 1)
+    b.set_limits(0, 0)
+    b.remb(std.u64.MAX, 1)
+    b.report(std.u64.MAX, std.u64.MAX, 2)
+    b.sent(9, std.u64.MAX, 3)
+    let _ = b.tick(4)
+    assert b.bitrate() > 0
+}
+
+test "a browser without transport-wide feedback is steered by REMB and receiver reports" {
+    let b = Bwe.new(600_000)
+    b.wants(3_000_000, 0)
+    assert b.due == std.u64.MAX
+    b.remb(900_000, 1_000_000)
+    assert b.bitrate() == 900_000
+    b.remb(2_000_000, 2_000_000)
+    b.report(12, 50_000, 2_100_000)
+    assert b.bitrate() == 2_000_000
+    // A quarter lost takes off an eighth, once per round trip however many streams report it.
+    b.report(64, 50_000, 3_000_000)
+    b.report(64, 50_000, 3_100_000)
+    assert b.bitrate() == 1_750_000
+    b.remb(2_100_000, 3_200_000)
+    assert b.bitrate() == 1_750_000
+    for s in 4..12u64 { b.report(0, 50_000, s * 1_000_000 + 500_000) }
+    assert b.bitrate() == 2_100_000
+}
+
+test "REMB caps a browser with transport-wide feedback, and reports do nothing" {
+    let w = sim_world(3_000_000, 300, 1)
+    w.run(5)
+    let before = w.flows[0].bwe.bitrate()
+    w.flows[0].bwe.report(200, 50_000, w.ms * 1000)
+    assert w.flows[0].bwe.bitrate() == before
+    w.flows[0].bwe.remb(700_000, w.ms * 1000)
+    assert w.flows[0].bwe.bitrate() == 700_000
+    w.run(5)
+    assert w.flows[0].mean() <= 700_000 && w.flows[0].mean() > 690_000
+}
+
+test "no feedback traps, however wrong" {
+    let r = std.rand.seeded(3)
+    let real = Arrivals.new()
+    let b = Bwe.new(1_000_000)
+    b.wants(10_000_000, 0)
+    let seq: u16 = 0
+    for i in 0..6_000u64 {
+        let now = 1 + i * 5_000
+        for _ in 0..r.below(20) {
+            b.sent(seq, r.below(1500), now)
+            if r.below(3) > 0 { real.record(seq, now + r.below(400_000)) }
+            seq = seq.wrapping_add(if r.below(200) == 0 { r.below(65_536).to_u16() } else { 1 })
+        }
+        let _ = b.tick(now)
+        let out = std.bytes.Bytes.new()
+        if real.due <= now + 400_000 { real.put_twcc(mut out, 1, 2) }
+        let bytes = out.into_vec()
+        let kind = r.below(4)
+        // Whole messages with wrong contents: only the fixed header must hold for a parse.
+        if bytes.len() > 20 && kind == 1 { bytes[12 + r.below(bytes.len() - 12)] = r.below(256).to_u8() }
+        if bytes.len() > 20 && kind == 2 { for k in 12..20 { bytes[k] = r.below(256).to_u8() } }
+        if kind == 3 { bytes.truncate(r.below(bytes.len() + 1)) }
+        let _ = b.feedback(bytes, now)
+        assert b.bitrate() >= 30_000
+    }
+}
+
+/// Runs an upload for `ms` milliseconds from `from_`, and returns the browser's mean bitrate.
+priv fn sim_uploading(mut u: SimUpload, mut l: SimLink, mut d: SimDelay, from_: u64, ms: u64) -> u64 {
+    let r = std.rand.seeded(from_ + 5)
+    u.area = 0
+    u.samples = 0
+    for k in from_..from_ + ms {
+        u.step(k * 1000, mut l, mut r)
+        d.add(l, k * 1000)
+    }
+    u.area * 1000 / u.samples
+}
+
+test "calling packets missing over and over costs no more than sending them" {
+    let b = Bwe.new(1_000_000)
+    let now: u64 = 1_000_000
+    for i in 0..100_000u64 {
+        b.sent(i.to_u16(), 1200, now)
+        now += 100
+    }
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0x8f, 205, 0, 8, 0, 0, 0, 1, 0, 0, 0, 2])
+    m.push_u16_be(100_000u64.to_u16())
+    m.push_u16_be(65528)
+    m.push_u32_be(0)
+    for _ in 0..8 { m.push_u16_be(8191) }
+    for _ in 0..10_000 { assert b.feedback(m, now) }
+    assert b.looked <= 4 * b.next && b.bitrate() > 0
+}
+
+test "a browser that takes REMB finds its uplink and makes way when that shrinks" {
+    let u = sim_upload(1 << 40)
+    let l = SimLink { bps: 3_000_000, room: 110_000, free_at: 0 }
+    let d = SimDelay.new()
+    let _ = sim_uploading(mut u, mut l, mut d, 1, 5_000)
+    let mean = sim_uploading(mut u, mut l, mut d, 5_001, 15_000)
+    assert mean > 2_400_000 && mean <= 3_000_000
+    assert d.at(95) < 100
+    u.change(mut l, 1_500_000, 20_001_000)
+    let _ = sim_uploading(mut u, mut l, mut d, 20_001, 1_000)
+    assert u.rate <= 1_500_000
+    d = SimDelay.new()
+    let _ = sim_uploading(mut u, mut l, mut d, 21_001, 2_000)
+    d = SimDelay.new()
+    let after = sim_uploading(mut u, mut l, mut d, 23_001, 10_000)
+    assert after > 1_000_000 && after <= 1_500_000
+    assert d.at(95) < 100
+}
+
+test "an upload survives stalls of our own process" {
+    for long in [100_000u64, 300_000] {
+        let u = sim_upload(2_500_000)
+        let l = SimLink { bps: 50_000_000, room: 1_000_000, free_at: 0 }
+        let d = SimDelay.new()
+        let _ = sim_uploading(mut u, mut l, mut d, 1, 8_000)
+        u.stuck = SimPause { every: 2_000_000, long }
+        let dip = SimDip {}
+        let r = std.rand.seeded(8)
+        for ms in 8_001..28_000u64 {
+            u.step(ms * 1000, mut l, mut r)
+            dip.see(u.stuck, ms, u.rate)
+        }
+        assert dip.low >= 90 && dip.late == 0
+    }
+}
+
+test "an upload survives loss and is never told more than the limit" {
+    let u = sim_upload(1 << 40)
+    u.loss = 50
+    let l = SimLink { bps: 3_000_000, room: 110_000, free_at: 0 }
+    let d = SimDelay.new()
+    let _ = sim_uploading(mut u, mut l, mut d, 1, 6_000)
+    assert sim_uploading(mut u, mut l, mut d, 6_001, 10_000) > 2_250_000
+    u.inflow.set_limit(800_000, 16_001_000)
+    let _ = sim_uploading(mut u, mut l, mut d, 16_001, 1_000)
+    assert sim_uploading(mut u, mut l, mut d, 17_001, 5_000) <= 800_000
+}
+
+test "a limit is announced without any media, and lifted again" {
+    let f = Inflow.new()
+    assert f.due == std.u64.MAX
+    f.set_limit(500_000, 10)
+    assert f.due == 10 && f.announce(10) == 500_000 && f.due == 1_000_010
+    f.set_limit(0, 20)
+    assert f.due == 20 && f.announce(20) > 1_000_000_000 && f.due == std.u64.MAX
+}
+
+test "a pause of any length is not a queue" {
+    for pause in [1_000_000u64, 40_000_000, 64_000_000, 300_000_000] {
+        let f = Inflow.new()
+        let now: u64 = 5_000_000
+        for i in 0..2_000u64 {
+            now += if i == 1_000 { pause } else { 5_000 }
+            f.record((now + 63_000_000) % 64_000_000, 600, now)
+            if i == 999 || i > 1_000 { assert f.bitrate() > 1_000_000 }
+        }
+    }
+}
+
+test "no send time traps" {
+    let r = std.rand.seeded(4)
+    let f = Inflow.new()
+    let now: u64 = 0
+    for _ in 0..50_000 {
+        now += r.below(20_000)
+        f.record(if r.below(9) == 0 { r.below(1 << 62) } else { now }, r.below(70_000), now)
+        if now >= f.due { assert f.announce(now) >= 30_000 }
+    }
+}
+
+test "a longer route is not taken for a queue when the application cannot send less" {
+    for longer in [60_000u64, 100_000, 200_000] {
+        let w = sim_world(50_000_000, 300, 1)
+        w.flows[0].fixed = 1_500_000
+        w.flows[0].bwe.wants(1_500_000, 1)
+        w.run(10)
+        w.flows[0].media_us += longer
+        w.run(20)
+        assert w.flows[0].bwe.bitrate() > 1_500_000
+    }
+}
+
+test "random loss does not make a path look narrow, a queue does" {
+    let w = sim_world(50_000_000, 300, 1)
+    w.flows[0].app = 2_000_000
+    w.flows[0].loss = 100
+    for _ in 0..10_000 {
+        w.step()
+        assert w.flows[0].bwe.pace() == 0
+    }
+    let full = sim_world(50_000_000, 300, 1)
+    full.flows[0].app = 2_000_000
+    full.run(5)
+    assert full.flows[0].bwe.pace() == 0
+    full.change(1_000_000)
+    full.run(3)
+    // And it goes on to, however often the estimate reaches for more.
+    for _ in 0..30_000 {
+        full.step()
+        let pace = full.flows[0].bwe.pace()
+        assert pace > 400_000 && pace < 1_300_000
+    }
+}
+
+test "a path that was narrow for a moment is found wide again though the application wants little" {
+    let w = sim_world(50_000_000, 300, 1)
+    w.flows[0].app = 2_000_000
+    w.flows[0].bwe.wants(2_000_000, 1)
+    w.run(5)
+    w.change(1_000_000)
+    w.run(3)
+    assert w.flows[0].bwe.pace() > 0
+    w.change(50_000_000)
+    w.flows[0].app = 400_000
+    w.flows[0].bwe.wants(400_000, w.ms * 1000)
+    w.run(40)
+    assert w.flows[0].bwe.pace() == 0
+}

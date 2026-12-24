@@ -1,0 +1,60 @@
+/// Bindings to `native/io.c`.
+namespace soup
+
+@derive(Copy)
+@repr(C)
+pub struct Addr {
+    pub ip: [u8; 16]
+    pub port: u16
+    pub v6: u8
+    pub set: u8
+}
+
+pub fn Addr.none() -> Addr { Addr { ip: [0; 16], port: 0, v6: 0, set: 0 } }
+
+@inline
+pub fn Addr.is_set(a: Addr) -> bool { a.set != 0 }
+
+@inline
+pub fn Addr.same(a: Addr, b: Addr) -> bool {
+    a.port == b.port && a.v6 == b.v6 && a.set == b.set
+        && std.bytes.load_u64_le(a.ip, 0) == std.bytes.load_u64_le(b.ip, 0)
+        && std.bytes.load_u64_le(a.ip, 8) == std.bytes.load_u64_le(b.ip, 8)
+}
+
+/// Contiguous equal-size datagrams for one destination, sent as one UDP GSO buffer.
+@derive(Copy)
+@repr(C)
+pub struct Run {
+    pub fd: i32
+    pub off: u32
+    pub len: u32
+    pub seg: u32
+    pub to: Addr
+}
+
+pub extern service Io {
+    fn addr_parse(text: [u8], port: u32, mut out: Addr) -> i32 = "soup_addr_parse"
+    fn addr_text(a: Addr, mut out: [u8]) -> i32 = "soup_addr_text"
+    fn udp_open(mut local: Addr, flags: u32, sndbuf: u32, rcvbuf: u32) -> i32 = "soup_udp_open"
+    fn tcp_listen(mut local: Addr, flags: u32, sndbuf: u32, rcvbuf: u32) -> i32 = "soup_tcp_listen"
+    fn tcp_accept(fd: i32, mut local: Addr, mut remote: Addr) -> i32 = "soup_tcp_accept"
+    fn tcp_send(fd: i32, buf: [u8]) -> i32 = "soup_tcp_send"
+    fn close(fd: i32) -> i32 = "soup_close"
+    fn udp_recv(fd: i32, @ptr mut buf: [u8], stride: u32, @ptr mut lens: [u32], @ptr mut from_: [Addr], @ptr mut when: [u64]) -> i32 = "soup_udp_recv"
+    fn udp_send(@ptr buf: [u8], @ptr runs: [Run], count: u32) -> i32 = "soup_udp_send"
+    fn epoll_open() -> i32 = "soup_epoll_open"
+    fn epoll_add(ep: i32, fd: i32, token: u32) -> i32 = "soup_epoll_add"
+    fn epoll_mod(ep: i32, fd: i32, token: u32, writable: u32) -> i32 = "soup_epoll_mod"
+    fn epoll_room(ep: i32, fd: i32, token: u32, on: i32) -> i32 = "soup_epoll_room"
+    fn epoll_wait(ep: i32, @ptr mut tokens: [u32], timeout_ms: i32) -> i32 = "soup_epoll_wait"
+    fn read(fd: i32, mut buf: [u8]) -> i32 = "soup_read"
+    fn write(fd: i32, buf: [u8]) -> i32 = "soup_write"
+    fn setup(rfd: i32, wfd: i32) -> i32 = "soup_setup"
+    fn stop_fd() -> i32 = "soup_stop_fd"
+    fn now_us() -> u64 = "soup_now_us"
+    fn wall_us() -> u64 = "soup_wall_us"
+    fn random(mut buf: [u8]) -> i32 = "soup_random"
+    fn pid() -> i32 = "soup_pid"
+    fn rusage(@ptr mut out: [u64]) = "soup_rusage"
+}

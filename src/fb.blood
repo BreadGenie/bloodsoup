@@ -1,0 +1,241 @@
+/// A small FlatBuffers codec: a bounds-checked reader and a forward builder.
+///
+/// Reads never trap on hostile input: a bad offset reads as an absent field.
+namespace soup
+
+/// A table inside `buf`. Fields are numbered in schema order; a union takes two.
+@derive(Copy)
+pub struct Table { pub at: u64 }
+
+priv fn fb_u16(b: [u8], at: u64) -> u64 {
+    if at > b.len || b.len - at < 2 { 0 } else { std.bytes.load_u16_le(b, at).to_u64() }
+}
+
+priv fn fb_u32(b: [u8], at: u64) -> u64 {
+    if at > b.len || b.len - at < 4 { 0 } else { std.bytes.load_u32_le(b, at).to_u64() }
+}
+
+pub fn fb_root(b: [u8]) -> Table { Table { at: fb_u32(b, 0) } }
+
+/// Position of a field's inline data, or 0 when it is absent.
+pub fn Table.field(t: Table, b: [u8], i: u64) -> u64 {
+    if t.at == 0 || t.at > b.len || b.len - t.at < 4 { return 0 }
+    let back = std.bytes.load_u32_le(b, t.at).to_i32().to_i64()
+    let vt = t.at.to_i64() - back
+    if vt < 0 { return 0 }
+    let v = vt.to_u64()
+    if 4 + 2 * i + 2 > fb_u16(b, v) { return 0 }
+    let off = fb_u16(b, v + 4 + 2 * i)
+    if off == 0 { 0 } else { t.at + off }
+}
+
+pub fn Table.has(t: Table, b: [u8], i: u64) -> bool { t.field(b, i) != 0 }
+
+pub fn Table.byte(t: Table, b: [u8], i: u64, default_: u8) -> u8 {
+    let p = t.field(b, i)
+    if p == 0 || p >= b.len { default_ } else { b[p] }
+}
+
+pub fn Table.flag(t: Table, b: [u8], i: u64) -> bool { t.byte(b, i, 0) != 0 }
+
+pub fn Table.short(t: Table, b: [u8], i: u64) -> u32 {
+    let p = t.field(b, i)
+    if p == 0 { 0 } else { fb_u16(b, p).to_u32() }
+}
+
+pub fn Table.word(t: Table, b: [u8], i: u64) -> u32 {
+    let p = t.field(b, i)
+    if p == 0 { 0 } else { fb_u32(b, p).to_u32() }
+}
+
+pub fn Table.long(t: Table, b: [u8], i: u64) -> u64 { t.scalar(b, i, 8) }
+
+/// A little-endian scalar of `width` bytes, or 0 when it is absent.
+pub fn Table.scalar(t: Table, b: [u8], i: u64, width: u64) -> u64 {
+    let p = t.field(b, i)
+    if p == 0 { 0 } else { fb_scalar(b, p, width) }
+}
+
+priv fn fb_scalar(b: [u8], at: u64, width: u64) -> u64 {
+    if at > b.len || b.len - at < width { return 0 }
+    let v: u64 = 0
+    for k in 0..width { v = v | (b[at + k].to_u64() << (8 * k)) }
+    v
+}
+
+/// The table, string or vector a field points to; `at` is 0 when absent.
+pub fn Table.child(t: Table, b: [u8], i: u64) -> Table {
+    let p = t.field(b, i)
+    if p == 0 { return Table { at: 0 } }
+    let off = fb_u32(b, p)
+    if off == 0 { Table { at: 0 } } else { Table { at: p + off } }
+}
+
+/// Bytes of a string or byte vector, empty when absent or out of range.
+pub fn Table.bytes(t: Table, b: [u8], i: u64) -> [u8] {
+    let s = t.child(b, i)
+    let n = fb_u32(b, s.at)
+    if s.at == 0 || s.at + 4 > b.len || b.len - s.at - 4 < n { return b[0..0] }
+    b[s.at + 4..s.at + 4 + n]
+}
+
+pub fn Table.text(t: Table, b: [u8], i: u64) -> str { std.text.from_utf8_lossy(t.bytes(b, i)) }
+
+/// Length of the vector in field `i`.
+pub fn Table.count(t: Table, b: [u8], i: u64) -> u64 {
+    let v = t.child(b, i)
+    if v.at == 0 { return 0 }
+    let n = fb_u32(b, v.at)
+    if n > b.len { 0 } else { n }
+}
+
+/// Table `j` of the vector of tables in field `i`.
+pub fn Table.item(t: Table, b: [u8], i: u64, j: u64) -> Table {
+    let v = t.child(b, i)
+    if v.at == 0 { return Table { at: 0 } }
+    let p = v.at + 4 + 4 * j
+    let off = fb_u32(b, p)
+    if off == 0 { Table { at: 0 } } else { Table { at: p + off } }
+}
+
+/// Element `j` of the vector of `width`-byte scalars in field `i`.
+pub fn Table.nth(t: Table, b: [u8], i: u64, j: u64, width: u64) -> u64 {
+    let v = t.child(b, i)
+    if v.at == 0 { 0 } else { fb_scalar(b, v.at + 4 + j * width, width) }
+}
+
+/// The strings of the vector in field `i`.
+pub fn Table.texts(t: Table, b: [u8], i: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    for j in 0..t.count(b, i) {
+        let s = t.item(b, i, j)
+        let n = fb_u32(b, s.at)
+        if s.at == 0 || s.at + 4 > b.len || b.len - s.at - 4 < n { continue }
+        all.push(std.text.from_utf8_lossy(b[s.at + 4..s.at + 4 + n]))
+    }
+    all
+}
+
+/// Builds a size-prefixed message front to back. Each table reserves an 8-byte slot per field
+/// and children are appended after their parent, so nothing is moved or measured twice.
+pub struct Fb { pub out: std.bytes.Bytes }
+
+pub fn Fb.new() -> Fb { Fb { out: std.bytes.Bytes.with_capacity(1024) } }
+
+/// Starts a message whose root table has `fields` fields, returning the root.
+pub fn Fb.begin(mut f: Fb, fields: u64) -> u64 {
+    f.out.clear()
+    f.out.push_u32_le(0)
+    f.out.push_u32_le(0)
+    let t = f.table(fields)
+    f.out.put_u32_le(4, (t - 4).to_u32())
+    t
+}
+
+/// Finishes the message and returns its bytes, length prefix included.
+pub fn Fb.finish(mut f: Fb) -> [u8] {
+    f.out.put_u32_le(0, (f.out.len() - 4).to_u32())
+    f.out.view_of()
+}
+
+priv fn Fb.pad(mut f: Fb, to: u64) {
+    // Offsets are relative to the byte after the length prefix.
+    while (f.out.len() - 4) % 8 != to { f.out.push_byte(0) }
+}
+
+pub fn Fb.table(mut f: Fb, fields: u64) -> u64 {
+    f.pad(0)
+    let vt = f.out.len()
+    f.out.push_u16_le((4 + 2 * fields).to_u16())
+    f.out.push_u16_le((4 + 8 * fields).to_u16())
+    for _ in 0..fields { f.out.push_u16_le(0) }
+    f.pad(4)
+    let t = f.out.len()
+    f.out.push_u32_le((t - vt).to_u32())
+    for _ in 0..fields {
+        f.out.push_u32_le(0)
+        f.out.push_u32_le(0)
+    }
+    t
+}
+
+/// Marks field `i` present and returns where its value goes.
+priv fn fb_slot(mut out: std.bytes.Bytes, t: u64, i: u64) -> u64 {
+    let vt = t - std.bytes.load_u32_le(out.view_of(), t).to_u64()
+    let off = 4 + 8 * i
+    out.put_u16_le(vt + 4 + 2 * i, off.to_u16())
+    t + off
+}
+
+pub fn Fb.set_u8(mut f: Fb, t: u64, i: u64, v: u8) { f.set_u64(t, i, v.to_u64()) }
+pub fn Fb.set_bool(mut f: Fb, t: u64, i: u64, v: bool) { f.set_u64(t, i, if v { 1 } else { 0 }) }
+pub fn Fb.set_u32(mut f: Fb, t: u64, i: u64, v: u32) { f.set_u64(t, i, v.to_u64()) }
+
+/// Little-endian, so the low bytes are also a correct `u8`, `u16` or `u32` field.
+pub fn Fb.set_u64(mut f: Fb, t: u64, i: u64, v: u64) {
+    let at = fb_slot(mut f.out, t, i)
+    f.out.put_u64_le(at, v)
+}
+
+pub fn Fb.set_u16(mut f: Fb, t: u64, i: u64, v: u16) { f.set_u64(t, i, v.to_u64()) }
+pub fn Fb.set_f32(mut f: Fb, t: u64, i: u64, v: f32) { f.set_u64(t, i, v.to_bits().to_u64()) }
+
+priv fn fb_link(mut out: std.bytes.Bytes, t: u64, i: u64, target: u64) {
+    let at = fb_slot(mut out, t, i)
+    out.put_u32_le(at, (target - at).to_u32())
+}
+
+pub fn Fb.set_table(mut f: Fb, t: u64, i: u64, fields: u64) -> u64 {
+    let c = f.table(fields)
+    fb_link(mut f.out, t, i, c)
+    c
+}
+
+priv fn Fb.bytes(mut f: Fb, v: [u8]) -> u64 {
+    f.pad(0)
+    let at = f.out.len()
+    f.out.push_u32_le(v.len.to_u32())
+    f.out.push_bytes(v)
+    f.out.push_byte(0)
+    at
+}
+
+/// A string or byte vector field.
+pub fn Fb.set_bytes(mut f: Fb, t: u64, i: u64, v: [u8]) {
+    let at = f.bytes(v)
+    fb_link(mut f.out, t, i, at)
+}
+
+/// A vector of `n` offsets, to be filled by `put_text` or `put_table`.
+pub fn Fb.set_vec(mut f: Fb, t: u64, i: u64, n: u64) -> u64 {
+    f.pad(0)
+    let at = f.out.len()
+    f.out.push_u32_le(n.to_u32())
+    for _ in 0..n { f.out.push_u32_le(0) }
+    fb_link(mut f.out, t, i, at)
+    at
+}
+
+/// A vector of little-endian scalars, `width` bytes each.
+pub fn Fb.set_scalars(mut f: Fb, t: u64, i: u64, v: [u64], width: u64) {
+    f.pad(4)
+    let at = f.out.len()
+    f.out.push_u32_le(v.len.to_u32())
+    for x in v {
+        for k in 0..width { f.out.push_byte((x >> (8 * k)).to_u8()) }
+    }
+    fb_link(mut f.out, t, i, at)
+}
+
+pub fn Fb.put_text(mut f: Fb, vec: u64, j: u64, v: [u8]) {
+    let at = f.bytes(v)
+    let slot = vec + 4 + 4 * j
+    f.out.put_u32_le(slot, (at - slot).to_u32())
+}
+
+pub fn Fb.put_table(mut f: Fb, vec: u64, j: u64, fields: u64) -> u64 {
+    let at = f.table(fields)
+    let slot = vec + 4 + 4 * j
+    f.out.put_u32_le(slot, (at - slot).to_u32())
+    at
+}

@@ -1,0 +1,309 @@
+/// Creating, connecting and closing transports and the sockets under them.
+namespace soup
+
+const PROTOCOL_TCP: u8 = 2
+
+/// mediasoup's documented default when neither a port nor a range is given.
+pub const DEFAULT_MIN_PORT: u32 = 10_000
+pub const DEFAULT_MAX_PORT: u32 = 59_999
+
+const SUITE_AES_256_GCM: u8 = 0
+
+/// Opens the socket a `ListenInfo` describes and watches it. `kind` is what it will be.
+pub fn Control.listen(mut c: Control, b: [u8], info: Table, port_: u32) -> u64 needs { Io } fails { Refused } {
+    let tcp = info.byte(b, 0, 1) == PROTOCOL_TCP
+    let local = Addr.none()
+    if Io.addr_parse(info.bytes(b, 1), port_, mut local) != 0 { fail bad("invalid IP '${info.text(b, 1)}'") }
+    let range = info.child(b, 5)
+    let low = range.short(b, 0)
+    let high = range.short(b, 1)
+    // Port 0 would mean any port at all.
+    if low > high || low == 0 && high != 0 { fail bad("invalid portRange") }
+    let f = info.child(b, 6)
+    let flags: u32 = 0
+    if f.flag(b, 0) { flags += 1 }
+    if f.flag(b, 1) { flags += 2 }
+    let fd: i32 = -1
+    if port_ != 0 {
+        fd = open_socket(tcp, mut local, flags, info.word(b, 7), info.word(b, 8))
+    } else {
+        if high == 0 {
+            low = c.settings.min_port
+            high = c.settings.max_port
+        }
+        // Starting anywhere in the range keeps a port just freed from being taken again at once.
+        let seed: [u8; 4] = [0; 4]
+        let _ = Io.random(mut seed)
+        let span = high - low + 1
+        let first = std.bytes.load_u32_le(seed, 0) % span
+        for i in 0..span {
+            local.port = (low + (first + i) % span).to_u16()
+            fd = open_socket(tcp, mut local, flags, info.word(b, 7), info.word(b, 8))
+            // Only a busy port is worth another try.
+            if fd >= 0 || fd != -EADDRINUSE { break }
+        }
+    }
+    if fd == -EADDRINUSE && port_ == 0 { fail refused("no more available ports on ${addr_text(local)} from ${low} to ${high}") }
+    if fd < 0 {
+        let why = match -fd { EADDRINUSE => "address already in use", EADDRNOTAVAIL => "address not available", e => "errno ${e}" }
+        fail refused("cannot listen on ${addr_text(local)}:${local.port}: ${why}")
+    }
+    let s = Socket.new(if tcp { SOCKET_LISTENER } else { SOCKET_UDP }, fd, local)
+    s.announced = info.text(b, 2)
+    s.internal = info.flag(b, 3)
+    c.add_socket(move s)
+}
+
+const EADDRINUSE: i32 = 98
+const EADDRNOTAVAIL: i32 = 99
+
+priv fn open_socket(tcp: bool, mut local: Addr, flags: u32, sndbuf: u32, rcvbuf: u32) -> i32 needs { Io } {
+    if tcp { Io.tcp_listen(mut local, flags, sndbuf, rcvbuf) } else { Io.udp_open(mut local, flags, sndbuf, rcvbuf) }
+}
+
+/// Puts a socket in the table and has epoll watch it.
+pub fn Control.add_socket(mut c: Control, move s: Socket) -> u64 needs { Io } {
+    let at = free_slot(c.engine.sockets) { x => !x.live }
+    let _ = Io.epoll_add(c.ep, s.fd, at.to_u32() + 1)
+    put_slot(mut c.engine.sockets, at, move s)
+    at
+}
+
+pub fn Control.close_socket(mut c: Control, s: u64) needs { Io } {
+    if !c.engine.sockets[s].live { return }
+    let _ = Io.close(c.engine.sockets[s].fd)
+    c.engine.sockets[s] = Socket.new(SOCKET_UDP, -1, Addr.none())
+    c.engine.sockets[s].live = false
+}
+
+priv fn read_limits(b: [u8], base: Table) -> Limits {
+    Limits {
+        bwe: base.byte(b, 1, 1) != 0,
+        initial_out: if base.has(b, 2) { .Some(base.long(b, 2)) } else { .None },
+        max_in: positive(base.long(b, 3)), max_out: positive(base.long(b, 4)), min_out: positive(base.long(b, 5)),
+        max_send_message: base.word(b, 7), max_receive_message: base.word(b, 8),
+    }
+}
+
+/// Makes a transport from its base options, not yet in any table.
+pub fn Control.new_transport(c: Control, b: [u8], arg: Table, base: Table, kind: u8, router: u64) -> Transport needs { Io } fails { Refused } {
+    let id = arg.text(b, 0)
+    c.fresh_id(id)?
+    let limits = read_limits(b, base)
+    let t = Transport.new(kind, move id, router.to_u32(), limits)
+    if base.flag(b, 6) {
+        let window = base.word(b, 11)
+        if window < 65536 { fail bad("sctpMaxReceiverWindowBufferSize must be at least 65536") }
+        t.sctp_params = .Some(SctpParams {
+            send_buffer: base.word(b, 9), per_stream: base.word(b, 10), window, low_threshold: base.word(b, 12),
+            zero_checksum: base.word(b, 13), data_channel: base.flag(b, 14),
+        })
+        let seed = Vec.zeroed_u8(32)
+        if Io.random(mut seed) != 0 { fail refused("no randomness for SCTP") }
+        t.add_sctp(seed)
+    }
+    t
+}
+
+/// Gives a transport its slot, and its sockets their owner.
+pub fn Control.add_transport(mut c: Control, move t: Transport) -> u64 {
+    let at = free_slot(c.engine.transports) { x => !x.live }
+    let id = t.id.clone()
+    let router = t.router.to_u64()
+    for s in t.sockets { c.engine.sockets[s.to_u64()].transport = at.to_u32() }
+    put_slot(mut c.engine.transports, at, move t)
+    c.engine.routers[router].transports.push(at.to_u32())
+    c.name(id, .Transport, at)
+    at
+}
+
+/// Makes `suite` the transport's, with a fresh sending key.
+priv fn set_new_key(mut t: Transport, suite: Suite) needs { Io } fails { Refused } {
+    let master = Vec.zeroed_u8(suite.master_len())
+    if Io.random(mut master) != 0 { fail refused("no randomness for an SRTP key") }
+    let key = Srtp.with_suite(suite, master) catch { _ => fail bad("invalid SRTP key") }
+    t.tx_key = .Some(Box.new(move key))
+    t.master = move master
+    t.suite = suite.to_fbs()
+}
+
+/// Applies the peer's SRTP parameters. Both directions use its suite.
+priv fn Control.set_peer_key(mut c: Control, b: [u8], srtp: Table, t: u64) needs { Io } fails { Refused } {
+    let .Some(suite) = Suite.from_fbs(srtp.byte(b, 0, 0)) else { fail bad("unknown srtpCryptoSuite") }
+    let master = std.enc.base64_decode_vec(srtp.text(b, 1), .Standard) catch { _ => fail bad("invalid keyBase64") }
+    if master.len() != suite.master_len() { fail bad("invalid SRTP key length") }
+    let key = Srtp.with_suite(suite, master) catch { _ => fail bad("invalid SRTP key") }
+    if suite.to_fbs() != c.engine.transports[t].suite { set_new_key(mut c.engine.transports[t], suite)? }
+    c.engine.transports[t].rx_key = .Some(Box.new(move key))
+}
+
+pub fn Control.create_plain(mut c: Control, b: [u8], arg: Table, router: u64, res: u64, now: u64) needs { Io, Ssl } fails { Refused } {
+    let opt = arg.child(b, 1)
+    let made = c.new_transport(b, arg, opt.child(b, 0), TRANSPORT_PLAIN, router)?
+    let info = opt.child(b, 1)
+    if info.byte(b, 0, 1) == PROTOCOL_TCP { fail bad("PlainTransport cannot use TCP") }
+    made.mux = opt.flag(b, 3)
+    made.comedia = opt.flag(b, 4)
+    made.srtp = opt.flag(b, 5)
+    if made.srtp {
+        let .Some(suite) = Suite.from_fbs(opt.byte(b, 6, 2)) else { fail bad("unknown srtpCryptoSuite") }
+        set_new_key(mut made, suite)?
+    }
+    let s = c.listen(b, info, info.short(b, 4))?
+    made.sockets.push(s.to_u32())
+    made.fd = c.engine.sockets[s].fd
+    made.rtcp_fd = made.fd
+    if !made.mux {
+        // Without its own listen info RTCP goes to another port of the same address.
+        let own = opt.child(b, 2)
+        let r = c.listen(b, if own.at != 0 { own } else { info }, own.short(b, 4)) catch { e => {
+            c.close_socket(s)
+            fail e
+        } }
+        c.engine.sockets[r].rtcp = true
+        made.sockets.push(r.to_u32())
+        made.rtcp_fd = c.engine.sockets[r].fd
+    }
+    let t = c.add_transport(move made)
+    c.dump_transport(res, t)
+}
+
+pub fn Control.create_pipe(mut c: Control, b: [u8], arg: Table, router: u64, res: u64, now: u64) needs { Io, Ssl } fails { Refused } {
+    let opt = arg.child(b, 1)
+    let made = c.new_transport(b, arg, opt.child(b, 0), TRANSPORT_PIPE, router)?
+    let info = opt.child(b, 1)
+    if info.byte(b, 0, 1) == PROTOCOL_TCP { fail bad("PipeTransport cannot use TCP") }
+    made.rtx = opt.flag(b, 2)
+    made.srtp = opt.flag(b, 3)
+    if made.srtp { set_new_key(mut made, .Aes256Gcm)? }
+    let s = c.listen(b, info, info.short(b, 4))?
+    made.sockets.push(s.to_u32())
+    made.fd = c.engine.sockets[s].fd
+    made.rtcp_fd = made.fd
+    let t = c.add_transport(move made)
+    c.dump_transport(res, t)
+}
+
+pub fn Control.create_direct(mut c: Control, b: [u8], arg: Table, router: u64, res: u64, now: u64) needs { Io, Ssl } fails { Refused } {
+    let made = c.new_transport(b, arg, arg.child(b, 1).child(b, 0), TRANSPORT_DIRECT, router)?
+    let t = c.add_transport(move made)
+    c.dump_transport(res, t)
+}
+
+pub fn Control.connect_plain(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) needs { Io } fails { Refused } {
+    if c.engine.transports[t].kind != TRANSPORT_PLAIN { fail refused("not a PlainTransport") }
+    if c.engine.transports[t].connected { fail refused("connect() already called") }
+    let srtp = arg.child(b, 3)
+    if c.engine.transports[t].srtp && srtp.at == 0 { fail bad("missing srtpParameters (SRTP enabled)") }
+    if !c.engine.transports[t].srtp && srtp.at != 0 { fail bad("invalid srtpParameters (SRTP not enabled)") }
+    let remote = Addr.none()
+    let remote_rtcp = Addr.none()
+    if !c.engine.transports[t].comedia {
+        if !arg.has(b, 0) { fail bad("missing ip") }
+        if !arg.has(b, 1) { fail bad("missing port") }
+        if Io.addr_parse(arg.bytes(b, 0), arg.short(b, 1), mut remote) != 0 { fail bad("invalid ip") }
+        remote_rtcp = remote
+        if c.engine.transports[t].mux {
+            if arg.has(b, 2) { fail bad("invalid rtcpPort (RTCP-mux enabled)") }
+        } else {
+            if !arg.has(b, 2) { fail bad("missing rtcpPort (RTCP-mux disabled)") }
+            remote_rtcp.port = arg.short(b, 2).to_u16()
+        }
+    }
+    if c.engine.transports[t].srtp { c.set_peer_key(b, srtp, t)? }
+    c.engine.transports[t].connected = true
+    // With comedia the peer's first packets say where it is, whatever the application thinks.
+    if !c.engine.transports[t].comedia {
+        c.engine.transports[t].remote = remote
+        c.engine.transports[t].remote_rtcp = remote_rtcp
+        c.engine.opened(t, now)
+    }
+    let out = c.body(res, 8, 3)
+    c.put_tuple(out, 0, t, false)
+    if !c.engine.transports[t].mux { c.put_tuple(out, 1, t, true) }
+    if c.engine.transports[t].srtp { put_srtp(mut c.fb, out, 2, c.engine.transports[t]) }
+}
+
+pub fn Control.connect_pipe(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) needs { Io } fails { Refused } {
+    if c.engine.transports[t].kind != TRANSPORT_PIPE { fail refused("not a PipeTransport") }
+    if c.engine.transports[t].connected { fail refused("connect() already called") }
+    let srtp = arg.child(b, 2)
+    if c.engine.transports[t].srtp && srtp.at == 0 { fail bad("missing srtpParameters (SRTP enabled)") }
+    if !c.engine.transports[t].srtp && srtp.at != 0 { fail bad("invalid srtpParameters (SRTP not enabled)") }
+    if srtp.at != 0 && srtp.byte(b, 0, 0) != SUITE_AES_256_GCM { fail bad("invalid srtpParameters.cryptoSuite") }
+    let remote = Addr.none()
+    if !arg.has(b, 1) { fail bad("missing port") }
+    if Io.addr_parse(arg.bytes(b, 0), arg.short(b, 1), mut remote) != 0 { fail bad("invalid ip") }
+    if srtp.at != 0 { c.set_peer_key(b, srtp, t)? }
+    c.engine.transports[t].connected = true
+    c.engine.transports[t].remote = remote
+    c.engine.transports[t].remote_rtcp = remote
+    c.engine.opened(t, now)
+    let out = c.body(res, 11, 1)
+    c.put_tuple(out, 0, t, false)
+}
+
+/// Closes them all, so that their peers know.
+pub fn Control.close_transports(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    for t in 0..c.engine.transports.len() {
+        if c.engine.transports[t].live { c.close_transport(t, now, mut tx) }
+    }
+}
+
+pub fn Control.close_transport(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+    while c.engine.transports[t].producers.len() > 0 { c.close_producer(c.engine.transports[t].producers[0].to_u64(), now) }
+    while c.engine.transports[t].consumers.len() > 0 { c.close_consumer(c.engine.transports[t].consumers[0].to_u64(), now) }
+    while c.engine.transports[t].data_producers.len() > 0 { c.close_data_producer(c.engine.transports[t].data_producers[0].to_u64()) }
+    while c.engine.transports[t].data_consumers.len() > 0 { c.close_data_consumer(c.engine.transports[t].data_consumers[0].to_u64()) }
+    c.engine.end_sctp(t, now)
+    c.send_packets(now, mut tx)
+    if c.engine.transports[t].kind == TRANSPORT_WEBRTC {
+        c.close_rtc(t, now, mut tx)
+    }
+    // Its last packets must leave before its sockets close.
+    c.send(mut tx)
+    for s in 0..c.engine.sockets.len() {
+        if c.engine.sockets[s].live && c.engine.sockets[s].transport == t.to_u32() { c.close_socket(s) }
+    }
+    c.unname(c.engine.transports[t].id.clone())
+    forget(mut c.engine.routers[c.engine.transports[t].router.to_u64()].transports, t)
+    // Frees its keys and tables now instead of when the slot is reused.
+    c.engine.transports[t] = Transport.new(TRANSPORT_DIRECT, "", 0, c.engine.transports[t].limits)
+    c.engine.transports[t].live = false
+}
+
+pub fn addr_text(a: Addr) -> str needs { Io } {
+    let buf: [u8; 64] = [0; 64]
+    let n = Io.addr_text(a, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(buf[..n.to_u64()])
+}
+
+/// The transport's tuple, or the one for RTCP.
+pub fn Control.put_tuple(mut c: Control, parent: u64, field: u64, t: u64, rtcp: bool) needs { Io } {
+    let s = c.engine.transports[t].path.to_u64()
+    if c.engine.transports[t].kind != TRANSPORT_WEBRTC { s = c.engine.transports[t].sockets[if rtcp { 1u64 } else { 0u64 }].to_u64() }
+    let remote = if rtcp { c.engine.transports[t].remote_rtcp } else { c.engine.transports[t].remote }
+    c.write_tuple(parent, field, s, remote)
+}
+
+pub fn Control.write_tuple(mut c: Control, parent: u64, field: u64, s: u64, remote: Addr) needs { Io } {
+    let u = c.fb.set_table(parent, field, 5)
+    if c.engine.sockets[s].announced.len() > 0 {
+        c.fb.set_bytes(u, 0, c.engine.sockets[s].announced)
+    } else {
+        c.fb.set_bytes(u, 0, addr_text(c.engine.sockets[s].local))
+    }
+    c.fb.set_u32(u, 1, c.engine.sockets[s].local.port.to_u32())
+    if remote.is_set() {
+        c.fb.set_bytes(u, 2, addr_text(remote))
+        c.fb.set_u32(u, 3, remote.port.to_u32())
+    }
+    c.fb.set_u8(u, 4, if c.engine.sockets[s].kind == SOCKET_UDP { 1 } else { PROTOCOL_TCP })
+}
+
+pub fn put_srtp(mut fb: Fb, parent: u64, field: u64, t: Transport) {
+    let s = fb.set_table(parent, field, 2)
+    fb.set_u8(s, 0, t.suite)
+    fb.set_bytes(s, 1, std.enc.base64_str(t.master, .Standard))
+}

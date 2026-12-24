@@ -1,0 +1,689 @@
+/// The receiving half of an SCTP association: which chunks have arrived, and the fragments that
+/// cannot be handed up yet.
+///
+/// Whole messages that arrive in order never touch this memory. Everything else is a *piece*: bytes
+/// in one shared store plus a record found by the fragment it is, or, for a message under way, by
+/// the fragment it waits for. Each arriving chunk is therefore placed in constant time, however
+/// many are held and whatever order a peer sends them in.
+namespace soup
+
+/// What one record is charged against the receive window, so that tiny chunks cannot take far
+/// more memory than their bytes.
+const SCTP_PIECE_COST: u64 = 64
+const SCTP_PIECES_MAX: u64 = 1 << 14
+/// Holes tracked at once. More than this would not fit in one SACK.
+const SCTP_RANGES_MAX: u64 = 256
+const SCTP_DUPS_MAX: u64 = 16
+/// How far ahead of the clock skipping messages may have worked, in microseconds.
+const SCTP_SWEEP_CREDIT_US: u64 = 1000
+const SCTP_NONE: u32 = 0xffff_ffff
+
+/// Inclusive range of extended transmission sequence numbers.
+@derive(Copy)
+struct SctpRange {
+    low: u64
+    high: u64
+}
+
+/// The full sequence number nearest to `near` that ends in `wire`.
+@inline
+fn sctp_extend(near: u64, wire: u32) -> u64 {
+    let ahead = wire.wrapping_sub(near.to_u32())
+    if ahead < 0x8000_0000 { near + ahead.to_u64() } else { near - 0u32.wrapping_sub(ahead).to_u64() }
+}
+
+/// A DATA or I-DATA chunk's header.
+@derive(Copy)
+struct SctpData {
+    tsn: u32
+    stream: u16
+    unordered: bool
+    first: bool
+    last: bool
+    /// Stream sequence number (DATA) or message identifier (I-DATA).
+    mid: u32
+    /// Fragment number. DATA chunks have none, as their fragments have consecutive TSNs.
+    part: u32
+    ppid: u32
+}
+
+/// Names one fragment. `scope` is the stream, with a bit for unordered messages; DATA fragments
+/// after the first are known by TSN alone.
+@derive(Copy)
+struct SctpKey {
+    scope: u32
+    mid: u32
+    part: u32
+}
+
+const SCTP_SCOPE_UNORDERED: u32 = 1 << 16
+const SCTP_SCOPE_TSN: u32 = 1 << 17
+
+@derive(Copy)
+priv struct SctpPiece {
+    key: SctpKey
+    /// Next record in the same hash chain, or in the free list.
+    chain: u32
+    /// Next piece of the same message.
+    next: u32
+    /// Last piece and total size, kept on a message's first piece.
+    tail: u32
+    total: u64
+    off: u64
+    len: u32
+    tsn: u32
+    mid: u32
+    ppid: u32
+    stream: u16
+    unordered: bool
+    first: bool
+    last: bool
+    used: bool
+    linked: bool
+    /// This is a message under way, and `key` is the fragment it needs next.
+    waiting: bool
+    /// Larger than we accept: its fragments are acknowledged and thrown away.
+    oversize: bool
+}
+
+@derive(Copy)
+priv struct SctpInStream {
+    /// The ordered message to deliver next.
+    next: u32
+    /// Its first piece, once it is under way.
+    open: u32
+    /// What a FORWARD-TSN being processed skips to, when flagged.
+    skip: u32
+    skip_unordered: u32
+    skipping: bool
+    skipping_unordered: bool
+    /// Fragments below this may still be of unordered messages up to `skip_unordered`.
+    remains: u64
+    /// It has carried something since it was last reset, and it is in the inbox's `used`.
+    fresh: bool
+    listed: bool
+}
+
+@derive(Copy, Eq)
+enum SctpTaken {
+    Taken,
+    /// Had it already.
+    Duplicate,
+    /// No room. The peer will send it again.
+    Refused,
+    /// No room even for the chunk that everything waits for.
+    Overflow,
+    BadStream,
+}
+
+struct SctpInbox {
+    interleaved: bool
+    /// Everything up to here has arrived.
+    cum: u64
+    /// What has arrived beyond `cum`, in order.
+    ranges: Vec<SctpRange>
+    dups: Vec<u32>
+    /// A hole appeared since the caller last looked.
+    new_hole: bool
+    window: u64
+    max_message: u64
+    stream_limit: u64
+    priv streams: Vec<SctpInStream>
+    /// Every stream used since all were last reset.
+    used: Vec<u16>
+    /// When the time given to skipping messages is worked off.
+    priv swept: u64
+    priv pieces: Vec<SctpPiece>
+    priv spare: u32
+    priv count: u64
+    /// Hash chains over the pieces, by key.
+    priv heads: Vec<u32>
+    /// Secret multipliers: a peer that could predict the hash could make every lookup slow.
+    priv salt: u64
+    priv salt_scope: u64
+    priv store: Vec<u8>
+    priv live: u64
+}
+
+fn SctpInbox.new(window: u64, max_message: u64, salt: u64, salt_scope: u64) -> SctpInbox {
+    SctpInbox {
+        interleaved: false, cum: 0, ranges: [], dups: [], new_hole: false, window, max_message, stream_limit: 0,
+        streams: [], used: [], swept: 0, pieces: [], spare: SCTP_NONE, count: 0, heads: [], salt: salt | 1, salt_scope: salt_scope | 1,
+        store: [], live: 0,
+    }
+}
+
+/// Forgets everything and expects `tsn` next.
+fn SctpInbox.start(mut q: SctpInbox, tsn: u32, stream_limit: u16, interleaved: bool) {
+    q.interleaved = interleaved
+    q.cum = (1u64 << 32) + tsn.to_u64() - 1
+    q.stream_limit = stream_limit.to_u64()
+    q.ranges.clear()
+    q.dups.clear()
+    q.new_hole = false
+    q.streams = []
+    q.used = []
+    q.trim_all()
+}
+
+priv fn SctpInbox.trim_all(mut q: SctpInbox) {
+    q.pieces = []
+    q.heads = []
+    q.store = []
+    q.spare = SCTP_NONE
+    q.count = 0
+    q.live = 0
+}
+
+/// Returns the memory of a past burst.
+fn SctpInbox.trim(mut q: SctpInbox) { if q.count == 0 { q.trim_all() } }
+
+/// Bytes charged against the window.
+@inline
+fn SctpInbox.held(q: SctpInbox) -> u64 { q.live + q.count * SCTP_PIECE_COST }
+
+/// The window to advertise.
+@inline
+fn SctpInbox.room(q: SctpInbox) -> u64 { q.window.saturating_sub(q.held()) }
+
+/// How far `mid` is past `next`, or `None` when it is behind.
+@inline
+priv fn SctpInbox.ahead(q: SctpInbox, mid: u32, next: u32) -> Option<u32> {
+    let mask: u32 = if q.interleaved { 0xffff_ffff } else { 0xffff }
+    let d = mid.wrapping_sub(next) & mask
+    if d > mask >> 1 { .None } else { .Some(d) }
+}
+
+@inline
+priv fn SctpInbox.after(q: SctpInbox, mid: u32) -> u32 {
+    if q.interleaved { mid.wrapping_add(1) } else { mid.wrapping_add(1) & 0xffff }
+}
+
+priv fn SctpInbox.grow_streams(mut q: SctpInbox, stream: u16) {
+    let s = stream.to_u64()
+    while q.streams.len() <= s {
+        q.streams.push(SctpInStream {
+            next: 0, open: SCTP_NONE, skip: 0, skip_unordered: 0, skipping: false, skipping_unordered: false, remains: 0, fresh: true,
+            listed: false,
+        })
+    }
+    if !q.streams[s].fresh { return }
+    q.streams[s].fresh = false
+    if !q.streams[s].listed { q.used.push(stream) }
+    q.streams[s].listed = true
+}
+
+/// Files one chunk: delivers what it completes, or holds it.
+fn SctpInbox.accept(mut q: SctpInbox, c: SctpData, body: [u8], mut io: SctpIo) -> SctpTaken {
+    let tsn = sctp_extend(q.cum, c.tsn)
+    if tsn <= q.cum || q.has(tsn) {
+        if q.dups.len() < SCTP_DUPS_MAX { q.dups.push(c.tsn) }
+        return .Duplicate
+    }
+    let next = tsn == q.cum + 1
+    // A SACK can only describe what lies within 65,535 of `cum`.
+    if !next && (tsn > q.cum + 0xffff || (q.ranges.len() >= SCTP_RANGES_MAX && !q.touches(tsn))) { return .Refused }
+    if c.stream.to_u64() >= q.stream_limit {
+        q.mark(tsn)
+        return .BadStream
+    }
+    q.grow_streams(c.stream)
+    let s = c.stream.to_u64()
+    if c.unordered {
+        if c.first && c.last {
+            q.mark(tsn)
+            if body.len <= q.max_message { io.deliver(c.stream, c.ppid, body) }
+            return .Taken
+        }
+        if tsn < q.streams[s].remains && q.ahead(q.streams[s].skip_unordered, c.mid) is .Some(_) {
+            // The rest of its message will never come.
+            q.mark(tsn)
+            return .Taken
+        }
+    } else {
+        let ahead = q.ahead(c.mid, q.streams[s].next)
+        if ahead is .None {
+            q.mark(tsn)
+            return .Taken
+        }
+        if c.first && c.last && ahead is .Some(0) && q.streams[s].open == SCTP_NONE {
+            q.mark(tsn)
+            if body.len <= q.max_message { io.deliver(c.stream, c.ppid, body) }
+            q.streams[s].next = q.after(c.mid)
+            q.drain(s, mut io)
+            return .Taken
+        }
+    }
+    // The next chunk in sequence may overrun the window: refusing it could mean waiting for ever.
+    let limit = if next { 2 * q.window } else { q.window }
+    if q.held() + body.len + SCTP_PIECE_COST > limit { return if next { .Overflow } else { .Refused } }
+    if !next && q.count >= SCTP_PIECES_MAX { return .Refused }
+    q.mark(tsn)
+    q.hold(c, body, mut io)
+    .Taken
+}
+
+/// Whether `tsn`, which is above `cum`, has arrived.
+priv fn SctpInbox.has(q: SctpInbox, tsn: u64) -> bool {
+    let n = q.ranges.len()
+    if n == 0 || tsn > q.ranges[n - 1].high { return false }
+    q.ranges[q.range_at(tsn)].low <= tsn
+}
+
+/// Whether `tsn` extends a range that is already tracked.
+priv fn SctpInbox.touches(q: SctpInbox, tsn: u64) -> bool {
+    let i = q.range_at(tsn)
+    (i < q.ranges.len() && q.ranges[i].low == tsn + 1) || (i > 0 && q.ranges[i - 1].high + 1 == tsn)
+}
+
+/// The first range that ends at or after `tsn`.
+priv fn SctpInbox.range_at(q: SctpInbox, tsn: u64) -> u64 {
+    let low: u64 = 0
+    let high = q.ranges.len()
+    if high > 0 && q.ranges[high - 1].high < tsn { return high }
+    while low < high {
+        let mid = (low + high) / 2
+        if q.ranges[mid].high < tsn { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn SctpInbox.mark(mut q: SctpInbox, tsn: u64) {
+    if tsn == q.cum + 1 {
+        q.cum = tsn
+        q.settle()
+        return
+    }
+    let i = q.range_at(tsn)
+    let joins_left = i > 0 && q.ranges[i - 1].high + 1 == tsn
+    let joins_right = i < q.ranges.len() && q.ranges[i].low == tsn + 1
+    if joins_left && joins_right {
+        q.ranges[i - 1].high = q.ranges[i].high
+        let _ = q.ranges.try_remove(i)
+    } else if joins_left {
+        q.ranges[i - 1].high = tsn
+    } else if joins_right {
+        q.ranges[i].low = tsn
+    } else {
+        q.new_hole = true
+        let r = SctpRange { low: tsn, high: tsn }
+        if i == q.ranges.len() { q.ranges.push(r) } else { let _ = try { q.ranges.insert_copy(i, r)? } }
+    }
+}
+
+/// Moves `cum` over ranges it has reached.
+priv fn SctpInbox.settle(mut q: SctpInbox) {
+    let gone: u64 = 0
+    while gone < q.ranges.len() && q.ranges[gone].low <= q.cum + 1 {
+        if q.ranges[gone].high > q.cum { q.cum = q.ranges[gone].high }
+        gone += 1
+    }
+    if gone > 0 { q.ranges.drop_front(gone) }
+}
+
+@inline
+priv fn SctpInbox.bucket(q: SctpInbox, k: SctpKey) -> u64 {
+    let id = (k.mid.to_u64() << 32) | k.part.to_u64()
+    let h = (id ^ (id >> 29)).wrapping_mul(q.salt).wrapping_add(k.scope.to_u64().wrapping_mul(q.salt_scope))
+    ((h ^ (h >> 32)).wrapping_mul(q.salt_scope) >> 40) & (q.heads.len() - 1)
+}
+
+priv fn SctpInbox.find(q: SctpInbox, k: SctpKey) -> u32 {
+    if q.heads.is_empty() { return SCTP_NONE }
+    let i = q.heads[q.bucket(k)]
+    while i != SCTP_NONE {
+        let p = q.pieces[i.to_u64()]
+        if p.key.part == k.part && p.key.mid == k.mid && p.key.scope == k.scope { return i }
+        i = p.chain
+    }
+    SCTP_NONE
+}
+
+priv fn SctpInbox.link(mut q: SctpInbox, i: u32, k: SctpKey) {
+    q.pieces[i.to_u64()].key = k
+    q.pieces[i.to_u64()].linked = true
+    if q.count > q.heads.len() {
+        // Every linked piece moves to its place in the larger table, this one among them.
+        q.heads = Vec.filled(if q.heads.is_empty() { 16 } else { 2 * q.heads.len() }, SCTP_NONE)
+        for j in 0..q.pieces.len() { if q.pieces[j].linked { q.chain_up(j) } }
+        return
+    }
+    q.chain_up(i.to_u64())
+}
+
+@inline
+priv fn SctpInbox.chain_up(mut q: SctpInbox, i: u64) {
+    let at = q.bucket(q.pieces[i].key)
+    q.pieces[i].chain = q.heads[at]
+    q.heads[at] = i.to_u32()
+}
+
+priv fn SctpInbox.unlink(mut q: SctpInbox, i: u32) {
+    let at = q.bucket(q.pieces[i.to_u64()].key)
+    let after = q.pieces[i.to_u64()].chain
+    q.pieces[i.to_u64()].linked = false
+    if q.heads[at] == i {
+        q.heads[at] = after
+        return
+    }
+    let j = q.heads[at]
+    while q.pieces[j.to_u64()].chain != i { j = q.pieces[j.to_u64()].chain }
+    q.pieces[j.to_u64()].chain = after
+}
+
+/// Puts `body` in the store and returns where.
+priv fn SctpInbox.keep(mut q: SctpInbox, body: [u8]) -> u64 {
+    if q.live == 0 { q.store.clear() }
+    let end = q.store.len() + body.len
+    if end > q.store.cap() && 4 * (q.live + body.len) < 3 * end { q.compact(end) }
+    let off = q.store.len()
+    q.store.push_bytes(body)
+    q.live += body.len
+    off
+}
+
+/// Drops the bytes of pieces already freed. Each run makes room for at least a third of what it
+/// copies, so its cost stays in proportion to what arrives.
+priv fn SctpInbox.compact(mut q: SctpInbox, size: u64) {
+    let next = Vec.with_capacity_u8(size)
+    for i in 0..q.pieces.len() {
+        let p = q.pieces[i]
+        if p.used && p.len > 0 {
+            q.pieces[i].off = next.len()
+            next.push_bytes(q.store.view_of()[p.off..p.off + p.len.to_u64()])
+        }
+    }
+    q.store = next
+}
+
+priv fn SctpInbox.new_piece(mut q: SctpInbox, c: SctpData, body: [u8]) -> u32 {
+    let off = q.keep(body)
+    let p = SctpPiece {
+        key: SctpKey { scope: 0, mid: 0, part: 0 }, chain: SCTP_NONE, next: SCTP_NONE, tail: SCTP_NONE,
+        total: body.len, off, len: body.len.to_u32(), tsn: c.tsn, mid: c.mid, ppid: c.ppid, stream: c.stream,
+        unordered: c.unordered, first: c.first, last: c.last, used: true, linked: false, waiting: false, oversize: false,
+    }
+    q.count += 1
+    let i = q.spare
+    if i == SCTP_NONE {
+        q.pieces.push(p)
+        return (q.pieces.len() - 1).to_u32()
+    }
+    q.spare = q.pieces[i.to_u64()].chain
+    q.pieces[i.to_u64()] = p
+    i
+}
+
+/// Frees piece `i` and those chained behind it.
+priv fn SctpInbox.release(mut q: SctpInbox, i: u32) {
+    let at = i
+    while at != SCTP_NONE {
+        let p = q.pieces[at.to_u64()]
+        q.live -= p.len.to_u64()
+        q.count -= 1
+        q.pieces[at.to_u64()].used = false
+        q.pieces[at.to_u64()].chain = q.spare
+        q.spare = at
+        at = p.next
+    }
+    if q.live == 0 { q.store.clear() }
+}
+
+/// The key of a message's first fragment.
+@inline
+priv fn sctp_first_key(stream: u64, unordered: bool, mid: u32) -> SctpKey {
+    SctpKey { scope: stream.to_u32() | (if unordered { SCTP_SCOPE_UNORDERED } else { 0 }), mid, part: 0 }
+}
+
+priv fn SctpInbox.hold(mut q: SctpInbox, c: SctpData, body: [u8], mut io: SctpIo) {
+    let s = c.stream.to_u64()
+    if c.first && (c.unordered || (c.mid == q.streams[s].next && q.streams[s].open == SCTP_NONE)) {
+        let i = q.new_piece(c, body)
+        if q.begin(i, mut io) && !c.unordered { q.drain(s, mut io) }
+        return
+    }
+    let key = sctp_first_key(s, c.unordered, c.mid)
+    if !c.first { key = if q.interleaved { SctpKey { part: c.part, ..key } } else { SctpKey { scope: SCTP_SCOPE_TSN, mid: 0, part: c.tsn } } }
+    let i = q.find(key)
+    if i == SCTP_NONE {
+        let n = q.new_piece(c, body)
+        q.link(n, key)
+        return
+    }
+    // Otherwise the peer sent one fragment under two TSNs.
+    if !q.pieces[i.to_u64()].waiting { return }
+    q.unlink(i)
+    q.attach(i, c, body)
+    if q.resume(i, c.last, mut io) && !c.unordered { q.drain(s, mut io) }
+}
+
+/// Adds the fragment a message was waiting for.
+priv fn SctpInbox.attach(mut q: SctpInbox, i: u32, c: SctpData, body: [u8]) {
+    let head = i.to_u64()
+    q.pieces[head].total += body.len
+    if q.pieces[head].oversize { return }
+    let tail = q.pieces[head].tail
+    let t = q.pieces[tail.to_u64()]
+    let n = body.len
+    // In-order fragments mostly follow each other in the store, and can share a record.
+    if t.off + t.len.to_u64() == q.store.len() && q.store.len() + n <= q.store.cap() {
+        q.store.push_bytes(body)
+        q.live += n
+        q.pieces[tail.to_u64()].len = t.len + n.to_u32()
+    } else {
+        let p = q.new_piece(c, body)
+        q.pieces[tail.to_u64()].next = p
+        q.pieces[head].tail = p
+    }
+    q.check_size(i)
+}
+
+/// Throws away the bytes of a message that has grown past the limit.
+priv fn SctpInbox.check_size(mut q: SctpInbox, i: u32) {
+    let p = q.pieces[i.to_u64()]
+    if p.oversize || p.total <= q.max_message { return }
+    if p.next != SCTP_NONE { q.release(p.next) }
+    q.live -= p.len.to_u64()
+    q.pieces[i.to_u64()].oversize = true
+    q.pieces[i.to_u64()].len = 0
+    q.pieces[i.to_u64()].next = SCTP_NONE
+    q.pieces[i.to_u64()].tail = i
+}
+
+/// Starts on a message whose first fragment is piece `i`. Returns whether that finished it.
+priv fn SctpInbox.begin(mut q: SctpInbox, i: u32, mut io: SctpIo) -> bool {
+    let p = q.pieces[i.to_u64()]
+    if !p.unordered { q.streams[p.stream.to_u64()].open = i }
+    q.pieces[i.to_u64()].tail = i
+    q.pieces[i.to_u64()].key = if q.interleaved {
+        sctp_first_key(p.stream.to_u64(), p.unordered, p.mid)
+    } else {
+        SctpKey { scope: SCTP_SCOPE_TSN, mid: 0, part: p.tsn }
+    }
+    q.check_size(i)
+    q.resume(i, p.last, mut io)
+}
+
+/// Adds held fragments to message `i` until one is missing. Returns whether that finished it.
+priv fn SctpInbox.resume(mut q: SctpInbox, i: u32, last: bool, mut io: SctpIo) -> bool {
+    let head = i.to_u64()
+    let done = last
+    while !done {
+        let k = q.pieces[head].key
+        k.part = k.part.wrapping_add(1)
+        q.pieces[head].key = k
+        let n = q.find(k)
+        if n == SCTP_NONE || q.pieces[n.to_u64()].waiting {
+            q.pieces[head].waiting = true
+            q.link(i, k)
+            return false
+        }
+        q.unlink(n)
+        let p = q.pieces[n.to_u64()]
+        done = p.last
+        q.pieces[head].total += p.len.to_u64()
+        if q.pieces[head].oversize {
+            q.release(n)
+        } else {
+            q.pieces[q.pieces[head].tail.to_u64()].next = n
+            q.pieces[head].tail = n
+            q.check_size(i)
+        }
+    }
+    let p = q.pieces[head]
+    if !p.oversize {
+        let at = io.data.len()
+        let j = i
+        while j != SCTP_NONE {
+            let part = q.pieces[j.to_u64()]
+            io.data.push_bytes(q.store.view_of()[part.off..part.off + part.len.to_u64()])
+            j = part.next
+        }
+        io.events.push(.Message { stream: p.stream, ppid: p.ppid, at, len: p.total })
+    }
+    q.release(i)
+    if !p.unordered {
+        q.streams[p.stream.to_u64()].open = SCTP_NONE
+        q.streams[p.stream.to_u64()].next = q.after(p.mid)
+    }
+    true
+}
+
+/// Delivers the ordered messages that were only waiting for their turn.
+priv fn SctpInbox.drain(mut q: SctpInbox, stream: u64, mut io: SctpIo) {
+    while q.count > 0 && q.streams[stream].open == SCTP_NONE {
+        let i = q.find(sctp_first_key(stream, false, q.streams[stream].next))
+        if i == SCTP_NONE { return }
+        q.unlink(i)
+        if !q.begin(i, mut io) { return }
+    }
+}
+
+/// Applies a FORWARD-TSN or I-FORWARD-TSN: the peer has given up on everything up to `tsn`.
+/// `entries` lists, by stream, the last message it skipped.
+fn SctpInbox.forward(mut q: SctpInbox, tsn: u32, entries: [u8], now: u64, mut io: SctpIo) {
+    let to = sctp_extend(q.cum, tsn)
+    if to <= q.cum { return }
+    if q.count > 0 {
+        // Eight bytes have us look at every piece held. A peer that keeps asking for that is
+        // ignored for a while, as if its request were lost: it will repeat it.
+        if q.swept > now + SCTP_SWEEP_CREDIT_US { return }
+        q.swept = std.num.max(q.swept, now) + q.pieces.len() / 8
+    }
+    let size: u64 = if q.interleaved { 8 } else { 4 }
+    let n = entries.len / size
+    for e in 0..n {
+        let stream = std.bytes.load_u16_be(entries, e * size)
+        if stream.to_u64() >= q.stream_limit { continue }
+        q.grow_streams(stream)
+        let mid = if q.interleaved { std.bytes.load_u32_be(entries, e * size + 4) } else { std.bytes.load_u16_be(entries, e * size + 2).to_u32() }
+        let s = q.streams[stream.to_u64()]
+        if q.interleaved && entries[e * size + 3] & 1 != 0 {
+            s.skip_unordered = mid
+            s.skipping_unordered = true
+            // The peer sends no more of them, and what is under way lies within what a SACK can tell.
+            s.remains = to + 0x1_0000
+        } else if q.ahead(mid, s.next) is .Some(_) {
+            s.skip = mid
+            s.skipping = true
+            if s.open != SCTP_NONE {
+                q.unlink(s.open)
+                q.release(s.open)
+                s.open = SCTP_NONE
+            }
+        }
+        q.streams[stream.to_u64()] = s
+    }
+    if q.count > 0 { q.sweep(to, mut io) }
+    q.cum = to
+    q.settle()
+    for e in 0..n {
+        let stream = std.bytes.load_u16_be(entries, e * size).to_u64()
+        if stream >= q.stream_limit { continue }
+        q.streams[stream].skipping_unordered = false
+        if q.streams[stream].skipping {
+            q.streams[stream].skipping = false
+            q.streams[stream].next = q.after(q.streams[stream].skip)
+            q.drain(stream, mut io)
+        }
+    }
+}
+
+/// Delivers held messages that a skip released, and drops fragments of the ones it abandoned.
+/// Two passes over the pieces, whatever the peer listed.
+priv fn SctpInbox.sweep(mut q: SctpInbox, to: u64, mut io: SctpIo) {
+    let ready: Vec<(u64, u32)> = []
+    for i in 0..q.pieces.len() {
+        let p = q.pieces[i]
+        if !p.used || !p.linked || p.waiting || !p.first || p.unordered { continue }
+        let s = q.streams[p.stream.to_u64()]
+        if s.skipping && q.ahead(p.mid, s.next) is .Some(a) && q.ahead(s.skip, p.mid) is .Some(_) {
+            ready.push(((p.stream.to_u64() << 32) | a.to_u64(), i.to_u32()))
+        }
+    }
+    ready.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    for r in ready {
+        q.unlink(r.1)
+        if !q.begin(r.1, mut io) {
+            q.unlink(r.1)
+            q.release(r.1)
+            q.streams[r.0 >> 32].open = SCTP_NONE
+        }
+    }
+    for i in 0..q.pieces.len() {
+        let p = q.pieces[i]
+        if !p.used || !p.linked { continue }
+        let s = q.streams[p.stream.to_u64()]
+        let dead = if !q.interleaved {
+            // A message that waits for a skipped TSN can never be finished, nor can what follows.
+            p.key.scope == SCTP_SCOPE_TSN && sctp_extend(q.cum, p.key.part) <= to
+        } else if p.unordered {
+            s.skipping_unordered && q.ahead(s.skip_unordered, p.mid) is .Some(_)
+        } else {
+            s.skipping && q.ahead(s.skip, p.mid) is .Some(_)
+        }
+        if dead {
+            if p.waiting && !p.unordered { q.streams[p.stream.to_u64()].open = SCTP_NONE }
+            q.unlink(i.to_u32())
+            q.release(i.to_u32())
+        }
+    }
+}
+
+/// The peer reset its outgoing `stream`: numbering starts again.
+fn SctpInbox.reset(mut q: SctpInbox, stream: u64) {
+    if stream >= q.streams.len() { return }
+    q.streams[stream].next = 0
+    q.streams[stream].remains = 0
+    q.streams[stream].fresh = true
+}
+
+/// The peer reset all its streams. Announces only those that had been used, as the request that
+/// brings this about is tiny.
+fn SctpInbox.reset_all(mut q: SctpInbox, mut io: SctpIo) {
+    for i in 0..q.used.len() {
+        let id = q.used[i]
+        let s = id.to_u64()
+        if !q.streams[s].fresh { io.events.push(.PeerReset(id)) }
+        q.streams[s].listed = false
+        q.reset(s)
+    }
+    q.used.clear()
+}
+
+/// Writes a SACK chunk of at most `room` bytes.
+fn SctpInbox.write_sack(mut q: SctpInbox, mut out: Vec<u8>, room: u64) {
+    let blocks = std.num.min(q.ranges.len(), (room - 16) / 4)
+    let dups = std.num.min(q.dups.len(), (room - 16) / 4 - blocks)
+    out.push_u32_be(0x0300_0000 | (16 + 4 * (blocks + dups)).to_u32())
+    out.push_u32_be(q.cum.to_u32())
+    out.push_u32_be(q.room().to_u32())
+    out.push_u16_be(blocks.to_u16())
+    out.push_u16_be(dups.to_u16())
+    for i in 0..blocks {
+        out.push_u16_be((q.ranges[i].low - q.cum).to_u16())
+        out.push_u16_be((std.num.min(q.ranges[i].high, q.cum + 0xffff) - q.cum).to_u16())
+    }
+    for i in 0..dups { out.push_u32_be(q.dups[i]) }
+    q.dups.clear()
+}

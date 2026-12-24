@@ -1,0 +1,537 @@
+/// The control plane: mediasoup's worker protocol, as its Node and Rust libraries speak it.
+///
+/// Numbers here are the field and enum positions in mediasoup's published FlatBuffers schemas.
+namespace soup
+
+const METHOD_WORKER_DUMP: u8 = 0
+const METHOD_WORKER_USAGE: u8 = 1
+const METHOD_WORKER_SETTINGS: u8 = 2
+const METHOD_CREATE_SERVER: u8 = 3
+const METHOD_CREATE_ROUTER: u8 = 4
+const METHOD_CLOSE_SERVER: u8 = 5
+const METHOD_CLOSE_ROUTER: u8 = 6
+const METHOD_SERVER_DUMP: u8 = 7
+const METHOD_ROUTER_DUMP: u8 = 8
+const METHOD_CREATE_WEBRTC: u8 = 9
+const METHOD_CREATE_WEBRTC_ON_SERVER: u8 = 10
+const METHOD_CREATE_PLAIN: u8 = 11
+const METHOD_CREATE_PIPE: u8 = 12
+const METHOD_CREATE_DIRECT: u8 = 13
+const METHOD_CLOSE_TRANSPORT: u8 = 14
+const METHOD_CREATE_ACTIVE_SPEAKER: u8 = 15
+const METHOD_CREATE_AUDIO_LEVEL: u8 = 16
+const METHOD_CLOSE_OBSERVER: u8 = 17
+const METHOD_TRANSPORT_DUMP: u8 = 18
+const METHOD_TRANSPORT_STATS: u8 = 19
+const METHOD_TRANSPORT_CONNECT: u8 = 20
+const METHOD_SET_MAX_INCOMING: u8 = 21
+const METHOD_SET_MAX_OUTGOING: u8 = 22
+const METHOD_SET_MIN_OUTGOING: u8 = 23
+const METHOD_RESTART_ICE: u8 = 24
+const METHOD_PRODUCE: u8 = 25
+const METHOD_PRODUCE_DATA: u8 = 26
+const METHOD_CONSUME: u8 = 27
+const METHOD_CONSUME_DATA: u8 = 28
+const METHOD_TRANSPORT_TRACE: u8 = 29
+const METHOD_CLOSE_PRODUCER: u8 = 30
+const METHOD_CLOSE_CONSUMER: u8 = 31
+const METHOD_CLOSE_DATA_PRODUCER: u8 = 32
+const METHOD_CLOSE_DATA_CONSUMER: u8 = 33
+const METHOD_PLAIN_CONNECT: u8 = 34
+const METHOD_PIPE_CONNECT: u8 = 35
+const METHOD_WEBRTC_CONNECT: u8 = 36
+const METHOD_PRODUCER_DUMP: u8 = 37
+const METHOD_PRODUCER_STATS: u8 = 38
+const METHOD_PRODUCER_PAUSE: u8 = 39
+const METHOD_PRODUCER_RESUME: u8 = 40
+const METHOD_PRODUCER_TRACE: u8 = 41
+const METHOD_CONSUMER_DUMP: u8 = 42
+const METHOD_CONSUMER_STATS: u8 = 43
+const METHOD_CONSUMER_PAUSE: u8 = 44
+const METHOD_CONSUMER_RESUME: u8 = 45
+const METHOD_CONSUMER_LAYERS: u8 = 46
+const METHOD_CONSUMER_PRIORITY: u8 = 47
+const METHOD_CONSUMER_KEY_FRAME: u8 = 48
+const METHOD_CONSUMER_TRACE: u8 = 49
+const METHOD_DATA_PRODUCER_DUMP: u8 = 50
+const METHOD_DATA_PRODUCER_STATS: u8 = 51
+const METHOD_DATA_PRODUCER_PAUSE: u8 = 52
+const METHOD_DATA_PRODUCER_RESUME: u8 = 53
+const METHOD_DATA_CONSUMER_DUMP: u8 = 54
+const METHOD_DATA_CONSUMER_STATS: u8 = 55
+const METHOD_DATA_CONSUMER_PAUSE: u8 = 56
+const METHOD_DATA_CONSUMER_RESUME: u8 = 57
+const METHOD_BUFFERED_AMOUNT: u8 = 58
+const METHOD_SET_LOW_THRESHOLD: u8 = 59
+const METHOD_DATA_SEND: u8 = 60
+const METHOD_SET_SUBCHANNELS: u8 = 61
+const METHOD_ADD_SUBCHANNEL: u8 = 62
+const METHOD_REMOVE_SUBCHANNEL: u8 = 63
+const METHOD_OBSERVER_PAUSE: u8 = 64
+const METHOD_OBSERVER_RESUME: u8 = 65
+const METHOD_OBSERVER_ADD: u8 = 66
+const METHOD_OBSERVER_REMOVE: u8 = 67
+
+/// Entities that must close before it is worth giving memory back.
+const TRIM_AFTER: u64 = 64
+
+/// What an id refers to.
+@derive(Copy, Eq)
+pub enum Kind { Router, Server, Transport, Producer, Consumer, DataProducer, DataConsumer, Observer }
+
+/// Why a request was refused. `kind` picks the exception the application sees.
+pub struct Refused {
+    pub kind: str
+    pub why: str
+}
+
+pub fn refused(why: str) -> Refused { Refused { kind: "Error", why: why.clone() } }
+pub fn bad(why: str) -> Refused { Refused { kind: "TypeError", why: why.clone() } }
+pub fn missing(what: str) -> Refused { Refused { kind: "NotFoundError", why: "$what not found" } }
+
+pub struct Settings {
+    pub log_level: str
+    pub log_tags: Vec<str>
+    pub min_port: u32
+    pub max_port: u32
+    pub cert_file: str
+    pub key_file: str
+}
+
+pub struct Control {
+    pub engine: Engine
+    pub fb: Fb
+    /// Messages for the application, each already length-prefixed.
+    pub outbox: std.bytes.Bytes
+    /// How much of `outbox` the application already has.
+    pub posted: u64
+    /// Whether the channel was full, so that epoll says when it has room.
+    pub behind: bool
+    pub ep: i32
+    pub ids: std.Map<str, (Kind, u32)>
+    /// Entities closed since memory was last given back.
+    closed: u64
+    pub settings: Settings
+    pub rtcs: Vec<Rtc>
+    /// Our certificate and its fingerprints. Empty until the first WebRTC transport needs them.
+    pub dtls: Vec<DtlsContext>
+    pub fingerprints: Vec<str>
+    /// TCP connections that have yet to show whose they are, and since when, oldest first.
+    strangers: std.VecDeque<(u32, u64)>
+    /// The answer to a connectivity check.
+    pub reply: std.bytes.Bytes
+}
+
+pub fn Control.new(ep: i32, epoch: u64, move settings: Settings) -> Control {
+    Control {
+        engine: Engine.new(epoch), fb: Fb.new(), outbox: std.bytes.Bytes.new(), posted: 0, behind: false, ep, ids: std.Map.new(), closed: 0, settings, rtcs: [],
+        dtls: [], fingerprints: [], strangers: std.VecDeque.new(), reply: std.bytes.Bytes.new(),
+    }
+}
+
+/// Handles one message. Returns false when the application asked the worker to stop.
+pub fn Control.handle(mut c: Control, b: [u8], now: u64, mut tx: Tx) -> bool needs { Io, Ssl } {
+    let m = fb_root(b)
+    let body = m.child(b, 1)
+    if m.byte(b, 0, 0) == 3 { return c.notified(b, body, now, mut tx) }
+    if m.byte(b, 0, 0) != 1 { return true }
+    let id = body.word(b, 0)
+    let root = c.fb.begin(2)
+    c.fb.set_u8(root, 0, 2)
+    let res = c.fb.set_table(root, 1, 6)
+    c.fb.set_u32(res, 0, id)
+    let failure: Option<Refused> = .None
+    c.dispatch(b, body, res, now, mut tx) catch { e => failure = .Some(e) }
+    if failure is .Some(f) {
+        c.engine.log(LOG_ERROR, "", "request refused: ${f.why}")
+        // The response may be half built, so start it again.
+        let again = c.fb.begin(2)
+        c.fb.set_u8(again, 0, 2)
+        let r = c.fb.set_table(again, 1, 6)
+        c.fb.set_u32(r, 0, id)
+        c.fb.set_bytes(r, 4, f.kind)
+        c.fb.set_bytes(r, 5, f.why)
+    } else {
+        c.fb.set_bool(res, 1, true)
+    }
+    c.outbox.push_bytes(c.fb.finish())
+    if c.closed >= TRIM_AFTER && c.closed > c.ids.len() {
+        // Most of what there was is gone, so its memory goes back to the system.
+        let _ = std.mem.trim_heap()
+        c.closed = 0
+    }
+    // Notifications raised by the request go out after its response.
+    c.report(now)
+    true
+}
+
+/// Starts the response body of union type `kind`.
+pub fn Control.body(mut c: Control, res: u64, kind: u8, fields: u64) -> u64 {
+    c.fb.set_u8(res, 2, kind)
+    c.fb.set_table(res, 3, fields)
+}
+
+/// The slot of the entity called `id`.
+pub fn Control.find(c: Control, kind: Kind, id: str) -> u64 fails { Refused } {
+    if c.ids.lookup_str(id) is .Some(at) {
+        if at.0 == kind { return at.1.to_u64() }
+    }
+    fail missing(id)
+}
+
+/// Checks that a new entity's id is free.
+pub fn Control.fresh_id(c: Control, id: str) fails { Refused } {
+    if id.len() == 0 { fail bad("missing id") }
+    if c.ids.contains_str(id) { fail refused("an entity with id $id already exists") }
+}
+
+pub fn Control.name(mut c: Control, id: str, kind: Kind, at: u64) { c.ids.insert(id.clone(), (kind, at.to_u32())) }
+
+pub fn Control.unname(mut c: Control, id: str) {
+    let _ = c.ids.remove(id)
+    c.closed += 1
+}
+
+priv fn Control.dispatch(mut c: Control, b: [u8], req: Table, res: u64, now: u64, mut tx: Tx) needs { Io, Ssl } fails { Refused } {
+    let method = req.byte(b, 1, 0)
+    let target = req.text(b, 2)
+    let arg = req.child(b, 4)
+    match method {
+        METHOD_WORKER_DUMP => c.dump_worker(res)
+        METHOD_WORKER_USAGE => {
+            let usage: [u64; 16] = [0; 16]
+            Io.rusage(mut usage)
+            let t = c.body(res, 2, 16)
+            for i in 0..16 { c.fb.set_u64(t, i, usage[i]) }
+        }
+        METHOD_WORKER_SETTINGS => {
+            if arg.has(b, 0) {
+                let level = arg.text(b, 0)
+                if !is_log_level(level) { fail bad("invalid logLevel") }
+                c.settings.log_level = move level
+            }
+            c.settings.log_tags = arg.texts(b, 1)
+        }
+        METHOD_CREATE_ROUTER => {
+            let id = arg.text(b, 0)
+            c.fresh_id(id)?
+            let made = Router { live: true, id: id.clone(), transports: [], observers: [] }
+            let at = free_slot(c.engine.routers) { r => !r.live }
+            put_slot(mut c.engine.routers, at, move made)
+            c.name(id, .Router, at)
+        }
+        METHOD_CLOSE_ROUTER => {
+            let r = c.find(.Router, arg.text(b, 0))?
+            while c.engine.routers[r].transports.len() > 0 { c.close_transport(c.engine.routers[r].transports[0].to_u64(), now, mut tx) }
+            while c.engine.routers[r].observers.len() > 0 { c.close_observer(c.engine.routers[r].observers[0].to_u64()) }
+            c.unname(c.engine.routers[r].id.clone())
+            c.engine.routers[r].live = false
+        }
+        METHOD_ROUTER_DUMP => {
+            let r = c.find(.Router, target)?
+            c.dump_router(res, r)
+        }
+        METHOD_CREATE_SERVER => c.create_server(b, arg)?
+        METHOD_CLOSE_SERVER => {
+            let v = c.find(.Server, arg.text(b, 0))?
+            c.close_server(v, now, mut tx)
+        }
+        METHOD_SERVER_DUMP => {
+            let v = c.find(.Server, target)?
+            c.dump_server(res, v)
+        }
+        METHOD_CREATE_WEBRTC | METHOD_CREATE_WEBRTC_ON_SERVER => {
+            let r = c.find(.Router, target)?
+            c.create_webrtc(b, arg, r, res)?
+        }
+        METHOD_WEBRTC_CONNECT => {
+            let t = c.find(.Transport, target)?
+            c.connect_webrtc(b, arg, t, res, now, mut tx)?
+        }
+        METHOD_RESTART_ICE => {
+            let t = c.find(.Transport, target)?
+            c.restart_ice(t, res, now)?
+        }
+        METHOD_CREATE_PLAIN => {
+            let r = c.find(.Router, target)?
+            c.create_plain(b, arg, r, res, now)?
+        }
+        METHOD_CREATE_PIPE => {
+            let r = c.find(.Router, target)?
+            c.create_pipe(b, arg, r, res, now)?
+        }
+        METHOD_CREATE_DIRECT => {
+            let r = c.find(.Router, target)?
+            c.create_direct(b, arg, r, res, now)?
+        }
+        METHOD_CLOSE_TRANSPORT => {
+            let t = c.find(.Transport, arg.text(b, 0))?
+            c.close_transport(t, now, mut tx)
+        }
+        METHOD_TRANSPORT_DUMP => {
+            let t = c.find(.Transport, target)?
+            c.dump_transport(res, t)
+        }
+        METHOD_TRANSPORT_STATS => {
+            let t = c.find(.Transport, target)?
+            c.transport_stats(res, t, now)
+        }
+        METHOD_TRANSPORT_CONNECT => { let _ = c.find(.Transport, target)? }
+        METHOD_PLAIN_CONNECT => {
+            let t = c.find(.Transport, target)?
+            c.connect_plain(b, arg, t, res, now)?
+        }
+        METHOD_PIPE_CONNECT => {
+            let t = c.find(.Transport, target)?
+            c.connect_pipe(b, arg, t, res, now)?
+        }
+        METHOD_SET_MAX_INCOMING => {
+            let t = c.find(.Transport, target)?
+            c.engine.transports[t].limits.max_in = positive(arg.long(b, 0))
+            c.engine.limit_in(t, now)
+        }
+        METHOD_SET_MAX_OUTGOING => {
+            let t = c.find(.Transport, target)?
+            c.engine.transports[t].limits.max_out = positive(arg.long(b, 0))
+            c.engine.transports[t].limit_out()
+            c.engine.share(t, now)
+        }
+        METHOD_SET_MIN_OUTGOING => {
+            let t = c.find(.Transport, target)?
+            c.engine.transports[t].limits.min_out = positive(arg.long(b, 0))
+            c.engine.transports[t].limit_out()
+            c.engine.share(t, now)
+        }
+        METHOD_TRANSPORT_TRACE => {
+            let t = c.find(.Transport, target)?
+            c.engine.transports[t].traces = trace_bits(arg.bytes(b, 0), 2)
+            c.engine.transports[t].traced = 0
+        }
+        METHOD_PRODUCE => {
+            let t = c.find(.Transport, target)?
+            c.produce(b, arg, t, res, now)?
+        }
+        METHOD_CONSUME => {
+            let t = c.find(.Transport, target)?
+            c.consume(b, arg, t, res, now)?
+        }
+        METHOD_CLOSE_PRODUCER => {
+            let p = c.find(.Producer, arg.text(b, 0))?
+            c.close_producer(p, now)
+        }
+        METHOD_CLOSE_CONSUMER => {
+            let k = c.find(.Consumer, arg.text(b, 0))?
+            c.close_consumer(k, now)
+        }
+        METHOD_PRODUCER_DUMP => {
+            let p = c.find(.Producer, target)?
+            c.dump_producer(res, p)
+        }
+        METHOD_PRODUCER_STATS => {
+            let p = c.find(.Producer, target)?
+            c.producer_stats(res, p, now)
+        }
+        METHOD_PRODUCER_PAUSE | METHOD_PRODUCER_RESUME => {
+            let p = c.find(.Producer, target)?
+            c.pause_producer(p, method == METHOD_PRODUCER_PAUSE, now)
+        }
+        METHOD_PRODUCER_TRACE => {
+            let p = c.find(.Producer, target)?
+            c.engine.producers[p].traces = trace_bits(arg.bytes(b, 0), 6)
+        }
+        METHOD_CONSUMER_DUMP => {
+            let k = c.find(.Consumer, target)?
+            c.dump_consumer(res, k)
+        }
+        METHOD_CONSUMER_STATS => {
+            let k = c.find(.Consumer, target)?
+            c.consumer_stats(res, k, now)
+        }
+        METHOD_CONSUMER_PAUSE | METHOD_CONSUMER_RESUME => {
+            let k = c.find(.Consumer, target)?
+            c.pause_consumer(k, method == METHOD_CONSUMER_PAUSE, now)
+        }
+        METHOD_CONSUMER_LAYERS => {
+            let k = c.find(.Consumer, target)?
+            c.prefer_layers(b, arg.child(b, 0), k)
+            c.engine.share(c.engine.consumers[k].transport.to_u64(), now)
+            if !c.engine.consumers[k].paused { c.engine.refresh(k, now) }
+            let out = c.body(res, 23, 1)
+            put_layers(mut c.fb, out, 0, c.engine.consumers[k])
+        }
+        METHOD_CONSUMER_PRIORITY => {
+            let k = c.find(.Consumer, target)?
+            let priority = arg.byte(b, 0, 0)
+            if priority == 0 { fail bad("wrong priority (must be higher than 0)") }
+            c.engine.consumers[k].priority = priority
+            c.engine.share(c.engine.consumers[k].transport.to_u64(), now)
+            let out = c.body(res, 24, 1)
+            c.fb.set_u8(out, 0, priority)
+        }
+        METHOD_CONSUMER_KEY_FRAME => {
+            let k = c.find(.Consumer, target)?
+            c.engine.refresh(k, now)
+        }
+        METHOD_CONSUMER_TRACE => {
+            let k = c.find(.Consumer, target)?
+            c.engine.consumers[k].traces = trace_bits(arg.bytes(b, 0), 5)
+        }
+        METHOD_PRODUCE_DATA => {
+            let t = c.find(.Transport, target)?
+            c.produce_data(b, arg, t, res, now)?
+        }
+        METHOD_CONSUME_DATA => {
+            let t = c.find(.Transport, target)?
+            c.consume_data(b, arg, t, res, now)?
+        }
+        METHOD_CLOSE_DATA_PRODUCER => {
+            let p = c.find(.DataProducer, arg.text(b, 0))?
+            c.close_data_producer(p)
+        }
+        METHOD_CLOSE_DATA_CONSUMER => {
+            let k = c.find(.DataConsumer, arg.text(b, 0))?
+            c.close_data_consumer(k)
+        }
+        METHOD_DATA_PRODUCER_DUMP => {
+            let p = c.find(.DataProducer, target)?
+            c.dump_data_producer(res, p)
+        }
+        METHOD_DATA_PRODUCER_STATS => {
+            let p = c.find(.DataProducer, target)?
+            c.data_producer_stats(res, p, now)
+        }
+        METHOD_DATA_PRODUCER_PAUSE | METHOD_DATA_PRODUCER_RESUME => {
+            let p = c.find(.DataProducer, target)?
+            c.pause_data_producer(p, method == METHOD_DATA_PRODUCER_PAUSE)
+        }
+        METHOD_DATA_CONSUMER_DUMP => {
+            let k = c.find(.DataConsumer, target)?
+            c.dump_data_consumer(res, k)
+        }
+        METHOD_DATA_CONSUMER_STATS => {
+            let k = c.find(.DataConsumer, target)?
+            c.data_consumer_stats(res, k, now)
+        }
+        METHOD_DATA_CONSUMER_PAUSE | METHOD_DATA_CONSUMER_RESUME => {
+            let k = c.find(.DataConsumer, target)?
+            c.engine.data_consumers[k].paused = method == METHOD_DATA_CONSUMER_PAUSE
+        }
+        METHOD_BUFFERED_AMOUNT => {
+            let k = c.find(.DataConsumer, target)?
+            let out = c.body(res, 27, 1)
+            c.fb.set_u32(out, 0, c.engine.buffered_amount(k))
+        }
+        METHOD_SET_LOW_THRESHOLD => {
+            let k = c.find(.DataConsumer, target)?
+            c.engine.set_low_threshold(k, arg.word(b, 0))
+        }
+        METHOD_DATA_SEND => {
+            let k = c.find(.DataConsumer, target)?
+            if c.engine.data_consumers[k].direct { fail bad("cannot send from a direct DataConsumer") }
+            match c.engine.send_message(k, arg.word(b, 0), arg.bytes(b, 1), now) {
+                .Queued => {}
+                .Full => fail refused("sctpsendbufferfull")
+                .TooBig => fail bad("message exceeds maxSendMessageSize")
+                .BadStream | .Closed => fail refused("message send failed")
+            }
+            // What goes out at once was never buffered.
+            c.flush_channels(now, mut tx)
+            let out = c.body(res, 30, 1)
+            c.fb.set_u32(out, 0, c.engine.buffered_amount(k))
+        }
+        METHOD_SET_SUBCHANNELS | METHOD_ADD_SUBCHANNEL | METHOD_REMOVE_SUBCHANNEL => {
+            let k = c.find(.DataConsumer, target)?
+            if method == METHOD_SET_SUBCHANNELS {
+                let list: Vec<u16> = []
+                for i in 0..arg.count(b, 0) { add_once(mut list, arg.nth(b, 0, i, 2).to_u16()) }
+                c.engine.data_consumers[k].subchannels = move list
+            } else if method == METHOD_ADD_SUBCHANNEL {
+                add_once(mut c.engine.data_consumers[k].subchannels, arg.short(b, 0).to_u16())
+            } else {
+                let gone = arg.short(b, 0).to_u16()
+                drop_channel(mut c.engine.data_consumers[k], gone)
+            }
+            let out = c.body(res, 31 + method - METHOD_SET_SUBCHANNELS, 1)
+            put_channels(mut c.fb, out, 0, c.engine.data_consumers[k].subchannels)
+        }
+        METHOD_CREATE_ACTIVE_SPEAKER | METHOD_CREATE_AUDIO_LEVEL => {
+            let r = c.find(.Router, target)?
+            c.create_observer(b, arg, r, method == METHOD_CREATE_AUDIO_LEVEL)?
+        }
+        METHOD_CLOSE_OBSERVER => {
+            let o = c.find(.Observer, arg.text(b, 0))?
+            c.close_observer(o)
+        }
+        METHOD_OBSERVER_PAUSE | METHOD_OBSERVER_RESUME => {
+            let o = c.find(.Observer, target)?
+            c.pause_observer(o, method == METHOD_OBSERVER_PAUSE, now)
+        }
+        METHOD_OBSERVER_ADD => {
+            let o = c.find(.Observer, target)?
+            let p = c.find(.Producer, arg.text(b, 0))?
+            c.watch_producer(o, p, now)?
+        }
+        METHOD_OBSERVER_REMOVE => {
+            let o = c.find(.Observer, target)?
+            let p = c.find(.Producer, arg.text(b, 0))?
+            c.unwatch_producer(o, p)
+        }
+        _ => fail refused("bloodsoup does not support request method $method yet")
+    }
+}
+
+pub fn is_log_level(level: str) -> bool { level == "debug" || level == "warn" || level == "error" || level == "none" }
+
+/// Trace events as a bit set, ignoring numbers past `known`.
+priv fn trace_bits(events: [u8], known: u8) -> u8 {
+    let bits: u8 = 0
+    for x in events {
+        if x < known { bits = bits | (1u8 << x) }
+    }
+    bits
+}
+
+/// A bitrate limit, where zero lifts it.
+fn positive(v: u64) -> Option<u64> { if v == 0 { .None } else { .Some(v) } }
+
+/// The first free slot of a table, or its end.
+pub fn free_slot<T>(items: Vec<T>, is_free: T -> bool) -> u64 {
+    for i in 0..items.len() {
+        if is_free(items[i]) { return i }
+    }
+    items.len()
+}
+
+pub fn put_slot<T>(mut items: Vec<T>, at: u64, move x: T) { if at == items.len() { items.push(move x) } else { items[at] = move x } }
+
+pub fn forget(mut v: Vec<u32>, x: u64) { v.retain({ y => y.to_u64() != x }) }
+
+pub fn add_once(mut list: Vec<u16>, x: u16) { if !list.contains(x) { list.push(x) } }
+
+priv fn drop_channel(mut k: DataConsumer, x: u16) { k.subchannels.retain({ y => y != x }) }
+
+/// Handles a notification from the application. Returns false when it asks the worker to stop.
+priv fn Control.notified(mut c: Control, b: [u8], n: Table, now: u64, mut tx: Tx) -> bool needs { Io } {
+    let id = n.text(b, 0)
+    let body = n.child(b, 3)
+    match n.byte(b, 1, 0) {
+        0 => return false
+        1 => {
+            let t = c.find(.Transport, id) catch { _ => return true }
+            c.engine.inject_rtcp(t, body.bytes(b, 0), now, mut tx)
+        }
+        2 => {
+            let p = c.find(.Producer, id) catch { _ => return true }
+            let t = c.engine.producers[p].transport.to_u64()
+            let data = body.bytes(b, 0)
+            c.engine.transports[t].received.add(data.len, now)
+            if data.len >= 12 && !is_rtcp(data) { let _ = c.engine.receive_rtp(t, data, now) }
+        }
+        3 => {
+            let p = c.find(.DataProducer, id) catch { _ => return true }
+            c.direct_message(b, body, p, now)
+        }
+        _ => {}
+    }
+    true
+}

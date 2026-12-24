@@ -1,0 +1,268 @@
+namespace soup
+
+priv fn hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+/// The master key and salt of RFC 3711 appendix B.3.
+priv fn srtp_cm_master() -> Vec<u8> { hex("e1f97a0d3e018be0d64fa32c06de41390ec675ad498afeebb6960b3aabe6") }
+
+priv fn srtp_key_of(suite: Suite) -> Srtp fails { std.crypto.AeadError } {
+    let master: Vec<u8> = Vec.filled(suite.master_len(), 5u8)
+    Srtp.with_suite(suite, master)?
+}
+
+const SRTP_SUITES: [Suite; 4] = [.Aes256Gcm, .Aes128Gcm, .AesCmSha1_80, .AesCmSha1_32]
+
+test "aes_block matches FIPS 197" {
+    let out: [u8; 16] = [0; 16]
+    let plain: [u8; 16] = [0; 16]
+    for i in 0..16u64 { plain[i] = (i * 17).to_u8() }
+    out = aes_block(hex("000102030405060708090a0b0c0d0e0f"), plain)
+    assert out[..] == hex("69c4e0d86a7b0430d8cdb78070b4c55a")[..]
+    out = aes_block(hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), plain)
+    assert out[..] == hex("8ea2b7ca516745bfeafc49904b496089")[..]
+}
+
+test "aes-cm keystream matches RFC 3711 B.2" {
+    let c = AesCm.new(hex("2b7e151628aed2a6abf7158809cf4f3c"))
+    let iv: [u8; 16] = [0; 16]
+    let start = hex("f0f1f2f3f4f5f6f7f8f9fafbfcfd0000")
+    for i in 0..16u64 { iv[i] = start[i] }
+    // The vectors reach block 0xff01, so this also covers the carry into the counter's high byte.
+    let zeros: Vec<u8> = Vec.zeroed_u8(16 * 0xff02)
+    let out: Vec<u8> = Vec.zeroed_u8(16 * 0xff02)
+    c.xor(iv, zeros, mut out)
+    assert out[..48] == hex("e03ead0935c95e80e166b16dd92b4eb4d23513162b02d0f72a43a2fe4a5f97ab41e95b3bb0a2e8dd477901e4fca894c0")[..]
+    assert out[16 * 0xfeff..] == hex("ec8cdf7398607cb0f2d21675ea9ea1e4362b7c3c6773516318a077d7fc5073ae6a2cc3787889374fbeb4c81b17ba6c44")[..]
+}
+
+test "aes-cm agrees with single blocks at every length" {
+    let rng = std.rand.seeded(3)
+    let key: [u8; 16] = [0; 16]
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16u64 { key[i] = rng.next().to_u8() }
+    for i in 0..14u64 { iv[i] = rng.next().to_u8() }
+    let want: Vec<u8> = []
+    for n in 0..34u64 {
+        let ctr = iv
+        ctr[15] = n.to_u8()
+        let block = aes_block(key, ctr)
+        for x in block { want.push(x) }
+    }
+    let c = AesCm.new(key)
+    let zeros: [u8; 530] = [0; 530]
+    for len in 0..530u64 {
+        let out: [u8; 530] = [0; 530]
+        c.xor(iv, zeros[..len], mut out[..len])
+        assert out[..len] == want[..len]
+    }
+}
+
+test "key derivation matches RFC 3711 B.3" {
+    let master = srtp_cm_master()
+    let key: [u8; 16] = [0; 16]
+    let salt: [u8; 14] = [0; 14]
+    let auth: [u8; 94] = [0; 94]
+    srtp_derive(master[..16], master[16..], 0, mut key)
+    srtp_derive(master[..16], master[16..], 1, mut auth)
+    srtp_derive(master[..16], master[16..], 2, mut salt)
+    assert key[..] == hex("c61e7a93744f39ee10734afe3ff7a087")[..]
+    assert salt[..] == hex("30cbbc08863d8c85d49db34a9ae1")[..]
+    assert auth[..] == hex("cebe321f6ff7716b6fd4ab49af256a156d38baa48f0a0acf3c34e2359e6cdbcee049646c43d9327ad175578ef72270986371c10c9a369ac2f94a8c5fbcdddc256d6e919a48b610ef17c2041e474035766b68642c59bbfc2f34db60dbdfb2")[..]
+}
+
+// Expected bytes in the next two tests were computed with Node's crypto from the same master key.
+test "aes-cm packets match known answers" {
+    let header = hex("800f1234decafbadcafebabe")
+    let plain: [u8; 16] = [0xab; 16]
+    let out: [u8; 26] = [0; 26]
+    let long = Srtp.with_suite(.AesCmSha1_80, srtp_cm_master())?
+    assert long.tag == 10
+    assert long.seal_rtp(header, 0xcafebabe, 0x1234, plain, mut out)
+    assert out[..] == hex("4e55dc4ce79978d88ca4d215949d2402b78d6acc99ea179b8dbb")[..]
+    let short = Srtp.with_suite(.AesCmSha1_32, srtp_cm_master())?
+    assert short.tag == 4
+    assert short.seal_rtp(header, 0xcafebabe, 0x1234, plain, mut out[..20])
+    assert out[..20] == hex("4e55dc4ce79978d88ca4d215949d2402b78d6acc")[..]
+
+    let big: Vec<u8> = Vec.zeroed_u8(1200)
+    for i in 0..1200u64 { big[i] = (i & 255).to_u8() }
+    let sealed: Vec<u8> = Vec.zeroed_u8(1210)
+    assert long.seal_rtp(header, 0xcafebabe, 0xabcd_ef01_1234, big, mut sealed)
+    assert std.crypto.sha256(sealed)[..] == hex("00f814f4e301edd214737dc0ea2d5f043c8e761d1c4a7348ec6f05f4c6ab9f73")[..]
+}
+
+test "aes-cm srtcp matches a known answer in both suites" {
+    let packet = hex("81c8000bcafebabeabababababababababababababababab")
+    let want = hex("81c8000bcafebabecab582fe84f09d91840c8ef94824b0b0800012345ef67b89ddafdd9b0802")
+    let both: [Suite; 2] = [.AesCmSha1_80, .AesCmSha1_32]
+    for suite in both {
+        let k = Srtp.with_suite(suite, srtp_cm_master())?
+        let out = std.bytes.Bytes.new()
+        assert k.seal_rtcp(0x1234, packet, mut out)
+        assert out.view_of() == want[..]
+        out.clear()
+        assert k.open_rtcp(want, mut out) is .Some(0x1234)
+        assert out.view_of() == packet[..]
+    }
+}
+
+test "every suite round trips and rejects tampering" {
+    for suite in SRTP_SUITES {
+        let k = srtp_key_of(suite)?
+        let header: [u8; 12] = [0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9]
+        let plain: [u8; 1300] = [42; 1300]
+        let buf: [u8; 1316] = [0; 1316]
+        let out = std.bytes.Bytes.new()
+        let sizes: [u64; 7] = [0, 1, 100, 256, 257, 1200, 1300]
+        for n in sizes {
+            let len = n + k.tag
+            assert k.seal_rtp(header, 9, 65537, plain[..n], mut buf[..len])
+            out.clear()
+            assert k.open_rtp(header, 9, 65537, buf[..len], mut out)
+            assert out.view_of() == plain[..n]
+            out.clear()
+            // The rollover counter and the SSRC are authenticated without being sent.
+            assert !k.open_rtp(header, 9, 1, buf[..len], mut out)
+            assert !k.open_rtp(header, 9, 65537, buf[..len - 1], mut out)
+            let other = header
+            other[1] = 97
+            assert !k.open_rtp(other, 9, 65537, buf[..len], mut out)
+            let at: u64 = 0
+            while at < len {
+                buf[at] = buf[at] ^ 0x10
+                assert !k.open_rtp(header, 9, 65537, buf[..len], mut out)
+                buf[at] = buf[at] ^ 0x10
+                at += 1 + len / 9
+            }
+            assert out.len() == 0
+        }
+    }
+}
+
+test "every suite round trips srtcp and rejects tampering" {
+    for suite in SRTP_SUITES {
+        let k = srtp_key_of(suite)?
+        let packet: [u8; 32] = [3; 32]
+        let sealed = std.bytes.Bytes.new()
+        assert k.seal_rtcp(77, packet, mut sealed)
+        assert sealed.len() == 32 + 4 + if suite is .Aes256Gcm | .Aes128Gcm { 16 } else { 10 }
+        assert sealed.view_range(8, 32) != packet[8..]
+        let out = std.bytes.Bytes.new()
+        assert k.open_rtcp(sealed, mut out) is .Some(77)
+        assert out.view_of() == packet[..]
+        out.clear()
+        for i in 0..sealed.len() {
+            sealed.set(i, sealed.byte(i) ^ 1)
+            assert k.open_rtcp(sealed, mut out) is .None
+            sealed.set(i, sealed.byte(i) ^ 1)
+        }
+        assert out.len() == 0
+    }
+}
+
+test "signing many packets at once matches signing each" {
+    let rng = std.rand.seeded(11)
+    for suite in SRTP_SUITES {
+        let k = srtp_key_of(suite)?
+        for count in 1..20u64 {
+            let buf: Vec<u8> = Vec.zeroed_u8(count * 1400)
+            let want: Vec<u8> = Vec.zeroed_u8(count * 1400)
+            let packets: Vec<Unsigned> = []
+            let at: u64 = 0
+            for i in 0..count {
+                // Mostly equal sizes, as in a frame, but every remainder of a SHA-1 block turns up.
+                let n = if rng.below(3) == 0 { rng.below(1300) } else { 1100 + count }
+                let index = (rng.below(1 << 32) << 16) | i
+                let head = 12 + 4 * rng.below(5)
+                let plain: Vec<u8> = Vec.zeroed_u8(n)
+                for j in 0..n { plain[j] = rng.next().to_u8() }
+                for j in 0..head {
+                    buf[at + j] = rng.next().to_u8()
+                    want[at + j] = buf[at + j]
+                }
+                let header = buf[at..at + head].to_vec()
+                let body = at + head
+                let end = body + n + k.tag
+                assert k.encrypt_rtp(header, 7, index, plain, mut buf[body..end])
+                assert k.seal_rtp(header, 7, index, plain, mut want[body..end])
+                packets.push(Unsigned { at: at.to_u32(), len: (head + n).to_u32(), roc: (index >> 16).to_u32() })
+                at = end
+            }
+            k.sign_rtp(mut buf, packets)
+            assert buf[..] == want[..]
+        }
+    }
+}
+
+test "suites refuse a master key of the wrong length" {
+    for len in 0..60u64 {
+        let master: Vec<u8> = Vec.filled(len, 1u8)
+        for suite in SRTP_SUITES {
+            let ok = true
+            let _ = Srtp.with_suite(suite, master) catch { _ => { ok = false; srtp_key_of(suite)? } }
+            assert ok == (len == suite.master_len())
+        }
+    }
+}
+
+test "suites keep mediasoup's numbers" {
+    for n in 0..4u64 {
+        assert SRTP_SUITES[n].to_fbs() == n.to_u8()
+        assert Suite.from_fbs(n.to_u8()) is .Some(s) && s == SRTP_SUITES[n]
+    }
+    assert Suite.from_fbs(4) is .None
+}
+
+test "opening hostile packets fails quietly" {
+    let rng = std.rand.seeded(29)
+    let noise: [u8; 128] = [0; 128]
+    for suite in SRTP_SUITES {
+        let k = srtp_key_of(suite)?
+        let out = std.bytes.Bytes.new()
+        let sealed = std.bytes.Bytes.new()
+        assert k.seal_rtcp(5, [0x80u8; 60], mut sealed)
+        for _ in 0..3000 {
+            let n = rng.below(129)
+            for i in 0..n { noise[i] = rng.next().to_u8() }
+            let head = rng.below(n + 1)
+            assert !k.open_rtp(noise[..head], rng.next().to_u32(), rng.below(1 << 48), noise[head..n], mut out)
+            assert k.open_rtcp(noise[..n], mut out) is .None
+            assert k.open_rtcp(sealed.view_range(0, rng.below(sealed.len())), mut out) is .None
+        }
+        assert out.len() == 0
+    }
+}
+
+test "window extends across wraps and refuses replays" {
+    let w = Window.new()
+    w.accept(w.guess(65534))
+    assert w.guess(2) == 65538
+    w.accept(65538)
+    assert w.guess(65535) == 65535
+    assert w.is_fresh(65535)
+    w.accept(65535)
+    assert !w.is_fresh(65535)
+    assert !w.is_fresh(65538)
+    w.accept(65538 + 5000)
+    assert !w.is_fresh(65537)
+}
+
+test "a packet may be a second late, and is still taken only once" {
+    let w = Window.new()
+    let rng = std.rand.seeded(4)
+    let taken: std.Set<u64> = std.Set.new()
+    let top: u64 = 1000
+    for _ in 0..200_000 {
+        let index = if rng.below(4) == 0 { top + rng.below(if rng.below(100) == 0 { 6000 } else { 5 }) } else { top - rng.below(1000) }
+        assert w.is_fresh(index) != taken.contains(index)
+        w.accept(index)
+        taken.insert(index)
+        if index > top { top = index }
+        if top > 6_000 && rng.below(1000) == 0 {
+            // Far behind, nothing is believed any more.
+            assert !w.is_fresh(top - 2048)
+        }
+    }
+}

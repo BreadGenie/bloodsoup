@@ -1,0 +1,323 @@
+/// What connects the estimator to the engine: numbers on packets that leave, reports about packets
+/// that arrive, probes, and layers that fit.
+namespace soup
+
+/// The estimate a transport starts from when the application gives none, as mediasoup does.
+const BWE_INITIAL: u64 = 600_000
+/// How long a new stream is measured before its layers are handed out.
+const SHARE_SOON_US: u64 = 150_000
+const SHARE_EVERY_US: u64 = 1_000_000
+/// How far back a probe looks for packets worth repeating.
+const PROBE_REACH: u64 = 64
+/// The stream mediasoup's clients expect padding on.
+const PROBE_SSRC: u32 = 1234
+const PROBE_PT: u8 = 127
+const PROBE_PAD: u64 = 255
+
+/// What is written on a packet as it leaves, unlike everything else in its header.
+@derive(Copy)
+struct Stamp {
+    /// Extension ids, 0 when not wanted.
+    number_id: u8
+    time_id: u8
+    number: u16
+    time: u64
+}
+
+/// Room to divide a transport's bitrate, shared by all transports.
+pub struct Shares {
+    asks: Asks
+    picks: Vec<u32>
+    /// The steps of every consumer that asks, one after the other, and `(consumer, its first step)`.
+    ladder: Vec<Step>
+    who: Vec<(u32, u32)>
+    rates: Vec<u64>
+}
+
+pub fn Shares.new() -> Shares { Shares { asks: Asks.new(), picks: [], ladder: [], who: [], rates: [] } }
+
+/// The stamp for the next packet of a consumer.
+///
+/// AES-GCM must never see one nonce with two headers. A stream without RTX repeats packets under
+/// their old number, so if it can be asked to, its packets must not say when they left.
+@inline
+fn Transport.stamp(mut t: Transport, c: Consumer, has_rtx: bool, now: u64) -> Stamp {
+    if t.bwe.is_empty() || (!has_rtx && c.repeats && t.is_gcm()) { return Stamp { number_id: 0, time_id: 0, number: 0, time: 0 } }
+    if c.twcc_id == 0 { return Stamp { number_id: 0, time_id: c.time_id, number: 0, time: now } }
+    t.numbered = t.numbered.wrapping_add(1)
+    Stamp { number_id: c.twcc_id, time_id: 0, number: t.numbered, time: now }
+}
+
+/// Whether equal nonces are fatal to the transport's cipher.
+@inline
+fn Transport.is_gcm(t: Transport) -> bool { t.srtp && t.suite <= 1 }
+
+/// Tells the estimator about a stamped packet of `size` bytes.
+@inline
+fn Transport.note(mut t: Transport, s: Stamp, size: u64) { if s.number_id != 0 { t.bwe[0].sent(s.number, size, s.time) } }
+
+/// Writes a stamp's extensions at `at` and returns where they end.
+@inline
+fn Stamp.put(s: Stamp, mut h: [u8; 320], at: u64, two: bool) -> u64 {
+    if s.number_id == 0 && s.time_id == 0 { return at }
+    let n: u64 = if s.number_id != 0 { 2 } else { 3 }
+    let id = s.number_id | s.time_id
+    let to = at + 1
+    if two {
+        h[at] = id
+        h[at + 1] = n.to_u8()
+        to += 1
+    } else {
+        h[at] = (id << 4) | (n - 1).to_u8()
+    }
+    if s.number_id != 0 {
+        h[to] = (s.number >> 8).to_u8()
+        h[to + 1] = s.number.to_u8()
+    } else {
+        put_abs_send_time(mut h[to..to + 3], s.time)
+    }
+    to + n
+}
+
+/// Starts estimating for a transport that got its first video consumer whose receiver helps.
+pub fn Transport.estimate(mut t: Transport) {
+    if !t.bwe.is_empty() || !t.limits.bwe || t.kind == TRANSPORT_DIRECT { return }
+    t.bwe.push(Bwe.new(t.limits.initial_out ?? BWE_INITIAL))
+    t.limit_out()
+}
+
+/// Applies the application's limits on what leaves. It may set them in any order, so for a while the
+/// lower one may be above the upper one, which wins.
+pub fn Transport.limit_out(mut t: Transport) {
+    if t.bwe.is_empty() { return }
+    let max = t.limits.max_out ?? 0
+    let min = t.limits.min_out ?? 0
+    t.bwe[0].set_limits(if max == 0 { min } else { std.num.min(min, max) }, max)
+}
+
+/// Prepares to report on what a producer's browser sends, in the way it asked for.
+pub fn Engine.measure(mut e: Engine, t: u64, p: Params, now: u64) {
+    let numbered = p.codecs[0].twcc && p.exts.contains(EXT_TWCC.to_u8() + 1)
+    if numbered && e.transports[t].arrivals.is_empty() { e.transports[t].arrivals.push(Arrivals.new()) }
+    if !numbered && p.codecs[0].remb && p.exts.contains(EXT_ABS_SEND_TIME.to_u8() + 1) { e.transports[t].timed = true }
+    e.limit_in(t, now)
+}
+
+/// Applies the application's limit on what arrives. Browsers obey one also when they are
+/// not being estimated for.
+pub fn Engine.limit_in(mut e: Engine, t: u64, now: u64) {
+    if e.transports[t].inflow.is_empty() {
+        if !e.transports[t].timed && (e.transports[t].limits.max_in is .None || e.transports[t].producers.is_empty()) { return }
+        e.transports[t].inflow.push(Inflow.new())
+    }
+    e.transports[t].inflow[0].set_limit(e.transports[t].limits.max_in ?? 0, now)
+    e.wake(t, now)
+}
+
+/// Notes the arrival of an authentic packet with extensions `x`.
+@inline
+fn Engine.note_arrival(mut e: Engine, t: u64, x: Exts, data: [u8], ssrc: u32, now: u64) {
+    if x.has(EXT_TWCC) && !e.transports[t].arrivals.is_empty() {
+        let v = x.of(EXT_TWCC, data)
+        if v.len < 2 { return }
+        e.transports[t].arrivals[0].record(std.bytes.load_u16_be(v, 0), if e.arrived == 0 { now } else { e.arrived })
+        e.transports[t].heard = ssrc
+        e.wake(t, e.transports[t].arrivals[0].due)
+    } else if e.transports[t].timed && x.has(EXT_ABS_SEND_TIME) && !e.transports[t].inflow.is_empty() {
+        let .Some(sent) = abs_send_time_us(x.of(EXT_ABS_SEND_TIME, data)) else { return }
+        e.transports[t].inflow[0].record(sent, data.len, now)
+        e.transports[t].heard = ssrc
+        e.wake(t, e.transports[t].inflow[0].due)
+    }
+}
+
+/// Runs what is due. Returns nothing; [[Transport.congestion_due]] says when to come back.
+fn Engine.run_congestion(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+    if !e.transports[t].arrivals.is_empty() {
+        while e.transports[t].arrivals[0].due <= now {
+            e.rtcp.clear()
+            put_empty_rr(mut e.rtcp, 1)
+            e.transports[t].arrivals[0].put_twcc(mut e.rtcp, 1, e.transports[t].heard)
+            e.send_rtcp(t, now, mut tx)
+        }
+    }
+    if !e.transports[t].inflow.is_empty() && e.transports[t].inflow[0].due <= now {
+        let bps = e.transports[t].inflow[0].announce(now)
+        let ssrcs: Vec<u32> = []
+        for r in e.transports[t].routes { if !r.rtx && ssrcs.len() < 64 { ssrcs.push(r.ssrc) } }
+        e.rtcp.clear()
+        put_empty_rr(mut e.rtcp, 1)
+        put_remb(mut e.rtcp, 1, bps, ssrcs)
+        e.send_rtcp(t, now, mut tx)
+    }
+    if e.transports[t].pacer.due <= now {
+        e.send_waiting(t, now, mut tx)
+        e.sign(t, mut tx)
+    }
+    if e.transports[t].bwe.is_empty() { return }
+    if e.transports[t].bwe[0].due <= now {
+        if !e.transports[t].pacer.held.is_empty() { e.transports[t].bwe[0].put_off(now) }
+        let bytes = e.transports[t].bwe[0].tick(now)
+        if bytes > 0 {
+            e.probe(t, bytes, now, mut tx)
+            e.transports[t].pacer.spend(bytes, e.transports[t].bwe[0].pace(), now)
+        }
+        e.share(t, now)
+    } else if e.transports[t].share_at <= now {
+        e.share(t, now)
+    }
+}
+
+/// When [[Engine.run_congestion]] next has something to do.
+fn Transport.congestion_due(t: Transport) -> u64 {
+    let next = std.num.min(t.share_at, t.pacer.due)
+    if !t.arrivals.is_empty() { next = std.num.min(next, t.arrivals[0].due) }
+    if !t.inflow.is_empty() { next = std.num.min(next, t.inflow[0].due) }
+    if !t.bwe.is_empty() { next = std.num.min(next, t.bwe[0].due) }
+    next
+}
+
+/// Has a transport divide its bitrate anew once there has been time to measure.
+pub fn Engine.share_soon(mut e: Engine, t: u64, now: u64) {
+    if e.transports[t].bwe.is_empty() { return }
+    e.transports[t].share_at = std.num.min(e.transports[t].share_at, now + SHARE_SOON_US)
+    e.wake(t, e.transports[t].share_at)
+}
+
+/// Has it do so when the timers next run, which is before anything more is read. One packet can hold
+/// sixty reports, and dividing is work for every consumer there is.
+pub fn Engine.share_next(mut e: Engine, t: u64, now: u64) {
+    e.transports[t].share_at = now
+    e.wake(t, now)
+}
+
+/// The bitrate a producer's encodings may grow to for a consumer. A stream that has only just begun
+/// is far below that, and it is well to know early whether the path can take it.
+priv fn Producer.promised(p: Producer, c: Consumer) -> u64 {
+    let last = if c.shape == TYPE_SIMULCAST { std.num.min(c.outs[0].sel.preferred().0.to_u64(), p.params.encodings.len() - 1) } else { 0 }
+    p.params.encodings[last].max_bitrate
+}
+
+/// Divides the estimate among a transport's consumers that can choose layers. The rest take what
+/// they need first.
+pub fn Engine.share(mut e: Engine, t: u64, now: u64) {
+    if e.transports[t].bwe.is_empty() { return }
+    e.shares.asks.clear()
+    e.shares.ladder.clear()
+    e.shares.who.clear()
+    let fixed: u64 = 0
+    let wish: u64 = 0
+    for i in 0..e.transports[t].consumers.len() {
+        let c = e.transports[t].consumers[i].to_u64()
+        let p = e.consumers[c].producer.to_u64()
+        if e.consumers[c].paused || e.producers[p].paused { continue }
+        wish = wish.saturating_add(e.producers[p].promised(e.consumers[c]))
+        if !e.consumers[c].is_layered() {
+            for o in 0..e.consumers[c].outs.len() { fixed += e.consumers[c].outs[o].meter.rate(now) }
+            continue
+        }
+        let first = e.shares.ladder.len()
+        e.consumers[c].outs[0].sel.steps(e.producers[p].feeds, now, mut e.shares.ladder)
+        // Until something arrives nobody can say what its layers cost.
+        if e.shares.ladder.len() == first { continue }
+        if !e.consumers[c].climb.may(now) {
+            let most = e.consumers[c].outs[0].sel.spatial_at_most()
+            let keep = first + 1
+            while keep < e.shares.ladder.len() && e.shares.ladder[keep].spatial <= most { keep += 1 }
+            e.shares.ladder.truncate(keep)
+        }
+        let has: u64 = 0
+        e.shares.rates.clear()
+        for j in first..e.shares.ladder.len() {
+            let x = e.shares.ladder[j]
+            e.shares.rates.push(x.bitrate)
+            if e.consumers[c].outs[0].sel.target() is .Some(g) && (x.spatial < g.0 || (x.spatial == g.0 && x.temporal <= g.1)) { has += 1 }
+        }
+        e.shares.asks.add(e.consumers[c].priority, has, e.shares.rates)
+        e.shares.who.push((c.to_u32(), first.to_u32()))
+    }
+    e.transports[t].bwe[0].wants(std.num.max(e.shares.asks.total() + fixed, wish), now)
+    // Layers are measured by their payloads, and headers and authentication take about a sixteenth.
+    let budget = e.transports[t].bwe[0].bitrate() / 16 * 15
+    share_out(budget.saturating_sub(fixed), mut e.shares.asks, mut e.shares.picks)
+    let available = e.transports[t].bwe[0].bitrate()
+    // It is divided many times a second, mostly for nothing new.
+    if e.transports[t].traces & TRACE_BWE != 0 && available != e.transports[t].traced {
+        e.transports[t].traced = available
+        e.trace(.Transport, t, TRACE_BWE, true, .Bitrates {
+            wanted: std.num.max(e.shares.asks.total() + fixed, wish), min: std.num.max(e.transports[t].limits.min_out ?? 0, BWE_LEAST),
+            max: e.transports[t].limits.max_out ?? BWE_MOST, available,
+        })
+    }
+    for i in 0..e.shares.who.len() {
+        let c = e.shares.who[i].0.to_u64()
+        let n = e.shares.picks[i]
+        let first = e.shares.who[i].1.to_u64()
+        let end = if i + 1 < e.shares.who.len() { e.shares.who[i + 1].1.to_u64() } else { e.shares.ladder.len() }
+        e.consumers[c].move_to(if n == 0 { 0 } else { e.shares.ladder[first + n.to_u64() - 1].spatial }, e.shares.ladder[end - 1].spatial, now)
+        if n == 0 {
+            e.consumers[c].outs[0].sel.starve()
+            continue
+        }
+        let x = e.shares.ladder[(e.shares.who[i].1 + n - 1).to_u64()]
+        e.consumers[c].outs[0].sel.aim(x.spatial, x.temporal)
+        if e.consumers[c].outs[0].sel.key_from() is .Some(s) { e.want_key_frame(e.consumers[c].producer.to_u64(), s, now) }
+    }
+    e.transports[t].share_at = if e.shares.who.is_empty() { std.u64.MAX } else { now + SHARE_EVERY_US }
+    e.wake(t, e.transports[t].congestion_due())
+}
+
+/// Sends about `bytes` that nobody needs, to see whether the path can carry them. Repeating recent
+/// packets repairs a loss now and then, which bare padding never does.
+priv fn Engine.probe(mut e: Engine, t: u64, bytes: u64, now: u64, mut tx: Tx) {
+    let .Some(d) = e.dest(t) else { return }
+    let before = tx.at
+    let id: u8 = 0
+    for i in 0..e.transports[t].consumers.len() {
+        let c = e.transports[t].consumers[i].to_u64()
+        if e.consumers[c].twcc_id == 0 || e.consumers[c].shape == TYPE_PIPE { continue }
+        id = e.consumers[c].twcc_id
+        if e.consumers[c].paused || e.consumers[c].outs[0].rtx_ssrc == 0 { continue }
+        let top = e.consumers[c].outs[0].sel.top_out
+        let reach = std.num.min(PROBE_REACH, e.consumers[c].outs[0].packets)
+        for back in 0..reach {
+            if tx.at >= before + bytes { break }
+            let _ = e.repeat(c, 0, (top - back).to_u16(), d, now, mut tx)
+        }
+    }
+    if id != 0 { while tx.at < before + bytes { e.pad(t, id, d, now, mut tx) } }
+    e.sign(t, mut tx)
+    e.transports[t].sent.add(tx.at - before, now)
+    e.transports[t].probe_sent.add(tx.at - before, now)
+}
+
+/// Sends one packet of nothing but padding.
+priv fn Engine.pad(mut e: Engine, t: u64, id: u8, d: Dest, now: u64, mut tx: Tx) {
+    e.transports[t].padded += 1
+    e.transports[t].numbered = e.transports[t].numbered.wrapping_add(1)
+    let index = e.transports[t].padded
+    let s = Stamp { number_id: id, time_id: 0, number: e.transports[t].numbered, time: now }
+    let h: [u8; 320] = [0; 320]
+    // Version 2 with padding and an extension, which is one word.
+    h[0] = 0xb0
+    h[1] = PROBE_PT
+    h[2] = (index >> 8).to_u8()
+    h[3] = index.to_u8()
+    put_be32(mut h, 4, (now * 9 / 100).to_u32())
+    put_be32(mut h, 8, PROBE_SSRC)
+    h[12] = 0xbe
+    h[13] = 0xde
+    h[15] = 1
+    let _ = s.put(mut h, 16, false)
+    let payload: [u8; 255] = [0; 255]
+    payload[PROBE_PAD - 1] = PROBE_PAD.to_u8()
+    let size = write_sealed(h[..20], PROBE_SSRC, index, payload, e.transports[t], d, mut tx)
+    e.transports[t].note(s, size)
+    if e.transports[t].traces & TRACE_PROBATION != 0 {
+        let shot = Snapshot {
+            pt: PROBE_PT, seq: index.to_u16(), ts: (now * 9 / 100).to_u32(), marker: false, ssrc: PROBE_SSRC, size, payload: PROBE_PAD,
+            info: PacketInfo.none(), mid: [], rid: [], rrid: [], number: .Some(s.number), rtx: false,
+        }
+        e.trace(.Transport, t, TRACE_PROBATION, true, .Packet(move shot))
+    }
+}

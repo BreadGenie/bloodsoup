@@ -1,0 +1,100 @@
+/// What we ask of publishers: packets that did not arrive, and key frames.
+namespace soup
+
+const NACK_RETRY_US: u64 = 40_000
+const NACK_RETRY_MOST_US: u64 = 1_000_000
+const NACK_TRIES: u64 = 10
+
+/// Asks a stream's sender for a key frame at the next tick, or as soon as the last request is old
+/// enough. A request made meanwhile is kept, not dropped: someone who joined just after a key
+/// frame still needs one.
+pub fn Engine.want_key_frame(mut e: Engine, p: u64, s: u64, now: u64) {
+    if !e.producers[p].live || e.producers[p].kind != KIND_VIDEO || e.producers[p].paused { return }
+    if s >= e.producers[p].streams.len() || e.producers[p].streams[s].ssrc == 0 { return }
+    let asked = e.producers[p].streams[s].asked_us
+    // Browsers answer a request on one simulcast layer with a key frame on each. On a slow path
+    // these take longer than the gap, and to go on asking as fast would keep them coming for good.
+    let gap = e.producers[p].key_frame_gap << std.num.min(e.producers[p].streams[s].unanswered.saturating_sub(1), 2)
+    // No answer is quicker than a round trip, and one that is on its way serves everybody.
+    if e.producers[p].streams[s].unanswered > 0 { gap = std.num.max(gap, e.transports[e.producers[p].transport.to_u64()].patience()) }
+    let again = asked + gap
+    let at = if asked == 0 || now >= again { now } else { again }
+    e.producers[p].streams[s].ask_at = at
+    e.wake(e.producers[p].transport.to_u64(), at)
+}
+
+fn Engine.ask_key_frame(mut e: Engine, p: u64, s: u64, now: u64, mut tx: Tx) {
+    e.producers[p].streams[s].ask_at = 0
+    e.producers[p].streams[s].asked_us = now
+    if e.producers[p].feeds[s].state.format.has_key_frames() { e.producers[p].streams[s].unanswered += 1 }
+    if !e.producers[p].params.codecs[0].pli {
+        if !e.producers[p].params.codecs[0].fir { return }
+        e.producers[p].streams[s].firs += 1
+        e.trace(.Producer, p, TRACE_FIR, true, .Stream(e.producers[p].streams[s].ssrc))
+        e.rtcp.clear()
+        put_empty_rr(mut e.rtcp, 1)
+        put_fir(mut e.rtcp, 1, e.producers[p].streams[s].ssrc, e.producers[p].streams[s].firs.to_u8())
+    } else {
+        e.producers[p].streams[s].plis += 1
+        e.trace(.Producer, p, TRACE_PLI, true, .Stream(e.producers[p].streams[s].ssrc))
+        e.rtcp.clear()
+        put_empty_rr(mut e.rtcp, 1)
+        put_pli(mut e.rtcp, 1, e.producers[p].streams[s].ssrc)
+    }
+    e.send_rtcp(e.producers[p].transport.to_u64(), now, mut tx)
+}
+
+/// How long the answer to a request for packets may take. Asking sooner only makes the browser send
+/// them twice.
+fn Transport.patience(t: Transport) -> u64 { std.num.clamp(t.rtt_us + t.rtt_us / 4, NACK_RETRY_US, NACK_RETRY_MOST_US) }
+
+/// When the newest gap in a stream should be asked for: at once, or on its retry.
+fn first_ask(s: Stream, patience: u64) -> u64 {
+    let m = s.missing[s.missing.len() - 1]
+    if m.sent_us == 0 { 0 } else { m.sent_us + patience }
+}
+
+fn Engine.retry_nacks(mut e: Engine, p: u64, s: u64, now: u64, mut tx: Tx) {
+    let patience = e.transports[e.producers[p].transport.to_u64()].patience()
+    // After a second or so a key frame is the quicker repair.
+    let tries = std.num.clamp(NACK_RETRY_MOST_US / patience, 3, NACK_TRIES).to_u32()
+    let due: Vec<u64> = []
+    let given_up = false
+    for i in 0..e.producers[p].streams[s].missing.len() {
+        let m = e.producers[p].streams[s].missing[i]
+        if m.sent_us != 0 && now < m.sent_us + patience { continue }
+        if m.tries >= tries {
+            given_up = true
+            e.producers[p].streams[s].missing[i].tries = std.u32.MAX
+            continue
+        }
+        e.producers[p].streams[s].missing[i] = Missing { seq: m.seq, sent_us: now, tries: m.tries + 1 }
+        due.push(m.seq)
+    }
+    if given_up {
+        drop_spent(mut e.producers[p].streams[s])
+        e.want_key_frame(p, s, now)
+    }
+    if due.is_empty() { return }
+    e.producers[p].streams[s].nacks += 1
+    e.trace(.Producer, p, TRACE_NACK, true, .Nothing)
+    e.producers[p].streams[s].nacked += due.len()
+    e.rtcp.clear()
+    put_empty_rr(mut e.rtcp, 1)
+    put_nack(mut e.rtcp, 1, e.producers[p].streams[s].ssrc, due)
+    e.send_rtcp(e.producers[p].transport.to_u64(), now, mut tx)
+}
+
+priv fn drop_spent(mut s: Stream) { s.missing.retain({ m => m.tries != std.u32.MAX }) }
+
+/// Stops asking for what came before the key frame that `seq` is part of, which nothing after it
+/// needs. A gap right before `seq` may be the start of that same key frame.
+fn drop_before(mut s: Stream, seq: u64) {
+    let from_ = seq
+    let i = s.missing.len()
+    while i > 0 {
+        i -= 1
+        if s.missing[i].seq + 1 == from_ { from_ -= 1 }
+    }
+    if i < s.missing.len() { s.missing.retain({ m => m.seq >= from_ }) }
+}

@@ -1,0 +1,958 @@
+/// The forwarding engine. It performs no I/O: datagrams go in, and sealed datagrams come out in
+/// `Tx`, so all of it can be tested and replayed without a socket.
+///
+/// A batch is ingested whole before anything is sent, and then sent one subscriber at a time.
+/// That order puts each subscriber's packets side by side, which is what lets the kernel take
+/// them as one GSO buffer.
+namespace soup
+
+pub const RTCP_INTERVAL_US: u64 = 1_000_000
+const NACK_MAX_GAP: u64 = 256
+/// Packets a stream may be waiting for at once. With more gone, a key frame is the better repair.
+const MISSING_MAX: u64 = 512
+pub const KEY_FRAME_INTERVAL_US: u64 = 500_000
+/// How much of a header, for which there are 320 bytes, may be extensions carried on.
+const MAX_EXT: u64 = 262
+/// A stream silent for this long counts as gone.
+const SILENT_US: u64 = 1_500_000
+/// A stream silent for this long, and not merely full of late packets, may go on under other numbers.
+const RESTART_US: u64 = 500_000
+/// How many SSRCs a peer may report under before old ones are forgotten.
+const RTCP_SENDERS: u64 = 256
+
+pub fn Engine.new(epoch: u64) -> Engine {
+    Engine {
+        routers: [], servers: [], sockets: [], transports: [], producers: [], consumers: [], data_producers: [],
+        data_consumers: [], observers: [], touched: [], dirty: [], plain: std.bytes.Bytes.with_capacity(2048),
+        ext: std.bytes.Bytes.with_capacity(256), descriptor: std.bytes.Bytes.with_capacity(64), rtcp: std.bytes.Bytes.with_capacity(2048),
+        sealed: std.bytes.Bytes.with_capacity(2048), timers: std.BinaryHeap.new(), links: [], channels: Channels.new(), shares: Shares.new(), events: [], arrived: 0, epoch, tag: epoch.to_u32(),
+    }
+}
+
+/// Takes one datagram that arrived on a plain or pipe transport's socket `s`.
+pub fn Engine.receive(mut e: Engine, s: u64, from_: Addr, data: [u8], now: u64, mut tx: Tx) {
+    let t = e.sockets[s].transport.to_u64()
+    let on_rtcp = e.sockets[s].rtcp
+    let rtcp = is_rtcp(data)
+    // Without `rtcpMux` each socket has its own peer.
+    let apart = !e.transports[t].mux && on_rtcp
+    let known = if apart { e.transports[t].remote_rtcp } else { e.transports[t].remote }
+    if data.len == 0 { return }
+    // Anything that is not RTP or RTCP is SCTP, whose first byte is that of port 5000.
+    let is_sctp = data[0] >> 6 == 0
+    if !known.is_set() {
+        if !e.transports[t].comedia || (is_sctp && (e.transports[t].srtp || e.transports[t].sctp.is_empty())) { return }
+        // With SRTP the address is only trusted once a packet from it authenticates.
+        if !e.transports[t].srtp { e.learn(t, apart, from_, now) }
+    } else if !known.same(from_) {
+        return
+    }
+    e.transports[t].received.add(data.len, now)
+    if is_sctp {
+        if !on_rtcp { e.receive_sctp(t, data, now) }
+        return
+    }
+    let good = if rtcp { e.receive_rtcp(t, data, now, mut tx) } else { e.receive_rtp(t, data, now) }
+    if good && !known.is_set() && e.transports[t].srtp { e.learn(t, apart, from_, now) }
+}
+
+/// Takes RTP or RTCP from a peer whose path ICE has vouched for.
+pub fn Engine.receive_media(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) {
+    e.transports[t].received.add(data.len, now)
+    // Nothing can be read before DTLS has agreed on keys.
+    if e.transports[t].rx_key is .None { return }
+    if is_rtcp(data) { let _ = e.receive_rtcp(t, data, now, mut tx) } else { let _ = e.receive_rtp(t, data, now) }
+}
+
+/// A transport can send from now on: its consumers start with the next packet and a key frame.
+pub fn Engine.opened(mut e: Engine, t: u64, now: u64) {
+    for i in 0..e.transports[t].consumers.len() {
+        e.restart(e.transports[t].consumers[i].to_u64(), now)
+    }
+    e.start_sctp(t, now)
+}
+
+/// Has a consumer send nothing more before the next key frame.
+pub fn Engine.halt(mut e: Engine, c: u64) {
+    for o in 0..e.consumers[c].outs.len() { e.consumers[c].outs[o].sel.pause() }
+    if e.consumers[c].is_layered() && e.consumers[c].outs[0].sel.has_news() { e.events.push(.LayersChanged(c.to_u32())) }
+}
+
+/// Makes a consumer begin anew at the next key frame, and asks for one.
+pub fn Engine.restart(mut e: Engine, c: u64, now: u64) {
+    e.halt(c)
+    if e.consumers[c].is_layered() { e.consumers[c].outs[0].sel.shun(feeds_thin(e.producers[e.consumers[c].producer.to_u64()].feeds)) }
+    if !e.consumers[c].paused { e.refresh(c, now) }
+}
+
+/// Asks for a key frame of everything a consumer needs.
+pub fn Engine.refresh(mut e: Engine, c: u64, now: u64) {
+    let p = e.consumers[c].producer.to_u64()
+    if e.consumers[c].shape == TYPE_PIPE {
+        for s in 0..e.consumers[c].outs.len() { e.want_key_frame(p, s, now) }
+        return
+    }
+    // One that gets nothing for lack of bandwidth asks once there is some. Until then its browser
+    // goes on asking, and key frames that nobody is sent make the lowest layer look too expensive.
+    if e.consumers[c].is_layered() && e.consumers[c].outs[0].sel.target() is .None { return }
+    let s = e.consumers[c].source()
+    if e.consumers[c].outs[0].sel.key_from() is .Some(better) { s = better }
+    e.want_key_frame(p, s, now)
+}
+
+/// Sends a datagram that is already sealed, or needs no sealing.
+pub fn Engine.send_raw(mut e: Engine, t: u64, d: Dest, data: [u8], now: u64, mut tx: Tx) {
+    let at = tx.reserve(data.len, d)
+    let _ = std.slice.copy_bytes(mut tx.buf[at..at + data.len], data)
+    tx.commit(data.len, d)
+    e.transports[t].sent.add(data.len, now)
+}
+
+priv fn Engine.learn(mut e: Engine, t: u64, rtcp: bool, from_: Addr, now: u64) {
+    if rtcp {
+        e.transports[t].remote_rtcp = from_
+        e.events.push(.RtcpTuple(t.to_u32()))
+        return
+    }
+    e.transports[t].remote = from_
+    if e.transports[t].mux { e.transports[t].remote_rtcp = from_ }
+    e.events.push(.Tuple(t.to_u32()))
+    e.opened(t, now)
+}
+
+/// Handles one RTP packet and returns whether it authenticated.
+pub fn Engine.receive_rtp(mut e: Engine, t: u64, data: [u8], now: u64) -> bool {
+    // Applications and TCP peers can hand over more than a subscriber could be sent.
+    if data.len > SLOT { return false }
+    let .Some(h) = rtp_parse(data) else { return false }
+    let route = find_route(e.transports[t].routes, h.ssrc)
+    // A stream seen for the first time starts at rollover counter zero.
+    let index = h.seq.to_u64()
+    if route is .Some(r) {
+        let p = r.producer.to_u64()
+        let i = r.stream.to_u64()
+        let w = if r.rtx { e.producers[p].streams[i].rtx_window } else { e.producers[p].streams[i].window }
+        index = w.guess(h.seq)
+        if !w.is_fresh(index) {
+            // Only without SRTP, whose keys allow each number once, may a sender start over.
+            if e.transports[t].srtp || r.rtx || !w.is_ancient(index) || now < e.producers[p].streams[i].last_us + RESTART_US { return false }
+            index += 0x1_0000
+            e.producers[p].streams[i].rtx_window = Window.new()
+        }
+    }
+    e.plain.clear()
+    if e.transports[t].srtp {
+        let ok = false
+        if e.transports[t].rx_key is .Some(k) { ok = k.view().open_rtp(data[..h.payload], h.ssrc, index, data[h.payload..], mut e.plain) }
+        if !ok {
+            e.transports[t].rejected += 1
+            return false
+        }
+    } else {
+        e.plain.push_bytes(data[h.payload..])
+    }
+    let len = e.plain.len()
+    if h.padded && len > 0 {
+        let pad = e.plain.view_of()[len - 1].to_u64()
+        if pad > len { return true }
+        len -= pad
+    }
+    let r = Route { ssrc: 0, producer: 0, stream: 0, rtx: false }
+    let x = Exts { at: [0; 11], len: [0; 11] }
+    if route is .Some(known) {
+        r = known
+        x = h.find_exts(e.producers[r.producer.to_u64()].params.exts, data)
+    } else {
+        x = h.find_exts(e.transports[t].exts, data)
+        let .Some(learned) = e.learn_route(t, h, x, data) else {
+            e.note_arrival(t, x, data, h.ssrc, now)
+            return true
+        }
+        r = learned
+    }
+    e.note_arrival(t, x, data, h.ssrc, now)
+    e.ingest(t, r, h, x, data, index, len, now)
+    true
+}
+
+/// Finds which stream an unknown SSRC belongs to, by the MID and RID it carries.
+priv fn Engine.learn_route(mut e: Engine, t: u64, h: Rtp, x: Exts, data: [u8]) -> Option<Route> {
+    let owner = NONE
+    if x.has(EXT_MID) { owner = named(e.transports[t].mids, x.of(EXT_MID, data)) }
+    let is_repair = x.has(EXT_RRID)
+    let rid = if is_repair { x.of(EXT_RRID, data) } else { x.of(EXT_RID, data) }
+    if owner == NONE && rid.len > 0 { owner = named(e.transports[t].rids, rid) }
+    if owner == NONE { return .None }
+    let p = owner.to_u64()
+    let rtx = e.producers[p].rtx_pts[h.pt.to_u64()] != 255
+    let n = e.producers[p].streams.len()
+    for s in 0..n {
+        let ours = if rid.len > 0 { e.producers[p].streams[s].rid == rid } else { n == 1 && e.producers[p].streams[s].rid.is_empty() }
+        if !ours { continue }
+        let taken = if rtx { e.producers[p].streams[s].rtx_ssrc } else { e.producers[p].streams[s].ssrc }
+        // One stream keeps its SSRC for life, so a second one with the same name is a mistake.
+        if taken != 0 { return .None }
+        let r = Route { ssrc: h.ssrc, producer: owner, stream: s.to_u16(), rtx }
+        if !add_route(mut e.transports[t].routes, r) { return .None }
+        if rtx { e.producers[p].streams[s].rtx_ssrc = h.ssrc } else { e.producers[p].streams[s].ssrc = h.ssrc }
+        return .Some(r)
+    }
+    .None
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool { a == b }
+
+priv fn named(names: [(str, u32)], name: [u8]) -> u32 {
+    for n in names {
+        if same_bytes(n.0, name) { return n.1 }
+    }
+    NONE
+}
+
+/// Stores an authenticated packet and marks its producer as having something to send.
+/// `e.plain[..len]` is its payload.
+priv fn Engine.ingest(mut e: Engine, t: u64, r: Route, h: Rtp, x: Exts, data: [u8], index: u64, len: u64, now: u64) {
+    let p = r.producer.to_u64()
+    let s = r.stream.to_u64()
+    if r.rtx {
+        e.producers[p].streams[s].rtx_window.accept(index)
+        e.transports[t].rtx_received.add(data.len, now)
+    } else {
+        e.transports[t].rtp_received.add(data.len, now)
+    }
+    if e.producers[p].paused {
+        if !r.rtx && e.producers[p].pts[h.pt.to_u64()] != 255 {
+            // Its sender goes on, so there is a stream to know about, and must not hear that
+            // everything is lost.
+            if !e.producers[p].streams[s].started { e.start_stream(p, s, h.pt, now) }
+            e.producers[p].streams[s].meter.add(h.payload + e.plain.len(), now)
+            let _ = arrive(mut e.producers[p].streams[s], index, h, false, e.producers[p].params.codecs[0].clock, now)
+            e.hear_from(p, s, now)
+        }
+        return
+    }
+    let start: u64 = 0
+    let seq = index
+    let pt = h.pt
+    if r.rtx {
+        // An RTX payload opens with the number of the packet it repeats. Browsers also send
+        // empty ones to probe the network.
+        if len < 2 || !e.producers[p].streams[s].started { return }
+        pt = e.producers[p].rtx_pts[h.pt.to_u64()]
+        if pt == 255 { return }
+        seq = extend_seq(e.producers[p].streams[s].window.top, std.bytes.load_u16_be(e.plain.view_of(), 0))
+        if !e.producers[p].streams[s].window.is_fresh(seq) {
+            e.producers[p].streams[s].rtx_discarded += 1
+            return
+        }
+        start = 2
+        e.producers[p].streams[s].repaired += 1
+    }
+    let out_pt = e.producers[p].pts[pt.to_u64()]
+    if out_pt == 255 {
+        e.producers[p].streams[s].discarded += 1
+        return
+    }
+    if !e.producers[p].streams[s].started { e.start_stream(p, s, pt, now) }
+    let c = e.producers[p].params.codecs[0]
+    // When a repeat arrives says nothing about jitter.
+    let lost_too_much = arrive(mut e.producers[p].streams[s], seq, h, c.nack, if r.rtx { 0 } else { c.clock }, now)
+    // Whole packets, without what SRTP and RTX add.
+    e.producers[p].streams[s].meter.add(h.payload + e.plain.len() - start, now)
+    e.hear_from(p, s, now)
+    e.descriptor.clear()
+    let info = e.producers[p].feeds[s].take(
+        seq, h.ts, h.marker, e.plain.view_of()[start..len], x.of(EXT_DEPENDENCY, data), now, mut e.descriptor,
+    )
+    e.ext.clear()
+    let dd: (u8, u8) = (0, 0)
+    if h.ext_len > 0 { dd = copy_exts(h, x, data, e.descriptor, mut e.ext) }
+    if e.producers[p].tagged && !x.has(EXT_PACKET_ID) {
+        // Numbered here, so that a packet keeps its number on every router it is piped to.
+        e.tag = e.tag.wrapping_add(1)
+        put_tag(mut e.ext, h.ext_two_byte && h.ext_len > 0, e.tag)
+    }
+    if e.producers[p].traces & (TRACE_KEY_FRAME | TRACE_RTP) != 0 { e.trace_arrival(p, h, x, data, info, r.rtx) }
+    e.producers[p].streams[s].log.put(seq, h, out_pt, e.plain.view_of()[start..len], e.ext.view_of(), dd, info, now)
+    if e.producers[p].fresh.is_empty() { e.touched.push(r.producer) }
+    e.producers[p].fresh.push((s.to_u32(), seq))
+    if lost_too_much { e.want_key_frame(p, s, now) }
+    if h.marker && e.producers[p].feeds[s].thin { e.judge(p, now) }
+    if info.has(PKT_KEY) && e.producers[p].feeds[s].state.format.has_key_frames() {
+        drop_before(mut e.producers[p].streams[s], seq)
+        // Whoever still needs one after this asks again. A second key frame costs a browser that
+        // sends simulcast one of every layer, at the worst moment.
+        e.producers[p].streams[s].ask_at = 0
+        e.producers[p].streams[s].unanswered = 0
+    }
+    // A new gap is asked for as soon as the batch is done.
+    if e.producers[p].streams[s].missing.len() > 0 { e.wake(t, first_ask(e.producers[p].streams[s], e.transports[t].patience())) }
+    if x.has(EXT_AUDIO_LEVEL) && !e.producers[p].observers.is_empty() { e.hear(p, data[x.at[EXT_AUDIO_LEVEL].to_u64()] & 0x7f, now) }
+    if x.has(EXT_ORIENTATION) {
+        let v = data[x.at[EXT_ORIENTATION].to_u64()] | 0x80
+        if v != e.producers[p].orientation {
+            e.producers[p].orientation = v
+            e.events.push(.Orientation(r.producer))
+        }
+    }
+}
+
+/// Notes that a stream sent something. One that was silent is as good as new at once, and not only
+/// with the next report.
+@inline
+priv fn Engine.hear_from(mut e: Engine, p: u64, s: u64, now: u64) {
+    e.producers[p].streams[s].last_us = now
+    if e.producers[p].streams[s].score != 0 { return }
+    e.producers[p].streams[s].score = 10
+    e.score_changed(p)
+}
+
+/// The first packet of a stream: it exists for the application from now on.
+priv fn Engine.start_stream(mut e: Engine, p: u64, s: u64, pt: u8, now: u64) {
+    e.producers[p].streams[s].started = true
+    e.producers[p].streams[s].pt = pt
+    e.producers[p].streams[s].score = 10
+    e.events.push(.ProducerScore(p.to_u32()))
+    for i in 0..e.producers[p].consumers.len() {
+        let c = e.producers[p].consumers[i]
+        e.events.push(.ConsumerScore(c))
+        e.share_soon(e.consumers[c.to_u64()].transport.to_u64(), now)
+        e.start_reports(e.consumers[c.to_u64()].transport.to_u64(), now)
+    }
+    let t = e.producers[p].transport.to_u64()
+    // Chromium drops the stream's names from its packets when the first report arrives, and with
+    // that probes the network once more. A second after its last probe it no longer follows the
+    // result up, and starts at a fraction of what the path can take. RFC 3550 section 6.2 also
+    // has the first report wait half as long.
+    let soon = now + RTCP_INTERVAL_US / 2
+    if e.transports[t].next_rtcp == 0 || e.transports[t].next_rtcp > soon { e.transports[t].next_rtcp = soon }
+    e.start_reports(t, now)
+}
+
+/// Copies the extensions consumers should see, renumbered to mediasoup's canonical ids, and returns
+/// where the dependency descriptor landed. MID, RID and congestion control belong to one hop and are
+/// left out.
+priv fn copy_exts(h: Rtp, x: Exts, data: [u8], descriptor: [u8], mut out: std.bytes.Bytes) -> (u8, u8) {
+    let dd: (u8, u8) = (0, 0)
+    for uri in EXT_AUDIO_LEVEL..EXT_COUNT {
+        let value = if uri == EXT_DEPENDENCY && descriptor.len > 0 { descriptor } else { x.of(uri, data) }
+        let n = value.len
+        if n == 0 || out.len() + n + 2 > MAX_EXT { continue }
+        if h.ext_two_byte {
+            out.push_byte(uri.to_u8() + 1)
+            out.push_byte(n.to_u8())
+        } else {
+            out.push_byte(((uri.to_u8() + 1) << 4) | (n - 1).to_u8())
+        }
+        // The descriptor comes second at the latest, so its place always fits a byte.
+        if uri == EXT_DEPENDENCY { dd = (out.len().to_u8(), n.to_u8()) }
+        out.push_bytes(value)
+    }
+    dd
+}
+
+priv fn put_tag(mut out: std.bytes.Bytes, two: bool, tag: u32) {
+    let id = EXT_PACKET_ID.to_u8() + 1
+    if two {
+        out.push_byte(id)
+        out.push_byte(4)
+    } else {
+        out.push_byte((id << 4) | 3)
+    }
+    out.push_u32_be(tag)
+}
+
+/// Updates loss and jitter for an accepted packet. Returns whether the loss is too big to repair.
+priv fn arrive(mut s: Stream, seq: u64, h: Rtp, nack: bool, clock: u32, now: u64) -> bool {
+    let big = false
+    if s.packets == 0 {
+        s.first = seq
+    } else if seq > s.window.top + LEAP_MOST {
+        // Its sender started over, and what lies between was never sent.
+        s.first += seq - s.window.top - 1
+        s.missing.clear()
+        big = nack
+    } else if seq > s.window.top + 1 && nack {
+        let gap = seq - s.window.top - 1
+        if gap > NACK_MAX_GAP || s.missing.len() + gap > MISSING_MAX {
+            s.missing.clear()
+            big = true
+        } else {
+            for q in s.window.top + 1..seq { s.missing.push(Missing { seq: q, sent_us: 0, tries: 0 }) }
+        }
+    } else if seq < s.window.top && s.missing.len() > 0 {
+        s.missing.retain({ m => m.seq != seq })
+    }
+    s.window.accept(seq)
+    s.packets += 1
+    if clock > 0 {
+        // RFC 3550 A.8, in RTP units scaled by 16.
+        let transit = rtp_ticks(now, clock).wrapping_sub(h.ts).to_u64()
+        if s.packets > 1 {
+            let d = transit.wrapping_sub(s.transit) & 0xffff_ffff
+            if d > 0x7fff_ffff { d = 0x1_0000_0000 - d }
+            s.jitter = s.jitter + d - ((s.jitter + 8) >> 4)
+        }
+        s.transit = transit
+    }
+    big
+}
+
+/// Marks every transport that must hear about the batch just received. Returns how many.
+pub fn Engine.plan(mut e: Engine) -> u64 {
+    for i in 0..e.touched.len() {
+        let p = e.touched[i].to_u64()
+        for j in 0..e.producers[p].consumers.len() {
+            let c = e.producers[p].consumers[j]
+            if e.consumers[c.to_u64()].paused { continue }
+            let t = e.consumers[c.to_u64()].transport
+            if e.transports[t.to_u64()].pending.is_empty() { e.dirty.push(t) }
+            e.transports[t.to_u64()].pending.push(c)
+        }
+    }
+    e.dirty.len()
+}
+
+/// Whether a transport can send media yet, and where to.
+@inline
+pub fn Engine.dest(e: Engine, t: u64) -> Option<Dest> {
+    if e.transports[t].srtp && e.transports[t].tx_key is .None { return .None }
+    let direct = e.transports[t].kind == TRANSPORT_DIRECT
+    if !direct && e.transports[t].stream == NONE && !e.transports[t].remote.is_set() { return .None }
+    .Some(Dest { fd: e.transports[t].fd, to: e.transports[t].remote, stream: e.transports[t].stream, owner: t.to_u32() + 1 })
+}
+
+/// Writes everything planned subscriber `i` is owed into `tx`.
+pub fn Engine.send_to(mut e: Engine, i: u64, now: u64, mut tx: Tx) {
+    let t = e.dirty[i].to_u64()
+    let to = e.dest(t)
+    if to is .Some(d) {
+        let before = tx.at
+        e.transports[t].set_pace()
+        for j in 0..e.transports[t].pending.len() {
+            let c = e.transports[t].pending[j].to_u64()
+            let p = e.consumers[c].producer.to_u64()
+            for o in 0..e.consumers[c].outs.len() { e.forward(c, p, o, t, d, now, mut tx) }
+            if e.consumers[c].is_layered() && e.consumers[c].outs[0].sel.has_news() { e.events.push(.LayersChanged(c.to_u32())) }
+            if e.consumers[c].shape != TYPE_PIPE && e.consumers[c].outs[0].sel.key_from() is .Some(s) { e.want_key_frame(p, s, now) }
+        }
+        e.transports[t].sent.add(tx.at - before, now)
+        e.transports[t].rtp_sent.add(tx.at - before, now)
+        e.sign(t, mut tx)
+        if !e.transports[t].bwe.is_empty() { e.wake(t, std.num.min(e.transports[t].bwe[0].due, e.transports[t].pacer.due)) }
+    }
+    e.transports[t].pending.clear()
+}
+
+/// Signs what was written for a transport since the last time. Everything that calls
+/// [[write_sealed]] must end with this: HMAC-SHA1 is far cheaper for many packets at once.
+@inline
+fn Engine.sign(mut e: Engine, t: u64, mut tx: Tx) {
+    if tx.unsigned.is_empty() { return }
+    if e.transports[t].tx_key is .Some(k) { k.view().sign_rtp(mut tx.buf, tx.unsigned) }
+    tx.unsigned.clear()
+}
+
+/// Offers a consumer's stream `o` the batch. A pipe forwards every stream as it is; other consumers
+/// receive one, made from all of them.
+priv fn Engine.forward(mut e: Engine, c: u64, p: u64, o: u64, t: u64, d: Dest, now: u64, mut tx: Tx) {
+    let pipe = e.consumers[c].shape == TYPE_PIPE
+    for q in 0..e.producers[p].fresh.len() {
+        let f = e.producers[p].fresh[q]
+        if pipe && f.0.to_u64() != o { continue }
+        let again = e.offer(c, p, f.0.to_u64(), o, f.1, t, d, now, mut tx)
+        // A key frame's first packet may arrive after others of its own.
+        for i in 0..again {
+            let seq = f.1 + 1 + i
+            if e.producers[p].streams[f.0.to_u64()].log.find(seq) is .None { continue }
+            // Sent now as well as in its turn, it would have two stamps under one nonce.
+            if !is_among(e.producers[p].fresh[q + 1..], f.0, seq) { let _ = e.offer(c, p, f.0.to_u64(), o, seq, t, d, now, mut tx) }
+        }
+    }
+}
+
+priv fn is_among(fresh: [(u32, u64)], stream: u32, seq: u64) -> bool {
+    for f in fresh { if f.0 == stream && f.1 == seq { return true } }
+    false
+}
+
+/// Sends one packet if the consumer wants it, and returns how many after it must be offered again.
+priv fn Engine.offer(mut e: Engine, c: u64, p: u64, s: u64, o: u64, seq: u64, t: u64, d: Dest, now: u64, mut tx: Tx) -> u64 {
+    let .Some(entry) = e.producers[p].streams[s].log.find(seq) else { return 0 }
+    let pipe = e.consumers[c].shape == TYPE_PIPE
+    let pick = if pipe {
+        e.consumers[c].outs[o].sel.offer(e.producers[p].feeds[o..o + 1], 0, seq, entry.ts, entry.info, entry.at_us)
+    } else {
+        e.consumers[c].outs[o].sel.offer(e.producers[p].feeds, s, seq, entry.ts, entry.info, entry.at_us)
+    }
+    if !pick.send { return pick.again.to_u64() }
+    e.consumers[c].outs[o].packets += 1
+    e.consumers[c].outs[o].octets += entry.len.to_u64()
+    if e.consumers[c].kind == KIND_VIDEO {
+        let size = entry.len + entry.ext_len.to_u32() + HELD_HEAD
+        if e.transports[t].pacer.hold(Held { consumer: c.to_u32(), stream: o.to_u32(), ssrc: e.consumers[c].outs[o].ssrc, size, out: pick.out, by: now + HELD_MOST_US / 2 }, now) {
+            return pick.again.to_u64()
+        }
+    }
+    let at = tx.at
+    e.write_media(c, p, s, o, entry, pick.stretch, pick.out, t, d, now, mut tx)
+    if e.transports[t].kind == TRANSPORT_DIRECT && tx.at > at {
+        e.transports[t].sent.add(tx.at - at, now)
+        e.transports[t].rtp_sent.add(tx.at - at, now)
+        e.hand_over(c, at, mut tx)
+    }
+    pick.again.to_u64()
+}
+
+/// Writes a packet that a consumer has not been sent before.
+@inline
+fn Engine.write_media(
+    mut e: Engine, c: u64, p: u64, s: u64, o: u64, entry: Entry, stretch: Stretch, out: u64, t: u64, d: Dest, now: u64, mut tx: Tx,
+) {
+    let at = tx.at
+    write_packet(mut e.producers[p].streams[s].log, entry, e.consumers[c], o, stretch, out, mut e.transports[t], d, now, mut tx)
+    if tx.at > at {
+        e.consumers[c].outs[o].meter.add(tx.at - at - e.transports[t].tag() - if d.stream == NONE { 0 } else { 2 }, now)
+    }
+    if e.consumers[c].traces & (TRACE_KEY_FRAME | TRACE_RTP) != 0 { e.trace_sent(c, at, d, entry, false, tx) }
+}
+
+@cold
+priv fn Engine.trace_sent(mut e: Engine, c: u64, before: u64, d: Dest, entry: Entry, rtx: bool, tx: Tx) {
+    // On a TCP connection each packet has its length in front.
+    let at = if d.stream == NONE { before } else { before + 2 }
+    if tx.at < at + 12 { return }
+    e.trace_departure(c, tx.buf[at..tx.at], tx.at - at, entry.len.to_u64(), entry.info, rtx)
+}
+
+/// Gives a direct consumer's packet to the application instead of a socket.
+fn Engine.hand_over(mut e: Engine, c: u64, at: u64, mut tx: Tx) {
+    e.events.push(.Rtp { consumer: c.to_u32(), data: tx.buf.slice(at, tx.at) })
+    tx.take_back(at)
+}
+
+/// Forgets the batch once every planned subscriber has been written.
+pub fn Engine.finish(mut e: Engine) {
+    e.dirty.clear()
+    for i in 0..e.touched.len() {
+        let p = e.touched[i].to_u64()
+        e.producers[p].fresh.clear()
+    }
+    e.touched.clear()
+}
+
+/// What differs between a logged packet and the one a consumer gets.
+@derive(Copy)
+struct Face {
+    ssrc: u32
+    pt: u8
+    /// The outgoing number, extended.
+    index: u64
+    ts: u32
+    marker: bool
+}
+
+/// Builds a consumer's RTP header. Apart from the stamp it depends only on the packet and the
+/// consumer, so resending a packet under the same number yields the same bytes. AES-GCM needs that.
+@inline
+priv fn write_header(mut h: [u8; 320], c: Consumer, entry: Entry, ext: [u8], stretch: Stretch, f: Face, stamp: Stamp) -> u64 {
+    h[0] = 0x80
+    h[1] = if f.marker { f.pt | 0x80 } else { f.pt }
+    h[2] = (f.index >> 8).to_u8()
+    h[3] = f.index.to_u8()
+    put_be32(mut h, 4, f.ts)
+    put_be32(mut h, 8, f.ssrc)
+    if ext.len == 0 && c.mid_id == 0 && stamp.number_id == 0 && stamp.time_id == 0 { return 12 }
+    let two = entry.two_byte && ext.len > 0
+    let at: u64 = 16
+    if c.mid_id != 0 {
+        let n = c.mid.len()
+        if two {
+            h[at] = c.mid_id
+            h[at + 1] = n.to_u8()
+            at += 2
+        } else {
+            h[at] = (c.mid_id << 4) | (n - 1).to_u8()
+            at += 1
+        }
+        let _ = std.slice.copy_bytes(mut h[at..at + n], c.mid)
+        at += n
+    }
+    at = stamp.put(mut h, at, two)
+    if ext.len > 0 {
+        let _ = std.slice.copy_bytes(mut h[at..at + ext.len], ext)
+        if entry.dd_len != 0 {
+            let dd = at + entry.dd_at.to_u64()
+            stretch.patch_descriptor(entry.info, mut h[dd..dd + entry.dd_len.to_u64()])
+        }
+        at += ext.len
+    }
+    while at % 4 != 0 {
+        h[at] = 0
+        at += 1
+    }
+    h[0] = 0x90
+    h[12] = if two { 0x10 } else { 0xbe }
+    h[13] = if two { 0 } else { 0xde }
+    h[14] = 0
+    h[15] = ((at - 16) / 4).to_u8()
+    at
+}
+
+@inline
+fn put_be32(mut h: [u8; 320], at: u64, v: u32) {
+    h[at] = (v >> 24).to_u8()
+    h[at + 1] = (v >> 16).to_u8()
+    h[at + 2] = (v >> 8).to_u8()
+    h[at + 3] = v.to_u8()
+}
+
+priv fn write_packet(
+    mut log: Log, entry: Entry, c: Consumer, o: u64, stretch: Stretch, out: u64, mut t: Transport, d: Dest, now: u64, mut tx: Tx,
+) {
+    let base = entry.pos % log.bytes.len() + HEADROOM
+    let mid = base + entry.len.to_u64()
+    stretch.patch_payload(entry.info, mut log.bytes[base..mid])
+    let h: [u8; 320] = [0; 320]
+    let f = Face {
+        ssrc: c.outs[o].ssrc, pt: entry.pt, index: out, ts: entry.ts.wrapping_add(stretch.ts), marker: stretch.marks(entry.info, entry.marker),
+    }
+    let stamp = t.stamp(c, c.outs[o].rtx_ssrc != 0, now)
+    let n = write_header(mut h, c, entry, log.bytes[mid..mid + entry.ext_len.to_u64()], stretch, f, stamp)
+    t.note(stamp, write_sealed(h[..n], f.ssrc, out, log.bytes[base..mid], t, d, mut tx))
+}
+
+/// Encrypts one packet into `tx` and returns its size. [[Engine.sign]] completes it.
+fn write_sealed(h: [u8], ssrc: u32, index: u64, payload: [u8], t: Transport, d: Dest, mut tx: Tx) -> u64 {
+    let n = h.len
+    let total = n + payload.len + t.tag()
+    let at = tx.reserve(total, d)
+    let _ = std.slice.copy_bytes(mut tx.buf[at..at + n], h)
+    if t.srtp {
+        let .Some(k) = t.tx_key else { return 0 }
+        if !k.view().encrypt_rtp(h, ssrc, index, payload, mut tx.buf[at + n..at + total]) { return 0 }
+        if k.view().signs_apart() { tx.unsigned.push(Unsigned { at: at.to_u32(), len: (n + payload.len).to_u32(), roc: (index >> 16).to_u32() }) }
+    } else if payload.len > 0 {
+        let _ = std.slice.copy_bytes(mut tx.buf[at + n..at + total], payload)
+    }
+    tx.commit(total, d)
+    total
+}
+
+/// Bytes SRTP adds to each packet a transport sends.
+@inline
+priv fn Transport.tag(t: Transport) -> u64 { if t.tx_key is .Some(k) { k.view().tag } else { 0 } }
+
+/// Payload type a consumer's repairs use for media of type `pt`, or 255.
+priv fn rtx_pt_of(c: Consumer, pt: u8) -> u8 {
+    for x in c.codecs {
+        if x.0 == pt { return x.1 }
+    }
+    255
+}
+
+/// Writes a packet a consumer was sent once more, straight from the shared log, if it is still there.
+fn Engine.repeat(mut e: Engine, c: u64, o: u64, seq16: u16, d: Dest, now: u64, mut tx: Tx) {
+    let out = extend_seq(e.consumers[c].outs[o].sel.top_out, seq16)
+    let .Some(found) = e.consumers[c].outs[o].sel.unmap(out) else { return }
+    let stretch = found.0
+    let p = e.consumers[c].producer.to_u64()
+    let t = e.consumers[c].transport.to_u64()
+    let s = if e.consumers[c].shape == TYPE_PIPE { o } else { stretch.stream() }
+    let .Some(entry) = e.producers[p].streams[s].log.find(found.1) else {
+        // Its receiver was cut off for so long that only a key frame helps. Browsers go on asking for
+        // the packets, and for a key frame only once they have shown nothing new for three seconds.
+        let key = e.consumers[c].outs[o].sel.key_out
+        if key != 0 && out >= key && e.producers[p].streams[s].log.forgot(found.1) {
+            if e.consumers[c].shape == TYPE_PIPE { e.want_key_frame(p, s, now) } else { e.refresh(c, now) }
+        }
+        return
+    }
+    // What looked like a loss may have been a layer this consumer does not get.
+    if !stretch.takes(entry.info) { return }
+    let before = tx.at
+    let ssrc = e.consumers[c].outs[o].rtx_ssrc
+    let pt = rtx_pt_of(e.consumers[c], entry.pt)
+    if ssrc == 0 || pt == 255 {
+        // Its stamp would be another one under the same nonce.
+        if (ssrc != 0 || !e.consumers[c].repeats) && e.transports[t].is_gcm() { return }
+        write_packet(mut e.producers[p].streams[s].log, entry, e.consumers[c], o, stretch, out, mut e.transports[t], d, now, mut tx)
+    } else {
+        e.consumers[c].outs[o].rtx_seq += 1
+        let f = Face {
+            ssrc, pt, index: e.consumers[c].outs[o].rtx_seq, ts: entry.ts.wrapping_add(stretch.ts), marker: stretch.marks(entry.info, entry.marker),
+        }
+        write_rtx(mut e.producers[p].streams[s].log, entry, e.consumers[c], stretch, seq16, f, mut e.transports[t], d, now, mut tx)
+    }
+    if e.consumers[c].traces & (TRACE_KEY_FRAME | TRACE_RTP) != 0 { e.trace_sent(c, before, d, entry, ssrc != 0 && pt != 255, tx) }
+}
+
+/// Sends a logged packet as RTX: its original number goes in the spare bytes before its payload.
+priv fn write_rtx(
+    mut log: Log, entry: Entry, c: Consumer, stretch: Stretch, seq16: u16, f: Face, mut t: Transport, d: Dest, now: u64, mut tx: Tx,
+) {
+    let base = entry.pos % log.bytes.len()
+    let mid = base + HEADROOM + entry.len.to_u64()
+    log.bytes[base] = (seq16 >> 8).to_u8()
+    log.bytes[base + 1] = seq16.to_u8()
+    stretch.patch_payload(entry.info, mut log.bytes[base + HEADROOM..mid])
+    let h: [u8; 320] = [0; 320]
+    let stamp = t.stamp(c, true, now)
+    let n = write_header(mut h, c, entry, log.bytes[mid..mid + entry.ext_len.to_u64()], stretch, f, stamp)
+    t.note(stamp, write_sealed(h[..n], f.ssrc, f.index, log.bytes[base..mid], t, d, mut tx))
+}
+
+/// Whether an authentic RTCP packet is not a replay, and notes it. Every SSRC numbers its packets by
+/// itself (RFC 3711 section 3.2.3), and a browser reports under one for each stream it sends.
+priv fn Transport.is_new_rtcp(mut t: Transport, ssrc: u32, index: u64) -> bool {
+    let low: u64 = 0
+    let high = t.rtcp_windows.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.rtcp_windows[mid].0 < ssrc { low = mid + 1 } else { high = mid }
+    }
+    if low == t.rtcp_windows.len() || t.rtcp_windows[low].0 != ssrc {
+        // Streams come and go in a long call. Forgetting one lets it be replayed, which does little.
+        if t.rtcp_windows.len() == RTCP_SENDERS {
+            let _ = try t.rtcp_windows.remove(low % RTCP_SENDERS)
+            return t.is_new_rtcp(ssrc, index)
+        }
+        let _ = try t.rtcp_windows.insert(low, (ssrc, Window.new()))
+    }
+    if !t.rtcp_windows[low].1.is_fresh(index) { return false }
+    t.rtcp_windows[low].1.accept(index)
+    true
+}
+
+/// Handles one compound RTCP packet and returns whether it authenticated.
+pub fn Engine.receive_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) -> bool {
+    e.rtcp.clear()
+    if e.transports[t].srtp {
+        let index: Option<u32> = .None
+        if e.transports[t].rx_key is .Some(k) { index = k.view().open_rtcp(data, mut e.rtcp) }
+        let .Some(i) = index else {
+            e.transports[t].rejected += 1
+            return false
+        }
+        if !e.transports[t].is_new_rtcp(std.bytes.load_u32_be(data, 4), i.to_u64()) { return false }
+    } else {
+        e.rtcp.push_bytes(data)
+    }
+    let items: Vec<Rtcp> = []
+    rtcp_each(e.rtcp) { item => items.push(item) }
+    for item in items { e.handle_rtcp(t, item, now, mut tx) }
+    e.sign(t, mut tx)
+    true
+}
+
+/// A round trip in microseconds. None at all stands for not knowing, and between workers of one
+/// machine it can be less than the clock tells.
+priv fn trip_us(rtt: u32) -> u64 { std.num.max(rtt, 1).to_u64() * 1_000_000 / 65536 }
+
+priv fn Engine.handle_rtcp(mut e: Engine, t: u64, item: Rtcp, now: u64, mut tx: Tx) {
+    match item {
+        .Sender { ssrc, ntp, rtp, packets, octets } => {
+            let .Some(r) = find_route(e.transports[t].routes, ssrc) else { return }
+            if r.rtx { return }
+            let p = r.producer.to_u64()
+            let s = r.stream.to_u64()
+            e.trace(.Producer, p, TRACE_SR, false, .Clock { ssrc, ntp, rtp, packets, octets })
+            e.producers[p].streams[s].sr_ntp = ntp
+            e.producers[p].streams[s].sr_rtp = rtp
+            e.producers[p].streams[s].sr_at = now
+            e.producers[p].feeds[s].sr_ntp = ntp
+            e.producers[p].feeds[s].sr_rtp = rtp
+        }
+        .Report { ssrc, lost: reported, total_lost, top, jitter, lsr, dlsr } => {
+            let .Some(r) = find_route(e.transports[t].outs, ssrc) else { return }
+            if r.rtx { return }
+            let c = r.producer.to_u64()
+            let o = r.stream.to_u64()
+            let lost = e.consumers[c].outs[o].own_loss(reported, total_lost, top)
+            e.consumers[c].outs[o].fraction = lost
+            e.consumers[c].outs[o].jitter = jitter
+            if lsr != 0 {
+                let ours = (ntp_of(now + e.epoch) >> 16).to_u32()
+                let rtt = ours.wrapping_sub(lsr).wrapping_sub(dlsr)
+                // Clock steps can make this negative, which reads as a huge number.
+                if rtt < 0x8000_0000 {
+                    e.consumers[c].outs[o].rtt_us = trip_us(rtt)
+                    e.transports[t].rtt_us = trip_us(rtt)
+                    let s = if e.consumers[c].shape == TYPE_PIPE { o } else { e.consumers[c].source() }
+                    e.producers[e.consumers[c].producer.to_u64()].streams[s].log.keep_for(trip_us(rtt), now)
+                }
+            }
+            if !e.transports[t].bwe.is_empty() {
+                e.transports[t].bwe[0].report(lost.to_u64(), e.consumers[c].outs[o].rtt_us, now)
+                e.share_next(t, now)
+            }
+            let score = score_of(256, lost.to_u64(), 0)
+            if score != e.consumers[c].outs[o].score {
+                e.consumers[c].outs[o].score = score
+                e.events.push(.ConsumerScore(r.producer))
+            }
+        }
+        .Bye { ssrc } => {
+            let .Some(r) = find_route(e.transports[t].routes, ssrc) else { return }
+            if r.rtx { return }
+            let p = r.producer.to_u64()
+            let s = r.stream.to_u64()
+            // It counts as silent until its next packet.
+            e.producers[p].streams[s].last_us = 0
+            e.producers[p].streams[s].sr_at = 0
+            if e.producers[p].streams[s].score != 0 {
+                e.producers[p].streams[s].score = 0
+                e.score_changed(p)
+            }
+        }
+        .PeerClock { ssrc, ntp } => e.transports[t].peer_clock = (ssrc, (ntp >> 16).to_u32(), now)
+        .Answer { ssrc: _, asked, held } => {
+            let rtt = (ntp_of(now + e.epoch) >> 16).to_u32().wrapping_sub(asked).wrapping_sub(held)
+            if asked != 0 && rtt < 0x8000_0000 { e.transports[t].rtt_us = trip_us(rtt) }
+        }
+        .Arrivals { at, len } => {
+            if e.transports[t].bwe.is_empty() { return }
+            if e.transports[t].bwe[0].feedback(e.rtcp.view_of()[at..at + len], now) { e.share_next(t, now) }
+        }
+        .Remb { bps } => {
+            if e.transports[t].bwe.is_empty() { return }
+            e.transports[t].bwe[0].remb(bps, now)
+            e.share_next(t, now)
+        }
+        .Nack { ssrc, pid, mask } => {
+            let .Some(r) = find_route(e.transports[t].outs, ssrc) else { return }
+            if r.rtx { return }
+            let c = r.producer.to_u64()
+            let o = r.stream.to_u64()
+            e.trace(.Consumer, c, TRACE_NACK, false, .Nothing)
+            e.consumers[c].outs[o].nacks += 1
+            e.consumers[c].outs[o].nacked += 1 + mask.popcount().to_u64()
+            e.ask_repeat(t, c, o, pid, now)
+            for i in 0..16u16 {
+                if (mask >> i) & 1 == 1 { e.ask_repeat(t, c, o, pid.wrapping_add(i + 1), now) }
+            }
+            e.send_waiting(t, now, mut tx)
+        }
+        .KeyFrame { ssrc, fir } => {
+            let .Some(r) = find_route(e.transports[t].outs, ssrc) else { return }
+            let c = r.producer.to_u64()
+            let o = r.stream.to_u64()
+            e.trace(.Consumer, c, if fir { TRACE_FIR } else { TRACE_PLI }, false, .Stream(ssrc))
+            if fir { e.consumers[c].outs[o].firs += 1 } else { e.consumers[c].outs[o].plis += 1 }
+            if e.consumers[c].shape == TYPE_PIPE { e.want_key_frame(e.consumers[c].producer.to_u64(), o, now) } else { e.refresh(c, now) }
+        }
+    }
+}
+
+/// Sends an application's own RTCP packet, for direct transports.
+pub fn Engine.inject_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) {
+    e.transports[t].received.add(data.len, now)
+    if is_rtcp(data) { let _ = e.receive_rtcp(t, data, now, mut tx) }
+}
+
+/// Seals and queues the compound packet in `e.rtcp`.
+fn Engine.send_rtcp(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+    if e.transports[t].kind == TRANSPORT_DIRECT {
+        // The empty report is there for peers that want every packet to begin with one (RFC 3550
+        // section 6.1). Applications look for a request in the first place.
+        let packet = e.rtcp.view_of()
+        let start: u64 = if packet.len > EMPTY_RR && packet[0] & 31 == 0 && packet[1] == RTCP_RR { EMPTY_RR } else { 0 }
+        e.transports[t].sent.add(packet.len - start, now)
+        e.events.push(.Rtcp { transport: t.to_u32(), data: packet[start..].to_vec() })
+        return
+    }
+    if e.transports[t].stream == NONE && !e.transports[t].remote_rtcp.is_set() { return }
+    e.sealed.clear()
+    if e.transports[t].srtp {
+        let index = e.transports[t].rtcp_out + 1
+        let ok = false
+        if e.transports[t].tx_key is .Some(k) { ok = k.view().seal_rtcp(index, e.rtcp, mut e.sealed) }
+        if !ok { return }
+        e.transports[t].rtcp_out = index
+    } else {
+        e.sealed.push_bytes(e.rtcp)
+    }
+    let d = Dest { fd: e.transports[t].rtcp_fd, to: e.transports[t].remote_rtcp, stream: e.transports[t].stream, owner: t.to_u32() + 1 }
+    let n = e.sealed.len()
+    let at = tx.reserve(n, d)
+    let _ = std.slice.copy_bytes(mut tx.buf[at..at + n], e.sealed)
+    tx.commit(n, d)
+    e.transports[t].sent.add(n, now)
+}
+
+/// Makes sure transport `t`'s timers run by `at`.
+pub fn Engine.wake(mut e: Engine, t: u64, at: u64) {
+    if at >= e.transports[t].due { return }
+    e.transports[t].due = at
+    e.timers.push(std.Reverse.new((at, t.to_u32())))
+}
+
+/// When `tick` next has something to do; `u64.MAX` when it never will.
+pub fn Engine.due(e: Engine) -> u64 { if e.timers.peek_view() is .Some(top) { top.value.0 } else { std.u64.MAX } }
+
+/// Runs the timers that are due.
+pub fn Engine.tick(mut e: Engine, now: u64, mut tx: Tx) {
+    loop {
+        let at = e.due()
+        if at == std.u64.MAX { return }
+        let who = if e.timers.peek_view() is .Some(top) { top.value.1 } else { 0 }
+        // Entries that something newer replaced go also before their time, so that they wake nobody.
+        let stale = e.is_stale(at, who)
+        if !stale && at > now { return }
+        let _ = e.timers.pop()
+        if stale { continue }
+        if who & OBSERVER_TIMER != 0 {
+            e.tick_observer((who & ~OBSERVER_TIMER).to_u64(), now)
+            continue
+        }
+        let t = who.to_u64()
+        e.transports[t].due = std.u64.MAX
+        e.run_timers(t, now, mut tx)
+        let next = e.next_due(t)
+        // Never sooner than a millisecond, or a deadline already met would spin.
+        if next != std.u64.MAX { e.wake(t, if next < now + 1000 { now + 1000 } else { next }) }
+    }
+}
+
+priv fn Engine.is_stale(e: Engine, at: u64, who: u32) -> bool {
+    if who & OBSERVER_TIMER != 0 {
+        let o = (who & ~OBSERVER_TIMER).to_u64()
+        return !e.observers[o].live || e.observers[o].next != at
+    }
+    !e.transports[who.to_u64()].live || e.transports[who.to_u64()].due != at
+}
+
+priv fn Engine.run_timers(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+    for i in 0..e.transports[t].producers.len() {
+        let p = e.transports[t].producers[i].to_u64()
+        for s in 0..e.producers[p].streams.len() {
+            if !e.producers[p].streams[s].missing.is_empty() { e.retry_nacks(p, s, now, mut tx) }
+            let ask = e.producers[p].streams[s].ask_at
+            if ask != 0 && ask <= now { e.ask_key_frame(p, s, now, mut tx) }
+        }
+    }
+    if !e.transports[t].sctp.is_empty() && now >= e.transports[t].sctp[0].due() { e.stir(t) }
+    e.run_congestion(t, now, mut tx)
+    if now >= e.transports[t].link_due {
+        e.transports[t].link_due = std.u64.MAX
+        e.links.push(t.to_u32())
+    }
+    if e.transports[t].next_rtcp != 0 && now >= e.transports[t].next_rtcp {
+        e.transports[t].next_rtcp = if e.has_reports(t) { now + RTCP_INTERVAL_US } else { 0 }
+        e.report(t, now, mut tx)
+    }
+}
+
+priv fn Engine.next_due(e: Engine, t: u64) -> u64 {
+    let next = std.num.min(e.transports[t].link_due, e.transports[t].congestion_due())
+    // One that is about to be flushed says after that when it needs waking.
+    if !e.transports[t].sctp.is_empty() && !e.transports[t].stirred { next = std.num.min(next, e.transports[t].sctp[0].due()) }
+    if e.transports[t].next_rtcp != 0 { next = std.num.min(next, e.transports[t].next_rtcp) }
+    for p in e.transports[t].producers {
+        for s in e.producers[p.to_u64()].streams {
+            if s.ask_at != 0 { next = std.num.min(next, s.ask_at) }
+            for m in s.missing { next = std.num.min(next, m.sent_us + e.transports[t].patience()) }
+        }
+    }
+    next
+}

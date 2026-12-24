@@ -1,0 +1,150 @@
+/// What we tell once a second: how well streams arrive, scores, and the clocks of streams we send.
+namespace soup
+
+/// Compound RTCP packets are sent once they reach this size.
+const RTCP_FULL: u64 = 1_100
+
+/// Has a transport report once a second from now on.
+pub fn Engine.start_reports(mut e: Engine, t: u64, now: u64) {
+    if e.transports[t].next_rtcp == 0 { e.transports[t].next_rtcp = now + RTCP_INTERVAL_US }
+    e.wake(t, e.transports[t].next_rtcp)
+}
+
+/// Whether a transport has a stream to report on. Without one its timer would run for nothing.
+fn Engine.has_reports(e: Engine, t: u64) -> bool {
+    for p in e.transports[t].producers { if e.producers[p.to_u64()].is_started() { return true } }
+    for c in e.transports[t].consumers { if e.producers[e.consumers[c.to_u64()].producer.to_u64()].is_started() { return true } }
+    false
+}
+
+/// Once a second: scores, receiver reports for what arrives and sender reports for what leaves.
+pub fn Engine.report(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+    e.rtcp.clear()
+    let blocks: u64 = 0
+    for i in 0..e.transports[t].producers.len() {
+        let p = e.transports[t].producers[i]
+        let changed = false
+        for s in 0..e.producers[p.to_u64()].streams.len() {
+            if e.producers[p.to_u64()].streams[s].last_us == 0 { continue }
+            if blocks == 31 {
+                close_rr(mut e.rtcp, blocks)
+                e.send_rtcp(t, now, mut tx)
+                e.rtcp.clear()
+                blocks = 0
+            }
+            if blocks == 0 { put_empty_rr(mut e.rtcp, 1) }
+            let old = e.producers[p.to_u64()].streams[s].score
+            put_block(mut e.rtcp, mut e.producers[p.to_u64()].streams[s], e.producers[p.to_u64()].shape == TYPE_SIMULCAST, now)
+            blocks += 1
+            if e.producers[p.to_u64()].streams[s].score != old { changed = true }
+        }
+        if changed { e.score_changed(p.to_u64()) }
+        if e.producers[p.to_u64()].shape == TYPE_SIMULCAST { e.judge(p.to_u64(), now) }
+    }
+    if blocks > 0 {
+        close_rr(mut e.rtcp, blocks)
+        put_clock(mut e.rtcp, 1, ntp_of(now + e.epoch))
+        e.send_rtcp(t, now, mut tx)
+        e.rtcp.clear()
+    }
+    let ntp = ntp_of(now + e.epoch)
+    for i in 0..e.transports[t].consumers.len() {
+        let c = e.transports[t].consumers[i].to_u64()
+        if e.consumers[c].is_layered() {
+            let alive = feeds_alive(e.producers[e.consumers[c].producer.to_u64()].feeds, now, SILENT_US)
+            e.consumers[c].outs[0].sel.notice(alive)
+            if e.consumers[c].outs[0].sel.has_news() { e.events.push(.LayersChanged(c.to_u32())) }
+            // A browser short of bandwidth stops its best layer without a word, and until that is
+            // noticed the picture stands still. If the layer is quiet already, do not wait for the
+            // next report.
+            if e.consumers[c].outs[0].sel.layers() is .Some(l) {
+                let gone_at = feeds_heard(e.producers[e.consumers[c].producer.to_u64()].feeds, l.0) + SILENT_US
+                if gone_at > now && gone_at < e.transports[t].next_rtcp { e.transports[t].next_rtcp = gone_at }
+            }
+        }
+        let clock = e.producers[e.consumers[c].producer.to_u64()].params.codecs[0].clock
+        for o in 0..e.consumers[c].outs.len() {
+            let quiet = now.saturating_sub(e.consumers[c].outs[o].sel.last_us)
+            // Most people in a big room are muted. Who sent nothing for two reports is no sender any
+            // more (RFC 3550 section 6.4).
+            if e.consumers[c].outs[o].packets == 0 || quiet > 5 * RTCP_INTERVAL_US / 2 { continue }
+            let ahead = rtp_ticks(quiet, clock)
+            put_sr(
+                mut e.rtcp, e.consumers[c].outs[o].ssrc, ntp, e.consumers[c].outs[o].sel.last_ts.wrapping_add(ahead),
+                e.consumers[c].outs[o].packets.to_u32(), e.consumers[c].outs[o].octets.to_u32(),
+            )
+            put_cname(mut e.rtcp, e.consumers[c].outs[o].ssrc, e.consumers[c].cname)
+            if e.rtcp.len() < RTCP_FULL { continue }
+            e.send_rtcp(t, now, mut tx)
+            e.rtcp.clear()
+        }
+    }
+    if e.rtcp.is_empty() { return }
+    let peer = e.transports[t].peer_clock
+    if peer.2 != 0 { put_answer(mut e.rtcp, 1, peer.0, peer.1, ((now - peer.2) * 65536 / 1_000_000).to_u32()) }
+    e.send_rtcp(t, now, mut tx)
+}
+
+/// Has consumers leave simulcast streams that have become thin, and lets them back to those that
+/// no longer are.
+pub fn Engine.judge(mut e: Engine, p: u64, now: u64) {
+    if !feeds_judge(mut e.producers[p].feeds, now) { return }
+    let alive = feeds_alive(e.producers[p].feeds, now, SILENT_US)
+    for i in 0..e.producers[p].consumers.len() {
+        let c = e.producers[p].consumers[i].to_u64()
+        if !e.consumers[c].is_layered() { continue }
+        e.consumers[c].outs[0].sel.notice(alive)
+        e.share_soon(e.consumers[c].transport.to_u64(), now)
+        if e.consumers[c].paused { continue }
+        if e.consumers[c].outs[0].sel.key_from() is .Some(s) { e.want_key_frame(p, s, now) }
+    }
+}
+
+/// Appends a stream's report block and closes its loss interval. Packets that only came as RTX count
+/// as lost, as in RFC 4588: a sender that is not told goes on as if the path were clear.
+priv fn put_block(mut out: std.bytes.Bytes, mut s: Stream, simulcast: bool, now: u64) {
+    let expected = s.window.top - s.first + 1
+    let arrived = s.packets - s.repaired
+    let lost = if expected > arrived { expected - arrived } else { 0 }
+    let span = expected - s.prior_expected
+    let got = arrived - s.prior_packets
+    let missing = if span > got { span - got } else { 0 }
+    let fraction = if missing > 0 { missing * 256 / span } else { 0 }
+    let repaired = s.repaired - s.prior_repaired
+    if now < s.last_us + SILENT_US {
+        s.score = score_of(span, missing.saturating_sub(repaired), repaired)
+    } else if simulcast {
+        // Only a layer that stops is a problem. Someone may just have nothing to say or show.
+        s.score = 0
+    }
+    s.prior_expected = expected
+    s.prior_packets = arrived
+    s.prior_repaired = s.repaired
+    s.lost = lost
+    s.fraction = if fraction > 255 { 255 } else { fraction.to_u8() }
+    out.push_u32_be(s.ssrc)
+    out.push_byte(s.fraction)
+    out.push_u24_be(if lost > 0x7f_ffff { 0x7f_ffff } else { lost.to_u32() })
+    out.push_u32_be(s.window.top.to_u32())
+    out.push_u32_be((s.jitter >> 4).to_u32())
+    out.push_u32_be((s.sr_ntp >> 16).to_u32())
+    out.push_u32_be(if s.sr_at == 0 { 0 } else { ((now - s.sr_at) * 65536 / 1_000_000).to_u32() })
+}
+
+fn Engine.score_changed(mut e: Engine, p: u64) {
+    e.events.push(.ProducerScore(p.to_u32()))
+    for j in 0..e.producers[p].consumers.len() { e.events.push(.ConsumerScore(e.producers[p].consumers[j])) }
+}
+
+/// Quality from 0 to 10. A packet that had to be sent twice counts a quarter of one that was lost.
+fn score_of(expected: u64, lost: u64, repaired: u64) -> u8 {
+    if expected == 0 { return 10 }
+    // A sender that leaps ahead makes these too big to square.
+    let down = if expected >> 20 == 0 { 0 } else { 44 - expected.leading_zeros() }
+    let all = 4 * (expected >> down)
+    let harm = 4 * (lost >> down) + (repaired >> down)
+    let good = if harm >= all { 0 } else { all - harm }
+    // Squaring makes 10% loss read as 8, which is about how it looks.
+    let score = (10 * good * good + all * all / 2) / (all * all)
+    if score == 0 { 1 } else { score.to_u8() }
+}

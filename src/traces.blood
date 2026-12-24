@@ -1,0 +1,164 @@
+/// Traces: a running commentary on single packets and requests, for applications that debug.
+namespace soup
+
+const EVENT_TRANSPORT_TRACE: u8 = 7
+const EVENT_PRODUCER_TRACE: u8 = 15
+const EVENT_CONSUMER_TRACE: u8 = 23
+
+/// What a producer or a consumer can be asked to report, as bits of `traces`.
+pub const TRACE_KEY_FRAME: u8 = 1
+pub const TRACE_FIR: u8 = 2
+pub const TRACE_NACK: u8 = 4
+pub const TRACE_PLI: u8 = 8
+pub const TRACE_RTP: u8 = 16
+pub const TRACE_SR: u8 = 32
+/// The same for a transport.
+pub const TRACE_PROBATION: u8 = 1
+pub const TRACE_BWE: u8 = 2
+
+@derive(Copy, Eq)
+pub enum Traced { Transport, Producer, Consumer }
+
+/// What an RTP packet looked like where it was traced.
+pub struct Snapshot {
+    pub pt: u8
+    pub seq: u16
+    pub ts: u32
+    pub marker: bool
+    pub ssrc: u32
+    pub size: u64
+    pub payload: u64
+    pub info: PacketInfo
+    pub mid: Vec<u8>
+    pub rid: Vec<u8>
+    pub rrid: Vec<u8>
+    pub number: Option<u16>
+    pub rtx: bool
+}
+
+pub enum TraceInfo {
+    Nothing
+    Packet(Snapshot)
+    /// The stream a key frame was asked for.
+    Stream(u32)
+    Clock { ssrc: u32, ntp: u64, rtp: u32, packets: u32, octets: u32 }
+    Bitrates { wanted: u64, min: u64, max: u64, available: u64 }
+}
+
+pub struct Trace {
+    pub of: Traced
+    pub owner: u32
+    /// One of the bits above.
+    pub what: u8
+    pub outgoing: bool
+    pub info: TraceInfo
+}
+
+/// Reports an event if the application asked for its kind.
+@inline
+pub fn Engine.trace(mut e: Engine, of: Traced, owner: u64, what: u8, outgoing: bool, move info: TraceInfo) {
+    let wanted = match of {
+        .Transport => e.transports[owner].traces
+        .Producer => e.producers[owner].traces
+        .Consumer => e.consumers[owner].traces
+    }
+    if wanted & what != 0 { e.events.push(.Traced(Trace { of, owner: owner.to_u32(), what, outgoing, info })) }
+}
+
+/// Which bit a packet falls under. A key frame's packets are reported as such if that was asked for.
+fn packet_trace(wanted: u8, info: PacketInfo) -> u8 { if info.has(PKT_KEY) && wanted & TRACE_KEY_FRAME != 0 { TRACE_KEY_FRAME } else { TRACE_RTP } }
+
+@cold
+fn Engine.trace_arrival(mut e: Engine, p: u64, h: Rtp, x: Exts, data: [u8], info: PacketInfo, rtx: bool) {
+    let shot = Snapshot {
+        pt: h.pt, seq: h.seq, ts: h.ts, marker: h.marker, ssrc: h.ssrc, size: data.len, payload: data.len - h.payload, info,
+        mid: x.of(EXT_MID, data).to_vec(), rid: x.of(EXT_RID, data).to_vec(), rrid: x.of(EXT_RRID, data).to_vec(),
+        number: if x.has(EXT_TWCC) && x.of(EXT_TWCC, data).len == 2 { .Some(std.bytes.load_u16_be(x.of(EXT_TWCC, data), 0)) } else { .None }, rtx,
+    }
+    e.trace(.Producer, p, packet_trace(e.producers[p].traces, info), false, .Packet(move shot))
+}
+
+/// `sent` is the packet's RTP header as it left, before encryption.
+@cold
+fn Engine.trace_departure(mut e: Engine, c: u64, sent: [u8], size: u64, payload: u64, info: PacketInfo, rtx: bool) {
+    let number: Option<u16> = if e.consumers[c].twcc_id != 0 { .Some(e.transports[e.consumers[c].transport.to_u64()].numbered) } else { .None }
+    let shot = Snapshot {
+        pt: sent[1] & 0x7f, seq: std.bytes.load_u16_be(sent, 2), ts: std.bytes.load_u32_be(sent, 4), marker: sent[1] & 0x80 != 0,
+        ssrc: std.bytes.load_u32_be(sent, 8), size, payload, info, mid: e.consumers[c].mid.clone(), rid: [], rrid: [], number, rtx,
+    }
+    e.trace(.Consumer, c, packet_trace(e.consumers[c].traces, info), true, .Packet(move shot))
+}
+
+priv fn put_snapshot(mut fb: Fb, parent: u64, s: Snapshot) {
+    let out = fb.set_table(parent, 0, 14)
+    fb.set_u8(out, 0, s.pt)
+    fb.set_u16(out, 1, s.seq)
+    fb.set_u32(out, 2, s.ts)
+    fb.set_bool(out, 3, s.marker)
+    fb.set_u32(out, 4, s.ssrc)
+    fb.set_bool(out, 5, s.info.has(PKT_KEY))
+    fb.set_u32(out, 6, s.size.to_u32())
+    fb.set_u32(out, 7, s.payload.to_u32())
+    fb.set_u8(out, 8, s.info.spatial())
+    fb.set_u8(out, 9, s.info.temporal())
+    if !s.mid.is_empty() { fb.set_bytes(out, 10, s.mid) }
+    if !s.rid.is_empty() { fb.set_bytes(out, 11, s.rid) }
+    if !s.rrid.is_empty() { fb.set_bytes(out, 12, s.rrid) }
+    if s.number is .Some(n) { fb.set_u16(out, 13, n) }
+}
+
+/// Builds the notification for a trace, or returns false if its subject is gone.
+pub fn Control.write_trace(mut c: Control, x: Trace, now: u64) -> bool {
+    let i = x.owner.to_u64()
+    let head: (str, u8, u8) = match x.of {
+        .Transport => {
+            if !c.engine.transports[i].live { return false }
+            (c.engine.transports[i].id.clone(), EVENT_TRANSPORT_TRACE, 6u8)
+        }
+        .Producer => {
+            if !c.engine.producers[i].live { return false }
+            (c.engine.producers[i].id.clone(), EVENT_PRODUCER_TRACE, 14u8)
+        }
+        .Consumer => {
+            if !c.engine.consumers[i].live { return false }
+            (c.engine.consumers[i].id.clone(), EVENT_CONSUMER_TRACE, 19u8)
+        }
+    }
+    let body = c.notice(head.0, head.1, head.2, 5)
+    c.fb.set_u8(body, 0, x.what.trailing_zeros())
+    c.fb.set_u64(body, 1, now / 1000)
+    c.fb.set_bool(body, 2, x.outgoing)
+    match x.info {
+        .Nothing => {}
+        .Packet(s) => {
+            let kind: u8 = if x.of == .Transport || x.what == TRACE_KEY_FRAME { 1 } else { 4 }
+            c.fb.set_u8(body, 3, kind)
+            let info = c.fb.set_table(body, 4, 2)
+            put_snapshot(mut c.fb, info, s)
+            if x.of != .Transport { c.fb.set_bool(info, 1, s.rtx) }
+        }
+        .Stream(ssrc) => {
+            c.fb.set_u8(body, 3, if x.what == TRACE_FIR { 2 } else { 3 })
+            c.fb.set_u32(c.fb.set_table(body, 4, 1), 0, ssrc)
+        }
+        .Clock { ssrc, ntp, rtp, packets, octets } => {
+            c.fb.set_u8(body, 3, 5)
+            let info = c.fb.set_table(body, 4, 6)
+            c.fb.set_u32(info, 0, ssrc)
+            c.fb.set_u32(info, 1, (ntp >> 32).to_u32())
+            c.fb.set_u32(info, 2, (ntp & 0xffff_ffff).to_u32())
+            c.fb.set_u32(info, 3, rtp)
+            c.fb.set_u32(info, 4, packets)
+            c.fb.set_u32(info, 5, octets)
+        }
+        .Bitrates { wanted, min, max, available } => {
+            c.fb.set_u8(body, 3, 2)
+            let info = c.fb.set_table(body, 4, 4)
+            c.fb.set_u64(info, 0, wanted)
+            c.fb.set_u64(info, 1, min)
+            c.fb.set_u64(info, 2, max)
+            c.fb.set_u64(info, 3, available)
+        }
+    }
+    true
+}

@@ -1,0 +1,217 @@
+/// Observers that listen to the loudness senders put in every audio packet (RFC 6464).
+namespace soup
+
+/// Marks a timer as an observer's. Transports use the plain numbers.
+pub const OBSERVER_TIMER: u32 = 0x8000_0000
+
+/// Loudness, as 127 minus the level sent, where speech starts and where it is certain.
+const SPEECH_FLOOR: f32 = 60.0
+const SPEECH_FULL: f32 = 100.0
+/// How long the two averages of a voice remember.
+const BRIEF_US: f32 = 300_000.0
+const STEADY_US: f32 = 1_000_000.0
+/// How much livelier than the current speaker a voice must be to take over.
+const TAKEOVER: f32 = 0.05
+/// Senders with DTX go quiet between words, so silence only counts after this.
+const HUSH_US: u64 = 100_000
+
+/// One producer as an observer hears it.
+pub struct Voice {
+    pub producer: u32
+    /// Levels since the last report, for the average volume.
+    sum: u64
+    count: u64
+    /// Speech activity from 0 to 1, averaged over a moment and over about a second.
+    brief: f32
+    steady: f32
+    heard: u64
+}
+
+/// Reports the loudest producers, or the dominant speaker.
+pub struct Observer {
+    pub live: bool
+    pub id: str
+    pub router: u32
+    pub paused: bool
+    /// Sorted by producer, as every audio packet looks its own up.
+    pub voices: Vec<Voice>
+    levels: bool
+    interval_us: u64
+    max_entries: u64
+    /// In dBov, so at most zero.
+    threshold: i32
+    silent: bool
+    dominant: u32
+    /// When it reports next, or 0 while it has nobody to listen to.
+    next: u64
+}
+
+priv fn Voice.hear(mut v: Voice, loud: f32, now: u64) {
+    let dt = (now - v.heard).to_f32()
+    let x = (loud - SPEECH_FLOOR) / (SPEECH_FULL - SPEECH_FLOOR)
+    let speech = if x < 0.0 { 0.0f32 } else if x > 1.0 { 1.0f32 } else { x }
+    v.brief += (speech - v.brief) * dt / (dt + BRIEF_US)
+    v.steady += (speech - v.steady) * dt / (dt + STEADY_US)
+    v.heard = now
+}
+
+/// Tells producer `p`'s observers how loud a packet was. `level` is in -dBov.
+pub fn Engine.hear(mut e: Engine, p: u64, level: u8, now: u64) {
+    for i in 0..e.producers[p].observers.len() {
+        let o = e.producers[p].observers[i].to_u64()
+        if e.observers[o].paused { continue }
+        let j = voice_at(e.observers[o].voices, p.to_u32())
+        e.observers[o].voices[j].sum += level.to_u64()
+        e.observers[o].voices[j].count += 1
+        e.observers[o].voices[j].hear(127.0 - level.to_f32(), now)
+    }
+}
+
+/// Index of the producer's voice, or of where it would go.
+priv fn voice_at(voices: [Voice], p: u32) -> u64 {
+    let low: u64 = 0
+    let high = voices.len
+    while low < high {
+        let mid = (low + high) / 2
+        if voices[mid].producer < p { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn Engine.arm_observer(mut e: Engine, o: u64, now: u64) {
+    if e.observers[o].next != 0 || e.observers[o].paused || e.observers[o].voices.is_empty() { return }
+    e.observers[o].next = now + e.observers[o].interval_us
+    e.timers.push(std.Reverse.new((e.observers[o].next, o.to_u32() | OBSERVER_TIMER)))
+}
+
+/// Runs an observer's timer.
+pub fn Engine.tick_observer(mut e: Engine, o: u64, now: u64) {
+    e.observers[o].next = 0
+    if e.observers[o].paused { return }
+    if e.observers[o].levels { e.report_levels(o) } else { e.report_speaker(o, now) }
+    e.arm_observer(o, now)
+}
+
+priv fn Engine.report_levels(mut e: Engine, o: u64) {
+    let loud: Vec<(u32, i32)> = []
+    for i in 0..e.observers[o].voices.len() {
+        let n = e.observers[o].voices[i].count
+        if n > 0 {
+            let level = 0 - ((e.observers[o].voices[i].sum + n / 2) / n).to_i32()
+            if level >= e.observers[o].threshold { loud.push((e.observers[o].voices[i].producer, level)) }
+        }
+        e.observers[o].voices[i].sum = 0
+        e.observers[o].voices[i].count = 0
+    }
+    loud.sort_by { a, b => b.1.cmp(a.1) }
+    loud.truncate(e.observers[o].max_entries)
+    if loud.is_empty() {
+        e.fall_silent(o)
+    } else {
+        e.observers[o].silent = false
+        e.events.push(.Volumes { observer: o.to_u32(), levels: move loud })
+    }
+}
+
+/// Reports silence once, until someone is heard again.
+priv fn Engine.fall_silent(mut e: Engine, o: u64) {
+    if e.observers[o].silent { return }
+    e.observers[o].silent = true
+    e.events.push(.Silence(o.to_u32()))
+}
+
+/// Someone takes over once they are livelier than the current speaker both right now and over the
+/// last second. A cough fails the second test and a pause for breath the first.
+priv fn Engine.report_speaker(mut e: Engine, o: u64, now: u64) {
+    let current: Option<u64> = .None
+    let best: Option<u64> = .None
+    for i in 0..e.observers[o].voices.len() {
+        if now > e.observers[o].voices[i].heard + HUSH_US { e.observers[o].voices[i].hear(0.0, now) }
+        if e.observers[o].voices[i].producer == e.observers[o].dominant {
+            current = .Some(i)
+            continue
+        }
+        let better = if best is .Some(b) { e.observers[o].voices[i].steady > e.observers[o].voices[b].steady } else { true }
+        if better { best = .Some(i) }
+    }
+    let .Some(b) = best else { return }
+    let brief: f32 = 0.0
+    let steady: f32 = 0.0
+    if current is .Some(i) {
+        brief = e.observers[o].voices[i].brief
+        steady = e.observers[o].voices[i].steady
+    }
+    // Someone alone is the speaker even before saying a word.
+    let alone = e.observers[o].voices.len() == 1
+    if !alone && (e.observers[o].voices[b].brief < brief + TAKEOVER || e.observers[o].voices[b].steady < steady + TAKEOVER) { return }
+    let p = e.observers[o].voices[b].producer
+    e.observers[o].dominant = p
+    e.events.push(.Dominant { observer: o.to_u32(), producer: p })
+}
+
+priv fn clamp_interval(ms: u32) -> u64 { std.num.min(std.num.max(ms, 100), 5000).to_u64() * 1000 }
+
+pub fn Control.create_observer(mut c: Control, b: [u8], arg: Table, r: u64, levels: bool) fails { Refused } {
+    let id = arg.text(b, 0)
+    c.fresh_id(id)?
+    let opt = arg.child(b, 1)
+    let max_entries: u64 = 1
+    let threshold: i32 = 0
+    let interval = opt.short(b, 0)
+    if levels {
+        max_entries = opt.short(b, 0).to_u64()
+        let raw = opt.byte(b, 1, 0).to_i32()
+        threshold = if raw > 127 { raw - 256 } else { raw }
+        interval = opt.short(b, 2)
+        if max_entries < 1 { fail bad("invalid maxEntries") }
+        if threshold > 0 || threshold < -127 { fail bad("invalid threshold") }
+    }
+    let made = Observer {
+        live: true, id: id.clone(), router: r.to_u32(), paused: false, voices: [], levels, interval_us: clamp_interval(interval),
+        max_entries, threshold, silent: true, dominant: NONE, next: 0,
+    }
+    let at = free_slot(c.engine.observers) { x => !x.live }
+    put_slot(mut c.engine.observers, at, move made)
+    c.engine.routers[r].observers.push(at.to_u32())
+    c.name(id, .Observer, at)
+}
+
+pub fn Control.close_observer(mut c: Control, o: u64) {
+    while c.engine.observers[o].voices.len() > 0 { c.unwatch_producer(o, c.engine.observers[o].voices[0].producer.to_u64()) }
+    forget(mut c.engine.routers[c.engine.observers[o].router.to_u64()].observers, o)
+    c.unname(c.engine.observers[o].id.clone())
+    c.engine.observers[o].live = false
+}
+
+pub fn Control.pause_observer(mut c: Control, o: u64, pause: bool, now: u64) {
+    c.engine.observers[o].paused = pause
+    if !pause {
+        c.engine.arm_observer(o, now)
+        return
+    }
+    c.engine.observers[o].next = 0
+    c.engine.observers[o].dominant = NONE
+    for i in 0..c.engine.observers[o].voices.len() {
+        let p = c.engine.observers[o].voices[i].producer
+        c.engine.observers[o].voices[i] = Voice { producer: p, sum: 0, count: 0, brief: 0.0, steady: 0.0, heard: now }
+    }
+    if c.engine.observers[o].levels { c.engine.fall_silent(o) }
+}
+
+pub fn Control.watch_producer(mut c: Control, o: u64, p: u64, now: u64) fails { Refused } {
+    if c.engine.producers[p].kind != KIND_AUDIO { fail bad("not an audio Producer") }
+    if c.engine.producers[p].router != c.engine.observers[o].router { fail missing("Producer") }
+    if c.engine.producers[p].observers.contains(o.to_u32()) { return }
+    c.engine.producers[p].observers.push(o.to_u32())
+    let at = voice_at(c.engine.observers[o].voices, p.to_u32())
+    let _ = try c.engine.observers[o].voices.insert(at, Voice { producer: p.to_u32(), sum: 0, count: 0, brief: 0.0, steady: 0.0, heard: now })
+    c.engine.arm_observer(o, now)
+}
+
+pub fn Control.unwatch_producer(mut c: Control, o: u64, p: u64) {
+    forget(mut c.engine.producers[p].observers, o)
+    drop_voice(mut c.engine.observers[o].voices, p.to_u32())
+    if c.engine.observers[o].dominant == p.to_u32() { c.engine.observers[o].dominant = NONE }
+}
+
+priv fn drop_voice(mut voices: Vec<Voice>, p: u32) { voices.retain({ v => v.producer != p }) }

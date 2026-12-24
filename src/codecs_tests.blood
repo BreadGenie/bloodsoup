@@ -1,0 +1,240 @@
+namespace soup
+
+// Key frame descriptors encoded from the tables in appendix A.10.2 of the AV1 RTP specification.
+const DD_L1T3: str = "801234800214eaaa44104d141020842704ff02cf"
+const DD_L3T3: str = "85ffff80a81485214eaaaafffabcf24c30430c10aaa03fa80f24030400c1002a000a800240004000100006d549241b82b04a094106e0ac1282503fea0001974ca864330e222222eca8655304224230eca87753013f00b3027f016704ff02cf"
+const DD_KSVC: str = "bc0007c7880508142143aaaa8002a000a8002400040001000042aa8002a000a80024000400010000400a8002a00090001000040001000049b5524924156d54924906d549248ffa8000190e40b139aa4ad1da088a32a62d3589939c0c9108dbe28b121c24951c04fc02cc09fc059c13fc0b3ff0"
+
+priv fn codecs_hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+/// Describes one packet of a new stream.
+priv fn codecs_look(format: MediaFormat, payload: str) -> PacketInfo {
+    let st = CodecState.new(format)
+    let stored = std.bytes.Bytes.new()
+    describe(mut st, 1, 1, false, codecs_hex(payload), b"", mut stored)
+}
+
+/// Describes the next packet of a stream by its descriptor and returns what is stored for it.
+priv fn codecs_dd(mut st: CodecState, seq: u64, ts: u32, dd: str, mut d: PacketInfo) -> str {
+    let stored = std.bytes.Bytes.new()
+    d = describe(mut st, seq, ts, false, b"\x10\x32\x00", codecs_hex(dd), mut stored)
+    std.enc.hex_str(stored)
+}
+
+test "vp8 descriptors" {
+    let key = codecs_look(.Vp8, "90e0800105001002009d012a4001b400")
+    assert key.has(PKT_KEY) && key.has(PKT_FIRST) && key.has(PKT_FRESH) && key.has(PKT_DENSE) && key.has(PKT_LONG_PID)
+    assert key.pid == 1 && key.pid_at == 2 && key.tl0 == 5 && key.tl0_at == 4 && key.temporal() == 0 && key.need == 0xff
+    let middle = codecs_look(.Vp8, "80e080010500100200")
+    assert !middle.has(PKT_KEY) && !middle.has(PKT_FIRST) && middle.pid == 1
+    // A later partition starts with S set too, and must not pass for a frame.
+    assert !codecs_look(.Vp8, "91e080010500100200").has(PKT_FIRST)
+    // Seven-bit picture id; layer 1 with Y, so the base layer is enough to join it.
+    let sync = codecs_look(.Vp8, "b0e07f0660110200")
+    assert sync.pid == 127 && !sync.has(PKT_LONG_PID) && sync.tl0 == 6 && sync.tl0_at == 3 && sync.temporal() == 1
+    assert sync.has(PKT_DISCARD) && !sync.has(PKT_KEY) && sync.join_from() == 0 && sync.join_to() == 1
+    let deep = codecs_look(.Vp8, "90e07f0680110200")
+    assert deep.temporal() == 2 && deep.join_to() == 0
+    // KEYIDX without TID says nothing about layers.
+    assert codecs_look(.Vp8, "9010ff1100").temporal() == 0
+    let bare = codecs_look(.Vp8, "10100200")
+    assert bare.has(PKT_KEY) && bare.pid_at == 0 && !bare.has(PKT_DENSE)
+}
+
+test "vp9 descriptors in flexible and fixed mode" {
+    let st = CodecState.new(.Vp9)
+    let stored = std.bytes.Bytes.new()
+    // Key picture with a structure of three spatial layers, their sizes and one picture.
+    let key = describe(mut st, 1, 1, false, codecs_hex("ba80051058014000b402800168050002d0010401824983"), b"", mut stored)
+    assert key.has(PKT_KEY) && key.has(PKT_FIRST) && key.has(PKT_FRESH) && !key.has(PKT_LAST) && !key.has(PKT_DENSE)
+    assert key.pid == 5 && key.pid_at == 1 && key.tl0_at == 0 && key.top_spatial() == 2 && key.need == 0xff
+    assert key.join_from() == 0 && key.join_to() == 7
+    // Layer 1 of the same picture, predicted only from layer 0.
+    let up = describe(mut st, 2, 1, false, codecs_hex("bc80050386"), b"", mut stored)
+    assert !up.has(PKT_KEY) && up.has(PKT_FRESH) && up.has(PKT_LOWER) && up.has(PKT_LAST) && up.spatial() == 1 && up.need == 0xfe
+    // Spatial layer 1, temporal layer 2, with two references.
+    let p = describe(mut st, 3, 2, true, codecs_hex("fd800653050686"), b"", mut stored)
+    assert p.pid == 6 && p.spatial() == 1 && p.temporal() == 2 && p.has(PKT_LOWER) && !p.has(PKT_FRESH) && p.has(PKT_LAST)
+    assert p.top_spatial() == 2 && p.join_from() == 2
+    // Z: no higher layer uses it.
+    assert p.need == 2
+    // Fixed mode carries TL0PICIDX after the layers.
+    let fixed = describe(mut st, 4, 3, false, codecs_hex("e811200986"), b"", mut stored)
+    assert fixed.pid == 17 && !fixed.has(PKT_LONG_PID) && fixed.tl0 == 9 && fixed.tl0_at == 3 && fixed.temporal() == 1
+    assert codecs_look(.Vp9, "0886").has(PKT_KEY)
+    // A fourth reference is not allowed.
+    assert codecs_look(.Vp9, "d80503030386").pid_at == 0
+}
+
+test "h264 key frames in single, aggregated and fragmented units" {
+    assert codecs_look(.H264, "6742e01f").has(PKT_KEY)
+    assert codecs_look(.H264, "6588").has(PKT_KEY)
+    assert codecs_look(.H264, "7800046742e01f000368ce3c").has(PKT_KEY)
+    // Access unit delimiter first, then the parameter set.
+    assert codecs_look(.H264, "780002091000046742e01f").has(PKT_KEY)
+    assert codecs_look(.H264, "7c858800").has(PKT_KEY)
+    assert !codecs_look(.H264, "7c058800").has(PKT_KEY)
+    assert !codecs_look(.H264, "5c819a00").has(PKT_KEY)
+    assert !codecs_look(.H264, "7800020910").has(PKT_KEY)
+    let p = codecs_look(.H264, "419a")
+    assert !p.has(PKT_KEY) && !p.has(PKT_DISCARD) && p.has(PKT_FIRST) && p.temporal() == 0 && p.need == 0xff
+    assert codecs_look(.H264, "019a").has(PKT_DISCARD)
+    let st = CodecState.new(.H264)
+    let stored = std.bytes.Bytes.new()
+    let first: Vec<bool> = []
+    for i in 0..4u64 { first.push(describe(mut st, i, (i / 2).to_u32(), i % 2 == 1, b"\x41\x9a", b"", mut stored).has(PKT_FIRST)) }
+    assert first == [true, false, true, false]
+}
+
+test "an h264 key frame is entered only at its start" {
+    let st = CodecState.new(.H264)
+    let stored = std.bytes.Bytes.new()
+    let keys: Vec<bool> = []
+    // Parameter sets and two slices. Then the same with the parameter sets late, and at last a
+    // delimiter and two slices from an encoder that sends no parameter sets.
+    let units: [[u8; 2]; 3] = [[0x67, 0x42], [0x65, 0x88], [0x09, 0x10]]
+    for x in [(1u64, 1u32, 0u64), (2, 1, 1), (3, 1, 1), (5, 2, 1), (6, 2, 1), (4, 2, 0), (7, 3, 2), (8, 3, 1), (9, 3, 1)] {
+        keys.push(describe(mut st, x.0, x.1, false, units[x.2], b"", mut stored).has(PKT_KEY))
+    }
+    assert keys == [true, false, false, false, false, true, false, true, false]
+}
+
+test "opus dtx and formats passed on as they are" {
+    assert codecs_look(.Opus, "f8").has(PKT_DTX) && codecs_look(.Opus, "f800").has(PKT_DTX)
+    assert !codecs_look(.Opus, "f8fffe").has(PKT_DTX) && codecs_look(.Opus, "f8fffe").has(PKT_KEY)
+    assert codecs_look(.Other, "00").has(PKT_KEY)
+    assert MediaFormat.of("video/VP8") == .Vp8 && MediaFormat.of("audio/opus") == .Opus && MediaFormat.of("audio/PCMU") == .Other
+    assert std.mem.size_of<PacketInfo>() == 16
+}
+
+test "av1 finds key frames and layers in the dependency descriptor" {
+    // Without a descriptor only the N bit helps.
+    assert codecs_look(.Av1, "180a0b00").has(PKT_KEY) && !codecs_look(.Av1, "100a0b00").has(PKT_KEY)
+    let st = CodecState.new(.Av1)
+    let d = PacketInfo.none()
+    let stored = codecs_dd(mut st, 1, 100, DD_L1T3, mut d)
+    assert d.has(PKT_KEY) && d.has(PKT_FIRST) && !d.has(PKT_LAST) && d.has(PKT_DD) && d.has(PKT_STRUCTURE) && d.frame == 0x1234
+    assert d.temporal() == 0 && d.join_from() == 0 && d.join_to() == 2 && d.targets == 3 && d.mask_at == 160
+    // The same bits with the mask announced and three active targets at the end.
+    assert stored[0..6] == "801234" && stored[6..8] == "c0" && stored[8..40] == DD_L1T3[8..40] && stored[40..] == "e0"
+    // The short form grows by the flags and the mask, to four bytes.
+    assert codecs_dd(mut st, 2, 200, "c31235", mut d) == "c3123547"
+    assert d.temporal() == 2 && d.has(PKT_LAST) && d.has(PKT_DISCARD) && !d.has(PKT_KEY) && !d.has(PKT_FRESH) && d.mask_at == 29
+    assert codecs_dd(mut st, 3, 300, "c21236", mut d) == "c2123647"
+    // The top layer may be joined at layer 1, by those who already get layer 1.
+    assert d.temporal() == 1 && d.join_from() == 1 && d.join_to() == 2 && !d.has(PKT_DISCARD)
+    // A template we were never told about: keep the frame number and claim nothing else.
+    assert codecs_dd(mut st, 4, 400, "f01237", mut d) == "f01237"
+    assert d.has(PKT_DD) && d.frame == 0x1237 && d.targets == 0 && d.need == 0xff && d.temporal() == 0
+}
+
+test "descriptors say which spatial layers need a frame" {
+    let st = CodecState.new(.Av1)
+    let d = PacketInfo.none()
+    let _ = codecs_dd(mut st, 1, 100, DD_L3T3, mut d)
+    assert d.top_spatial() == 2 && d.need == 0xff && d.has(PKT_KEY) && d.has(PKT_FRESH) && !d.has(PKT_LOWER)
+    // Template 5: layer 1 of the key picture, built on layer 0. The frame number wraps.
+    let _ = codecs_dd(mut st, 2, 100, "ca0000", mut d)
+    assert d.spatial() == 1 && d.need == 0xfe && d.has(PKT_FRESH) && d.has(PKT_LOWER) && !d.has(PKT_KEY)
+    let _ = codecs_dd(mut st, 3, 100, "cf0001", mut d)
+    assert d.spatial() == 2 && d.need == 0xfc && d.has(PKT_FRESH)
+    // Template 1: a base frame of a later picture; only layer 0's targets may switch at it.
+    let _ = codecs_dd(mut st, 4, 200, "c60002", mut d)
+    assert d.spatial() == 0 && d.need == 0xff && !d.has(PKT_FRESH) && d.join_from() == 0 && d.join_to() == 2
+    // Custom targets, references and chains, with the mask put in front of them.
+    assert codecs_dd(mut st, 5, 300, "c601023d5528e62560081018", mut d) == "c601027ffeaa947312b004080c"
+    assert d.frame == 0x0102 && !d.has(PKT_FRESH) && d.need == 0xff && d.join_to() == 0
+
+    // K-SVC: past the key picture nobody but its own layer needs a frame.
+    let k = CodecState.new(.Av1)
+    let same = codecs_dd(mut k, 1, 100, DD_KSVC, mut d)
+    // The sender only makes the lower two layers for now, and says so itself.
+    assert same == DD_KSVC && d.top_spatial() == 1 && d.need == 0xff
+    let _ = codecs_dd(mut k, 2, 200, "fd000a", mut d)
+    assert d.spatial() == 0 && d.need & 7 == 1 && d.top_spatial() == 1
+    // Template 10, which wraps past 63: spatial layer 1, temporal 1.
+    let _ = codecs_dd(mut k, 3, 300, "c6000b", mut d)
+    assert d.spatial() == 1 && d.temporal() == 1 && d.need & 7 == 2
+}
+
+test "decodable targets follow from the frames a consumer gets" {
+    let st = CodecState.new(.Av1)
+    let d = PacketInfo.none()
+    let _ = codecs_dd(mut st, 1, 100, DD_L3T3, mut d)
+    let i = st.find_templates(d.generation()) ?? 9
+    assert st.templates[i].decodable(2, 2) == std.u32.MAX
+    assert st.templates[i].decodable(1, 2) == 0b1_1111_1000
+    assert st.templates[i].decodable(1, 0) == 0b1_0010_0000
+    assert st.templates[i].decodable(0, 1) == 0b1_1000_0000
+    let k = CodecState.new(.Av1)
+    let _ = codecs_dd(mut k, 1, 100, DD_KSVC, mut d)
+    let j = k.find_templates(d.generation()) ?? 9
+    // Lower layers stop being sent after the key picture, so their targets are gone.
+    assert k.templates[j].decodable(1, 2) == 0b0_0011_1000
+    assert k.templates[j].decodable(1, 1) == 0b0_0011_0000
+}
+
+test "structures replace each other and late packets still find theirs" {
+    let st = CodecState.new(.Av1)
+    let d = PacketInfo.none()
+    let _ = codecs_dd(mut st, 1, 100, DD_L1T3, mut d)
+    let old = d.generation()
+    let _ = codecs_dd(mut st, 10, 200, DD_L3T3, mut d)
+    assert d.generation() != old && st.find_templates(old) is .Some(_)
+    // Template 2 is outside the new structure (ids 5 to 19) and belongs to the first.
+    let _ = codecs_dd(mut st, 5, 100, "c21235", mut d)
+    assert d.temporal() == 1 && d.targets == 0
+    let _ = codecs_dd(mut st, 11, 300, DD_L3T3, mut d)
+    assert st.find_templates(old) is .None
+    // Cut anywhere, a structure is refused and the one in use stays.
+    let whole = codecs_hex(DD_L3T3)
+    let stored = std.bytes.Bytes.new()
+    let now = d.generation()
+    for n in 0..whole.len() {
+        let cut = describe(mut st, 12 + n, 400, false, b"\x10", whole[..n], mut stored)
+        assert cut.targets == 0 || n <= 3
+        assert stored.view_of() == whole[..n] || n == 0 || n == 3
+    }
+    assert st.find_templates(now) is .Some(_)
+}
+
+test "no payload or descriptor can trap" {
+    let rng = std.rand.seeded(7)
+    let formats: [MediaFormat; 6] = [.Opus, .Vp8, .Vp9, .H264, .Av1, .Other]
+    let structures = [codecs_hex(DD_L1T3), codecs_hex(DD_L3T3), codecs_hex(DD_KSVC)]
+    let stored = std.bytes.Bytes.new()
+    for f in formats {
+        let feeds = [Feed.new(f, 3, 3)]
+        let s = Selector.new(.Layers, f, 1, 3, 3, 90_000, 100)
+        s.aim(1, 1)
+        let seq: u64 = 70_000
+        for i in 0..6_000u64 {
+            let payload: Vec<u8> = []
+            for _ in 0..rng.below(24) { payload.push(rng.next().to_u8()) }
+            let dd: Vec<u8> = []
+            if rng.below(3) == 0 {
+                for _ in 0..rng.below(40) { dd.push(rng.next().to_u8()) }
+            } else if rng.below(2) == 0 {
+                let x = structures[rng.below(3)]
+                for b in x[..rng.below(x.len() + 1)] { dd.push(if rng.below(60) == 0 { rng.next().to_u8() } else { b }) }
+            }
+            seq += rng.below(4)
+            let q = seq - rng.below(3) * rng.below(20)
+            let ts = (i / 3 * 3000).to_u32()
+            stored.clear()
+            let d = feeds[0].take(q, ts, rng.below(3) == 0, payload, dd, i * 5_000, mut stored)
+            assert stored.len() <= dd.len() + 5 && stored.is_empty() == dd.is_empty()
+            let p = s.offer(feeds, 0, q, ts, d, i * 5_000)
+            if p.send {
+                p.stretch.patch_payload(d, mut payload)
+                let n = stored.len()
+                p.stretch.patch_descriptor(d, mut stored.slice_mut(0, n))
+            }
+            let _ = s.unmap(rng.below(9_000))
+            if rng.below(50) == 0 { s.aim(rng.below(4).to_u8(), rng.below(4).to_u8()) }
+            if rng.below(300) == 0 { s.pause() }
+        }
+        let steps: Vec<Step> = []
+        s.steps(feeds, 30_000_000, mut steps)
+    }
+}

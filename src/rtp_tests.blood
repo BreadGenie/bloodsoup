@@ -1,0 +1,92 @@
+namespace soup
+
+test "rtp parses extensions and refuses truncation" {
+    let b: [u8; 24] = [0x90, 0xe0, 0, 5, 0, 0, 0, 9, 0, 0, 0, 1, 0xbe, 0xde, 0, 1, 0x40, 7, 0, 0, 1, 2, 3, 4]
+    let h = rtp_parse(b)
+    assert h is .Some(p) && p.seq == 5 && p.pt == 96 && p.marker && p.ts == 9 && p.payload == 20
+    let found: u64 = 0
+    if h is .Some(p) {
+        p.each_ext(b) { id, from_, to =>
+            if id == 4 && to - from_ == 1 { found += b[from_].to_u64() }
+        }
+    }
+    assert found == 7
+    for n in 0..20u64 { assert rtp_parse(b[..n]) is .None }
+}
+
+test "the log grows with bitrate and keeps every packet inside the retention time" {
+    let l = Log.new()
+    let payload: [u8; 1000] = [0; 1000]
+    let small = l.bytes.len()
+    let h = Rtp { ssrc: 1, ts: 0, seq: 0, pt: 96, marker: false, padded: false, ext: 0, ext_len: 0, ext_two_byte: false, payload: 12 }
+    for i in 0..3000u64 {
+        payload[0] = i.to_u8()
+        payload[999] = (i >> 8).to_u8()
+        l.put(65000 + i, h, 96, payload, b"\x10\x01", (0, 0), PacketInfo.none(), i * 1000)
+    }
+    assert l.bytes.len() > small
+    for i in 2010..3000u64 {
+        let got = l.find(65000 + i)
+        assert got is .Some(_)
+        if got is .Some(e) {
+            let at = e.pos % l.bytes.len() + HEADROOM
+            assert l.bytes[at] == i.to_u8() && l.bytes[at + 999] == (i >> 8).to_u8() && l.bytes[at + 1000] == 0x10
+        }
+    }
+    assert l.find(65000) is .None
+    assert l.find(65000 + 3000) is .None
+}
+
+test "the log keeps packets for as long as its farthest receiver may ask for them" {
+    let l = Log.new()
+    let payload: [u8; 1000] = [0; 1000]
+    let h = Rtp { ssrc: 1, ts: 0, seq: 0, pt: 96, marker: false, padded: false, ext: 0, ext_len: 0, ext_two_byte: false, payload: 12 }
+    for i in 0..12_000u64 {
+        let now = 1_000_000 + i * 2000
+        if i % 500 == 0 && i < 3000 { l.keep_for(600_000, now) }
+        if i % 500 == 250 { l.keep_for(20_000, now) }
+        l.put(i, h, 96, payload, [], (0, 0), PacketInfo.none(), now)
+        if i == 4000 { assert l.find(i - 1040) is .Some(_) }
+        // No more than what a report may claim.
+        if i == 1000 { l.keep_for(1 << 40, now) }
+    }
+    // The far one has left, and the memory stays as it is.
+    assert l.bytes.len() <= 1 << 21 && l.retain == LOG_RETAIN_US
+}
+
+test "nack round trips" {
+    let out = std.bytes.Bytes.new()
+    put_empty_rr(mut out, 1)
+    let want: [u64; 4] = [65535, 65536, 65551, 65552]
+    put_nack(mut out, 1, 77, want)
+    let got: Vec<u16> = []
+    rtcp_each(out) { item =>
+        if item is .Nack { ssrc, pid, mask } {
+            assert ssrc == 77
+            got.push(pid)
+            for i in 0..16u16 {
+                if (mask >> i) & 1 == 1 { got.push(pid.wrapping_add(i + 1)) }
+            }
+        }
+    }
+    assert got == [65535u16, 0, 15, 16]
+}
+
+test "sender report and cname frame correctly" {
+    let out = std.bytes.Bytes.new()
+    for n in 0..9u64 {
+        out.clear()
+        put_sr(mut out, 9, ntp_of(1_000_000), 5, 6, 7)
+        put_cname(mut out, 9, b"abcdefgh"[..n % 9])
+        put_pli(mut out, 9, 42)
+        let seen: u64 = 0
+        rtcp_each(out) { item =>
+            match item {
+                .Sender { ssrc, rtp, .. } => { if ssrc == 9 && rtp == 5 { seen += 1 } }
+                .KeyFrame { ssrc, fir } => { if ssrc == 42 && !fir { seen += 10 } }
+                _ => {}
+            }
+        }
+        assert seen == 11
+    }
+}

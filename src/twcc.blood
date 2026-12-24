@@ -1,0 +1,296 @@
+/// Transport-wide congestion control feedback (draft-holmer-rmcat-transport-wide-cc-extensions-01),
+/// REMB (draft-alvestrand-rmcat-remb-03) and the abs-send-time header extension.
+namespace soup
+
+/// Arrival times are kept and sent in units of 250 µs, modulo 2^32. The draft's 24-bit reference
+/// time counts 256 of these, so both wrap at the same moment.
+pub const TWCC_TICK_US: u64 = 250
+const TWCC_FMT: u8 = 15
+const TWCC_HEAD: u64 = 20
+/// Reports go out on a fixed beat, the first after two. When Chromium hears of its first probes
+/// later or less evenly, it often leaves out the one that should follow, and then stays near
+/// 1 Mbit/s for the rest of a short call.
+const TWCC_INTERVAL_US: u64 = 50_000
+/// This many unreported packets bring feedback forward.
+const TWCC_BUSY: u64 = 200
+const TWCC_MAX_BYTES: u64 = 1200
+const TWCC_RING: u64 = 2048
+/// How far behind the newest packet a late one may be and still be reported.
+const TWCC_LATE: u64 = 512
+/// Ring values that are not arrival times: nothing arrived, and an arrival already reported.
+const TWCC_NEVER: u32 = 0
+const TWCC_TOLD: u32 = 1
+
+/// Packets that arrived with a transport-wide sequence number and are not yet reported.
+pub struct Arrivals {
+    ring: Vec<u32>
+    deltas: Vec<i32>
+    top: u64
+    /// Where the next message starts.
+    next: u64
+    waiting: u64
+    count: u8
+    started: bool
+    beat: u64
+    /// When to call `put_twcc`. `u64.MAX` when there is nothing to report.
+    pub due: u64
+}
+
+pub fn Arrivals.new() -> Arrivals {
+    Arrivals {
+        ring: Vec.filled(TWCC_RING, TWCC_NEVER), deltas: Vec.with_capacity(TWCC_RING), top: 0, next: 0, waiting: 0,
+        count: 0, started: false, beat: 0, due: std.u64.MAX,
+    }
+}
+
+/// Notes that packet `seq16` arrived. Repeats and packets that are far too late are ignored.
+pub fn Arrivals.record(mut a: Arrivals, seq16: u16, now: u64) {
+    // Numbering from 2^16 leaves room for packets from before the first.
+    let seq = if a.started { extend_seq(a.top, seq16) } else { 0x1_0000 + seq16.to_u64() }
+    if !a.started || seq >= a.next + TWCC_RING {
+        // The first packet, or a jump the ring cannot span: what was waiting is lost.
+        for i in 0..TWCC_RING { a.ring[i] = TWCC_NEVER }
+        a.started = true
+        a.waiting = 0
+        a.next = seq
+        a.top = seq
+    } else if seq > a.top {
+        for gap in a.top + 1..seq { a.ring[gap % TWCC_RING] = TWCC_NEVER }
+        a.ring[seq % TWCC_RING] = TWCC_NEVER
+        a.top = seq
+    } else if a.top - seq >= TWCC_LATE || a.ring[seq % TWCC_RING] != TWCC_NEVER {
+        return
+    }
+    if seq < a.next { a.next = seq }
+    let tick = (now / TWCC_TICK_US).to_u32()
+    a.ring[seq % TWCC_RING] = if tick > TWCC_TOLD { tick } else { TWCC_TOLD + 1 }
+    if a.waiting == 0 {
+        if a.beat == 0 {
+            a.beat = now + 2 * TWCC_INTERVAL_US
+        } else if a.beat <= now {
+            a.beat += ((now - a.beat) / TWCC_INTERVAL_US + 1) * TWCC_INTERVAL_US
+        }
+        a.due = a.beat
+    }
+    a.waiting += 1
+    if a.waiting >= TWCC_BUSY || a.top - a.next >= TWCC_RING / 2 { a.due = 0 }
+}
+
+/// Appends one feedback message. `due` stays in the past while there is more to report than fits,
+/// so call this until it does not.
+pub fn Arrivals.put_twcc(mut a: Arrivals, mut out: std.bytes.Bytes, sender: u32, media: u32) {
+    if a.waiting == 0 { return }
+    let base = a.next
+    let bytes: u64 = 0
+    let last: u32 = 0
+    let reference: Option<u32> = .None
+    a.deltas.clear()
+    while a.waiting > 0 {
+        let seq = base + a.deltas.len()
+        let tick = a.ring[seq % TWCC_RING]
+        // A chunk covers at least 7 packets, except the last.
+        if TWCC_HEAD + 2 * (a.deltas.len() / 7 + 1) + bytes + 2 + 3 > TWCC_MAX_BYTES { break }
+        if tick <= TWCC_TOLD {
+            // The draft has packets reported earlier sent as "not received" if a message covers them again.
+            a.deltas.push(TWCC_LOST)
+            continue
+        }
+        if reference is .None {
+            reference = .Some(tick >> 8)
+            last = tick & 0xffff_ff00
+        }
+        let delta = tick.wrapping_sub(last).to_i32()
+        if delta > 32767 || delta < -32768 { break }
+        a.deltas.push(delta)
+        bytes += if twcc_symbol_of(delta) == 1 { 1 } else { 2 }
+        a.ring[seq % TWCC_RING] = TWCC_TOLD
+        a.waiting -= 1
+        last = tick
+    }
+    let n = a.deltas.len()
+    let start = out.len()
+    out.push_byte(0x80 | TWCC_FMT)
+    out.push_byte(RTCP_RTPFB)
+    out.push_u16_be(0)
+    out.push_u32_be(sender)
+    out.push_u32_be(media)
+    out.push_u16_be(base.to_u16())
+    out.push_u16_be(n.to_u16())
+    out.push_u24_be((reference ?? 0) & 0xff_ffff)
+    out.push_byte(a.count)
+    twcc_put_chunks(mut out, a.deltas)
+    for d in a.deltas {
+        let kind = twcc_symbol_of(d)
+        if kind == 1 { out.push_byte(d.to_u8()) }
+        if kind == 2 { out.push_u16_be(d.to_u16()) }
+    }
+    while (out.len() - start) % 4 != 0 { out.push_byte(0) }
+    out.put_u16_be(start + 2, ((out.len() - start) / 4 - 1).to_u16())
+    a.count = a.count.wrapping_add(1)
+    a.next = if a.waiting == 0 { a.top + 1 } else { base + n }
+    a.due = if a.waiting == 0 { std.u64.MAX } else { 0 }
+}
+
+/// Stands for a missing packet among the deltas, which all fit in 16 bits.
+const TWCC_LOST: i32 = std.i32.MIN
+
+/// The draft's status symbol for a delta: 0 not received, 1 one-byte delta, 2 two-byte delta.
+@inline
+priv fn twcc_symbol_of(delta: i32) -> u16 {
+    if delta == TWCC_LOST { 0 } else if delta >= 0 && delta < 256 { 1 } else { 2 }
+}
+
+priv fn twcc_put_chunks(mut out: std.bytes.Bytes, deltas: [i32]) {
+    let i: u64 = 0
+    while i < deltas.len {
+        let kind = twcc_symbol_of(deltas[i])
+        let run: u64 = 1
+        while i + run < deltas.len && run < 8191 && twcc_symbol_of(deltas[i + run]) == kind { run += 1 }
+        let two_bits = false
+        for d in deltas[i..std.num.min(deltas.len, i + 14)] {
+            if twcc_symbol_of(d) == 2 { two_bits = true }
+        }
+        if run >= 14 || i + run == deltas.len || (two_bits && run >= 7) {
+            out.push_u16_be((kind << 13) | run.to_u16())
+            i += run
+            continue
+        }
+        let chunk: u16 = if two_bits { 3 } else { 2 }
+        let room: u64 = if two_bits { 7 } else { 14 }
+        for j in i..i + room {
+            let s = if j < deltas.len { twcc_symbol_of(deltas[j]) } else { 0 }
+            chunk = if two_bits { (chunk << 2) | s } else { (chunk << 1) | s }
+        }
+        out.push_u16_be(chunk)
+        i += room
+    }
+}
+
+/// What a feedback message says about packets.
+@derive(Copy)
+pub enum Fate {
+    /// `n` packets from `seq` on had not arrived, or were reported before.
+    Missing { seq: u16, n: u64 }
+    /// `tick` is in units of `TWCC_TICK_US`, modulo 2^32, on the receiver's clock.
+    Arrived { seq: u16, tick: u32 }
+}
+
+@inline
+priv fn twcc_chunk_len(chunk: u16) -> u64 {
+    if chunk >> 15 == 0 { (chunk & 0x1fff).to_u64() } else if chunk >> 14 == 2 { 14 } else { 7 }
+}
+
+/// The symbol at place `i` of a vector chunk.
+@inline
+priv fn twcc_chunk_symbol(chunk: u16, i: u64) -> u16 {
+    if chunk >> 14 == 2 { (chunk >> (13 - i).to_u16()) & 1 } else { (chunk >> (12 - 2 * i).to_u16()) & 3 }
+}
+
+/// Where the deltas of feedback message `b` start, or `.None` unless everything it promises is there.
+priv fn twcc_check(b: [u8]) -> Option<u64> {
+    if b.len < TWCC_HEAD || b[0] >> 6 != 2 || b[0] & 31 != TWCC_FMT || b[1] != RTCP_RTPFB { return .None }
+    let left = std.bytes.load_u16_be(b, 14).to_u64()
+    if left == 0 { return .None }
+    let at = TWCC_HEAD
+    let bytes: u64 = 0
+    while left > 0 {
+        if at + 2 > b.len { return .None }
+        let chunk = std.bytes.load_u16_be(b, at)
+        let n = std.num.min(twcc_chunk_len(chunk), left)
+        at += 2
+        left -= n
+        if chunk >> 15 == 0 {
+            let kind = chunk >> 13
+            if kind == 3 { return .None }
+            bytes += n * kind.to_u64()
+            continue
+        }
+        for i in 0..n {
+            let kind = twcc_chunk_symbol(chunk, i)
+            if kind == 3 { return .None }
+            bytes += kind.to_u64()
+        }
+    }
+    if at + bytes > b.len { .None } else { .Some(at) }
+}
+
+/// Calls `f` with the fate of every packet in one RTCP feedback message, header included. Returns
+/// false, having called nothing, if the message is malformed. The work is bounded by the size of
+/// the message and not by how many packets it claims to cover.
+pub fn twcc_each(b: [u8], f: Fate -> () from { f }) -> bool {
+    let .Some(deltas) = twcc_check(b) else { return false }
+    let seq = std.bytes.load_u16_be(b, 12)
+    let left = std.bytes.load_u16_be(b, 14).to_u64()
+    let tick = (std.bytes.load_u32_be(b, 16) >> 8) << 8
+    let at = TWCC_HEAD
+    let gap: u64 = 0
+    while left > 0 {
+        let chunk = std.bytes.load_u16_be(b, at)
+        let n = std.num.min(twcc_chunk_len(chunk), left)
+        at += 2
+        left -= n
+        if chunk >> 13 == 0 {
+            gap += n
+            seq = seq.wrapping_add(n.to_u16())
+            continue
+        }
+        for i in 0..n {
+            let kind = if chunk >> 15 == 0 { chunk >> 13 } else { twcc_chunk_symbol(chunk, i) }
+            if kind == 0 {
+                gap += 1
+            } else {
+                if gap > 0 { f(.Missing { seq: seq.wrapping_sub(gap.to_u16()), n: gap }) }
+                gap = 0
+                let delta = if kind == 1 { b[deltas].to_i32() } else { std.bytes.load_u16_be(b, deltas).to_i16().to_i32() }
+                deltas += kind.to_u64()
+                tick = tick.wrapping_add(delta.to_u32())
+                f(.Arrived { seq, tick })
+            }
+            seq = seq.wrapping_add(1)
+        }
+    }
+    if gap > 0 { f(.Missing { seq: seq.wrapping_sub(gap.to_u16()), n: gap }) }
+    true
+}
+
+/// Appends a REMB asking for at most `bps` across `ssrcs`, of which the format can list 255.
+pub fn put_remb(mut out: std.bytes.Bytes, sender: u32, bps: u64, ssrcs: [u32]) {
+    let n = std.num.min(ssrcs.len, 255)
+    let exp: u32 = 0
+    while bps >> exp.to_u64() > 0x3_ffff { exp += 1 }
+    out.push_byte(0x80 | TWCC_FMT)
+    out.push_byte(RTCP_PSFB)
+    out.push_u16_be((n + 4).to_u16())
+    out.push_u32_be(sender)
+    out.push_u32_be(0)
+    out.push_bytes(b"REMB")
+    out.push_u32_be((n.to_u32() << 24) | (exp << 18) | (bps >> exp.to_u64()).to_u32())
+    for s in ssrcs[..n] { out.push_u32_be(s) }
+}
+
+/// The bitrate in one RTCP message, header included, if it is a REMB.
+pub fn remb_bps(b: [u8]) -> Option<u64> {
+    if b.len < 20 || b[0] >> 6 != 2 || b[0] & 31 != TWCC_FMT || b[1] != RTCP_PSFB { return .None }
+    if b[12] != 'R' || b[13] != 'E' || b[14] != 'M' || b[15] != 'B' { return .None }
+    if b.len < 20 + 4 * b[16].to_u64() { return .None }
+    let word = std.bytes.load_u32_be(b, 16)
+    let exp = ((word >> 18) & 63).to_u64()
+    let mantissa = (word & 0x3_ffff).to_u64()
+    // The exponent reaches 63, far past what 64 bits hold.
+    if mantissa.leading_zeros() < exp { .Some(std.u64.MAX) } else { .Some(mantissa << exp) }
+}
+
+/// Writes a time as abs-send-time's three bytes: seconds with 18 fractional bits, modulo 64 s.
+pub fn put_abs_send_time(mut b: [u8], now: u64) {
+    let v = ((now % 64_000_000) << 18) / 1_000_000
+    b[0] = (v >> 16).to_u8()
+    b[1] = (v >> 8).to_u8()
+    b[2] = v.to_u8()
+}
+
+/// Reads the three bytes back as microseconds modulo 64 s, or `.None` if there are not three.
+pub fn abs_send_time_us(b: [u8]) -> Option<u64> {
+    if b.len != 3 { return .None }
+    let v = (b[0].to_u64() << 16) | (b[1].to_u64() << 8) | b[2].to_u64()
+    .Some((v * 1_000_000 + (1 << 17)) >> 18)
+}

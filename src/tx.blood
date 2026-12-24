@@ -1,0 +1,89 @@
+/// Datagrams ready to send, grouped so the kernel takes many in one call.
+namespace soup
+
+/// The kernel's limits on one GSO buffer.
+const GSO_SEGMENTS: u32 = 64
+const GSO_BYTES: u32 = 65_000
+
+/// Bytes for one TCP connection, already framed as RFC 4571 wants.
+@derive(Copy)
+pub struct StreamRun {
+    pub socket: u32
+    pub off: u32
+    pub len: u32
+}
+
+pub struct Tx {
+    pub buf: Vec<u8>
+    pub runs: Vec<Run>
+    pub streams: Vec<StreamRun>
+    pub at: u64
+    /// Who the last run belongs to.
+    owner: u32
+    pub packets: u64
+    /// Packets that still lack their tag.
+    unsigned: Vec<Unsigned>
+}
+
+pub fn Tx.new() -> Tx { Tx { buf: Vec.zeroed_u8(1 << 16), runs: [], streams: [], at: 0, owner: 0, packets: 0, unsigned: [] } }
+
+pub fn Tx.clear(mut tx: Tx) {
+    tx.at = 0
+    tx.owner = 0
+    tx.runs.clear()
+    tx.streams.clear()
+}
+
+/// Forgets the last datagram, which began at `at` and shares its run with no other owner's.
+pub fn Tx.take_back(mut tx: Tx, at: u64) {
+    tx.at = at
+    let _ = try tx.runs.pop()
+    // The next one must not join the run before.
+    tx.owner = 0
+}
+
+/// Makes room for a datagram of `n` bytes and returns where it starts.
+@inline
+pub fn Tx.reserve(mut tx: Tx, n: u64, d: Dest) -> u64 {
+    while tx.at + n + 2 > tx.buf.len() {
+        let size = tx.buf.len()
+        tx.buf.resize_u8(2 * size, 0)
+    }
+    if d.stream == NONE { tx.at } else { tx.at + 2 }
+}
+
+/// Commits the `n` bytes written at the reserved place.
+@inline
+pub fn Tx.commit(mut tx: Tx, n: u64, d: Dest) {
+    let len = n.to_u32()
+    let off = tx.at.to_u32()
+    tx.packets += 1
+    if d.stream != NONE {
+        tx.buf[tx.at] = (n >> 8).to_u8()
+        tx.buf[tx.at + 1] = n.to_u8()
+        tx.at += n + 2
+        let last = tx.streams.len()
+        if last > 0 {
+            let r = tx.streams[last - 1]
+            if r.socket == d.stream && r.off + r.len == off {
+                tx.streams[last - 1].len = r.len + len + 2
+                return
+            }
+        }
+        tx.streams.push(StreamRun { socket: d.stream, off, len: len + 2 })
+        return
+    }
+    tx.at += n
+    let last = tx.runs.len()
+    if last > 0 && tx.owner == d.owner {
+        let r = tx.runs[last - 1]
+        // Every segment but the final one must be exactly `seg` bytes. A peer can have several
+        // addresses while ICE looks for the best one.
+        if len <= r.seg && r.len % r.seg == 0 && r.len / r.seg < GSO_SEGMENTS && r.len + len <= GSO_BYTES && r.off + r.len == off && r.fd == d.fd && r.to.same(d.to) {
+            tx.runs[last - 1].len = r.len + len
+            return
+        }
+    }
+    tx.owner = d.owner
+    tx.runs.push(Run { fd: d.fd, off, len, seg: len, to: d.to })
+}

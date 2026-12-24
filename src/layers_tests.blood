@@ -1,0 +1,1070 @@
+namespace soup
+
+/// A packet on its way to the worker.
+struct RigWire {
+    stream: u64
+    seq: u64
+    ts: u32
+    marker: bool
+    payload: Vec<u8>
+    dd: Vec<u8>
+    at: u64
+    /// Which frame it is part of, unique in the stream, and that frame's layers.
+    frame: u64
+    spatial: u8
+    temporal: u8
+}
+
+/// A packet in the log.
+struct RigPacket {
+    there: bool
+    wire: RigWire
+    info: PacketInfo
+}
+
+/// A packet as the receiver got it.
+struct RigSent {
+    out: u64
+    stream: u64
+    seq: u64
+    at: u64
+    ts: u32
+    marker: bool
+    /// Everything that is encrypted or authenticated under `out`.
+    bytes: Vec<u8>
+}
+
+struct RigSender {
+    stream: u64
+    first: u64
+    seq: u64
+    ts: u32
+    pid: u16
+    tl0: u8
+    turn: u64
+    frame: u64
+    number: u16
+}
+
+struct Rig {
+    feeds: Vec<Feed>
+    logs: Vec<Vec<RigPacket>>
+    senders: Vec<RigSender>
+    s: Selector
+    sent: Vec<RigSent>
+}
+
+priv fn rig_wire() -> RigWire {
+    RigWire { stream: 0, seq: 0, ts: 0, marker: false, payload: [], dd: [], at: 0, frame: 0, spatial: 0, temporal: 0 }
+}
+
+priv fn Rig.new(choice: Choice, format: MediaFormat, streams: u64, spatial: u8, temporal: u8) -> Rig {
+    let r = Rig { feeds: [], logs: [], senders: [], s: Selector.new(choice, format, streams, spatial, temporal, 90_000, 1000), sent: [] }
+    for i in 0..streams {
+        r.feeds.push(Feed.new(format, if choice == .Layers { spatial } else { 1 }, temporal))
+        r.logs.push([])
+        // Every stream numbers everything from somewhere else, close to where it wraps.
+        let first = 65_500 + 70_000 * i
+        r.senders.push(RigSender {
+            stream: i, first, seq: first, ts: 0xffff_0000u32.wrapping_add(1_000_000 * i.to_u32()), pid: 32_760 - 9 * i.to_u16(),
+            tl0: 250 - 7 * i.to_u8(), turn: 0, frame: 0, number: 65_530 - 100 * i.to_u16(),
+        })
+    }
+    r
+}
+
+const RIG_TEMPORAL: [u8; 4] = [0, 2, 1, 2]
+
+/// One VP8 picture in `packets` packets, in the usual pattern of three temporal layers.
+priv fn RigSender.vp8(mut x: RigSender, key: bool, packets: u64, at: u64, mut wire: Vec<RigWire>) {
+    if key { x.turn = 0 }
+    let temporal = RIG_TEMPORAL[x.turn % 4]
+    let sync = key || x.turn % 4 == 1 || x.turn % 4 == 2
+    if temporal == 0 { x.tl0 = x.tl0.wrapping_add(1) }
+    for i in 0..packets {
+        let head: Vec<u8> = [
+            if i == 0 { 0x90 } else { 0x80 }, 0xe0, (x.pid >> 8).to_u8() | 0x80, x.pid.to_u8(), x.tl0,
+            (temporal << 6) | (if sync { 0x20 } else { 0u8 }), if key { 0x10 } else { 0x11 }, i.to_u8(),
+        ]
+        wire.push(RigWire {
+            stream: x.stream, seq: x.seq, ts: x.ts, marker: i + 1 == packets, payload: move head, dd: [], at, frame: x.frame, spatial: 0, temporal,
+        })
+        x.seq += 1
+    }
+    x.pid = (x.pid + 1) & 0x7fff
+    x.ts = x.ts.wrapping_add(3000)
+    x.turn += 1
+    x.frame += 1
+}
+
+/// One picture of `layers` spatial layers with one or two packets each. With `ksvc`, layers only
+/// build on each other in key pictures.
+priv fn RigSender.vp9(mut x: RigSender, key: bool, layers: u8, ksvc: bool, at: u64, mut wire: Vec<RigWire>) {
+    if key { x.turn = 0 }
+    let temporal = RIG_TEMPORAL[x.turn % 4]
+    for spatial in 0..layers {
+        let packets = 1 + (x.seq + spatial.to_u64()) % 2
+        for i in 0..packets {
+            let inter = spatial > 0 && (key || !ksvc)
+            let head: u8 = 0xb0
+            if !key { head = head | 0x40 }
+            if i == 0 { head = head | 0x08 }
+            if i + 1 == packets { head = head | 0x04 }
+            if key && spatial == 0 && i == 0 { head = head | 0x02 }
+            if ksvc && !key && spatial + 1 < layers { head = head | 0x01 }
+            let layers_byte = (temporal << 5) | 0x10 | (spatial << 1) | (if inter { 1 } else { 0u8 })
+            let b: Vec<u8> = [head, (x.pid >> 8).to_u8() | 0x80, x.pid.to_u8(), layers_byte]
+            if !key { b.push(2) }
+            if key && spatial == 0 && i == 0 { b.push((layers - 1) << 5) }
+            b.push(0x86)
+            b.push(i.to_u8())
+            wire.push(RigWire {
+                stream: x.stream, seq: x.seq, ts: x.ts, marker: spatial + 1 == layers && i + 1 == packets, payload: move b, dd: [], at,
+                frame: x.frame, spatial, temporal,
+            })
+            x.seq += 1
+        }
+        x.frame += 1
+    }
+    x.pid = (x.pid + 1) & 0x7fff
+    x.ts = x.ts.wrapping_add(3000)
+    x.turn += 1
+}
+
+/// One AV1 picture described by the specification's L3T3 or L1T3 structure, a packet per frame.
+priv fn RigSender.av1(mut x: RigSender, key: bool, layers: u8, at: u64, mut wire: Vec<RigWire>) {
+    if key { x.turn = 0 }
+    let slot = x.turn % 4
+    let temporal = RIG_TEMPORAL[slot]
+    for spatial in 0..layers {
+        // Templates of one spatial layer: key, T0, T1, then T2 before and after T1.
+        let template = 5 * spatial.to_u64() + (if key { 0 } else if slot == 0 { 1 } else if slot == 2 { 2 } else if slot == 1 { 3 } else { 4u64 })
+        let whole = if layers == 1 { codecs_hex(DD_L1T3) } else { codecs_hex(DD_L3T3) }
+        let offset = if layers == 1 { 0u64 } else { 5 }
+        let dd: Vec<u8> = [0xc0 | (offset + template).to_u8(), (x.number >> 8).to_u8(), x.number.to_u8()]
+        if key && spatial == 0 { for b in whole[3..] { dd.push(b) } }
+        wire.push(RigWire {
+            stream: x.stream, seq: x.seq, ts: x.ts, marker: spatial + 1 == layers,
+            payload: [if key && spatial == 0 { 0x18 } else { 0x10 }, 0x32, 0], dd: move dd, at, frame: x.frame, spatial, temporal,
+        })
+        x.seq += 1
+        x.frame += 1
+        x.number = x.number.wrapping_add(1)
+    }
+    x.ts = x.ts.wrapping_add(3000)
+    x.turn += 1
+}
+
+/// What a consumer is sent for a logged packet: a function of the packet, its stretch and nothing
+/// else.
+priv fn rig_render(mut p: RigPacket, s: Stretch, out: u64) -> RigSent {
+    let ts = p.wire.ts.wrapping_add(s.ts)
+    let marker = s.marks(p.info, p.wire.marker)
+    s.patch_payload(p.info, mut p.wire.payload)
+    let dd = p.wire.dd.clone()
+    s.patch_descriptor(p.info, mut dd)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(ts)
+    bytes.push_byte(if marker { 1 } else { 0 })
+    bytes.push_bytes(dd)
+    bytes.push_bytes(p.wire.payload)
+    RigSent { out, stream: p.wire.stream, seq: p.wire.seq, at: p.wire.at, ts, marker, bytes: bytes.into_vec() }
+}
+
+priv fn Rig.offer(mut r: Rig, stream: u64, seq: u64) -> Pick {
+    let i = seq - r.senders[stream].first
+    if i >= r.logs[stream].len() || !r.logs[stream][i].there { return PICK_DROP }
+    let p = r.s.offer(r.feeds, stream, seq, r.logs[stream][i].wire.ts, r.logs[stream][i].info, r.logs[stream][i].wire.at)
+    if p.send {
+        let x = rig_render(mut r.logs[stream][i], p.stretch, p.out)
+        r.sent.push(move x)
+    }
+    p
+}
+
+priv fn Rig.frame_at(r: Rig, stream: u64, i: u64) -> u64 { r.logs[stream][i].wire.frame }
+
+/// Ingests a packet and forwards what follows from it, as the engine would.
+priv fn Rig.arrive(mut r: Rig, w: RigWire) {
+    let stored = std.bytes.Bytes.new()
+    let info = r.feeds[w.stream].take(w.seq, w.ts, w.marker, w.payload, w.dd, w.at, mut stored)
+    let i = w.seq - r.senders[w.stream].first
+    while r.logs[w.stream].len() <= i { r.logs[w.stream].push(RigPacket { there: false, wire: rig_wire(), info: PacketInfo.none() }) }
+    let kept = w.clone()
+    kept.dd = stored.into_vec()
+    r.logs[w.stream][i] = RigPacket { there: true, wire: move kept, info }
+    let p = r.offer(w.stream, w.seq)
+    for q in 0..p.again.to_u64() { let _ = r.offer(w.stream, w.seq + 1 + q) }
+}
+
+priv fn Rig.arrive_all(mut r: Rig, mut wire: Vec<RigWire>) {
+    for w in wire { r.arrive(w) }
+    wire.clear()
+}
+
+/// Sends VP8 pictures of every stream, 33 ms apart, starting at `at`. Returns the time after them.
+priv fn Rig.vp8_pictures(mut r: Rig, n: u64, key: u64, at: u64) -> u64 {
+    let wire: Vec<RigWire> = []
+    for k in 0..n {
+        for i in 0..r.senders.len() { r.senders[i].vp8(k == 0 && key == i, 2, at + k * 33_333, mut wire) }
+    }
+    r.arrive_all(mut wire)
+    at + n * 33_333
+}
+
+const RIG_NO_KEY: u64 = 99
+
+/// Checks that a receiver of VP8 sees one stream with nothing missing.
+priv fn rig_check_vp8(sent: [RigSent]) {
+    for i in 1..sent.len {
+        let a = sent[i - 1]
+        let b = sent[i]
+        assert b.out == a.out + 1
+        let step = b.ts.wrapping_sub(a.ts)
+        let pid_a = std.bytes.load_u16_be(a.bytes, 7) & 0x7fff
+        let pid_b = std.bytes.load_u16_be(b.bytes, 7) & 0x7fff
+        let base = b.bytes[10] >> 6 == 0
+        if a.marker {
+            // The next picture: later, numbered one up, and so is its base if it is one.
+            assert step > 0 && step < 900_000 && pid_b == (pid_a + 1) & 0x7fff
+            assert b.bytes[9] == a.bytes[9].wrapping_add(if base { 1 } else { 0 })
+            assert b.bytes[5] == 0x90
+        } else {
+            assert step == 0 && pid_a == pid_b && a.bytes[9] == b.bytes[9]
+        }
+    }
+}
+
+/// The outgoing number of an incoming packet.
+priv fn Selector.map(s: Selector, stream: u64, seq: u64) -> Option<u64> {
+    if s.find(stream, seq) is .Some(p) { .Some(p.out) } else { .None }
+}
+
+test "simple consumers forward everything and close the gap of a pause" {
+    let r = Rig.new(.All, .Vp8, 1, 1, 3)
+    // Nothing goes out before a key frame.
+    let at = r.vp8_pictures(3, RIG_NO_KEY, 0)
+    assert r.sent.is_empty() && r.s.key_from() is .Some(0)
+    let at2 = r.vp8_pictures(8, 0, at)
+    assert r.sent.len() == 16 && r.s.key_from() is .None && r.s.layers() is .None
+    assert r.sent[0].out == 1001 && r.sent[0].ts == r.logs[0][6].wire.ts
+    r.s.pause()
+    let at3 = r.vp8_pictures(5, RIG_NO_KEY, at2)
+    let _ = r.vp8_pictures(4, 0, at3)
+    assert r.sent.len() == 24 && r.sent[16].out == 1017
+    rig_check_vp8(r.sent)
+    r.s.starve()
+    let _ = r.vp8_pictures(2, 0, at3 + 200_000)
+    assert r.sent.len() == 24 && r.s.key_from() is .None
+    // Both sides of the pause can still be asked for.
+    assert r.s.unmap(1016) is .Some(a) && a.1 == r.sent[15].seq
+    assert r.s.unmap(1017) is .Some(b) && b.1 == r.sent[16].seq
+    assert r.s.unmap(1000) is .None && r.s.unmap(1025) is .None
+
+    let audio = Rig.new(.All, .Opus, 1, 1, 1)
+    audio.arrive(RigWire { seq: 65_500, payload: [0xf8, 0xff, 0xfe], ..rig_wire() })
+    assert audio.sent.len() == 1 && audio.s.key_from() is .None
+}
+
+test "simulcast changes stream at key frames and hides it from the receiver" {
+    let r = Rig.new(.Streams, .Vp8, 3, 3, 3)
+    assert r.s.layers() is .None && r.s.key_from() is .Some(2)
+    // The lowest stream is better than nothing, but the best is still asked for.
+    let at = r.vp8_pictures(9, 0, 0)
+    assert r.s.layers() is .Some(a) && a.0 == 0 && a.1 == 2 && r.s.has_news() && !r.s.has_news()
+    assert r.s.key_from() is .Some(2)
+    let from_low = r.sent.len()
+    assert from_low == 18
+    // A key frame of a stream in between is no reason to change twice.
+    at = r.vp8_pictures(5, 1, at)
+    assert r.s.layers() is .Some(b) && b.0 == 0
+    at = r.vp8_pictures(9, 2, at)
+    assert r.s.layers() is .Some(c) && c.0 == 2 && r.s.key_from() is .None && r.s.has_news()
+    // Down again: the old stream keeps flowing until the new one has a key frame.
+    r.s.aim(1, 2)
+    assert r.s.key_from() is .Some(1)
+    let count = r.sent.len()
+    at = r.vp8_pictures(6, RIG_NO_KEY, at)
+    assert r.sent.len() == count + 12 && r.s.layers() is .Some(d) && d.0 == 2
+    at = r.vp8_pictures(6, 1, at)
+    assert r.s.layers() is .Some(e) && e.0 == 1 && r.s.key_from() is .None
+    // Fewer temporal layers at once, more of them where the codec allows it.
+    r.s.aim(1, 0)
+    at = r.vp8_pictures(8, RIG_NO_KEY, at)
+    assert r.s.layers() is .Some(f) && f.1 == 0
+    r.s.aim(1, 1)
+    at = r.vp8_pictures(8, RIG_NO_KEY, at)
+    assert r.s.layers() is .Some(g) && g.1 == 1
+    r.s.aim(1, 2)
+    at = r.vp8_pictures(8, RIG_NO_KEY, at)
+    assert r.s.layers() is .Some(h) && h.1 == 2
+    // Padding carries no picture numbers and must not disturb them.
+    r.arrive(RigWire { stream: 1, seq: r.senders[1].seq, ts: r.senders[1].ts.wrapping_sub(3000), at, ..rig_wire() })
+    r.senders[1].seq += 1
+    let padding = r.sent.len() - 1
+    // Starved, it stops at a picture boundary, and comes back at a key frame.
+    r.s.starve()
+    at = r.vp8_pictures(2, RIG_NO_KEY, at)
+    assert r.s.layers() is .None && r.s.key_from() is .None && r.s.has_news()
+    r.s.aim(255, 255)
+    let _ = r.vp8_pictures(6, 2, at)
+    assert r.s.layers() is .Some(i) && i.0 == 2 && i.1 == 2
+    assert r.sent[padding].out == r.sent[padding - 1].out + 1 && r.sent[padding + 1].out == r.sent[padding].out + 1
+    rig_check_vp8(r.sent[..padding])
+    let _ = r.sent.remove(padding)?
+    for q in padding..r.sent.len() { r.sent[q].out -= 1 }
+    rig_check_vp8(r.sent)
+    let streams = r.sent.map({ x => x.stream })
+    assert streams[0] == 0 && streams[streams.len() - 1] == 2
+}
+
+test "sender reports keep simulcast streams on one timeline" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    r.s.aim(0, 2)
+    // Both streams were captured together at NTP second 5000, whatever their timestamps say.
+    for i in 0..2u64 {
+        r.feeds[i].sr_ntp = 5000 << 32
+        r.feeds[i].sr_rtp = r.senders[i].ts
+    }
+    let at = r.vp8_pictures(10, 0, 0)
+    r.s.aim(1, 2)
+    // The higher stream's key frame arrives 20 ms late, which must not show.
+    let wire: Vec<RigWire> = []
+    r.senders[1].vp8(true, 2, at + 20_000, mut wire)
+    r.arrive_all(mut wire)
+    let n = r.sent.len()
+    assert r.sent[n - 1].stream == 1 && r.sent[n - 1].ts.wrapping_sub(r.sent[n - 3].ts) == 3000
+
+    // The other stream runs behind: time stands still for a tick but never goes back.
+    r.s.aim(0, 2)
+    r.feeds[0].sr_rtp = r.feeds[0].sr_rtp.wrapping_add(9000)
+    r.senders[0].vp8(true, 2, at + 40_000, mut wire)
+    r.arrive_all(mut wire)
+    assert r.sent[n + 1].stream == 0 && r.sent[n + 1].ts.wrapping_sub(r.sent[n - 1].ts) == 1
+    // The delay does not add up: back on the first timeline, the distance is right again.
+    r.s.aim(1, 2)
+    r.senders[1].vp8(false, 2, at + 60_000, mut wire)
+    r.senders[1].vp8(true, 2, at + 100_000, mut wire)
+    r.arrive_all(mut wire)
+    assert r.sent[n + 3].stream == 1 && r.sent[n + 3].ts.wrapping_sub(r.sent[n - 1].ts) == 6000
+
+    // A report that would move time by seconds is ignored in favour of the arrival.
+    r.s.aim(0, 2)
+    r.feeds[0].sr_ntp = 5007 << 32
+    r.senders[0].vp8(true, 2, at + 150_000, mut wire)
+    r.arrive_all(mut wire)
+    assert r.sent[n + 5].stream == 0 && r.sent[n + 5].ts.wrapping_sub(r.sent[n + 3].ts) == 4500
+}
+
+test "a silent stream is replaced by one that is alive" {
+    let r = Rig.new(.Streams, .Vp8, 3, 3, 3)
+    let at = r.vp8_pictures(6, 2, 0)
+    assert feeds_alive(r.feeds, at, 1_000_000) == 7 && r.s.key_from() is .None
+    let wire: Vec<RigWire> = []
+    for k in 0..45u64 {
+        for i in 0..2u64 { r.senders[i].vp8(false, 1, at + k * 33_333, mut wire) }
+    }
+    r.arrive_all(mut wire)
+    let later = at + 45 * 33_333
+    let alive = feeds_alive(r.feeds, later, 1_000_000)
+    assert alive == 3
+    r.s.notice(alive)
+    assert r.s.key_from() is .Some(1)
+    r.senders[0].vp8(true, 1, later, mut wire)
+    r.arrive_all(mut wire)
+    // Any living stream will do while the picture stands still.
+    assert r.s.layers() is .Some(a) && a.0 == 0 && r.s.key_from() is .Some(1)
+    r.s.notice(7)
+    assert r.s.key_from() is .Some(2)
+}
+
+test "a key frame whose first packet comes late is not lost" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    r.s.aim(0, 0)
+    let at = r.vp8_pictures(4, 0, 0)
+    r.s.aim(1, 0)
+    let wire: Vec<RigWire> = []
+    r.senders[1].vp8(true, 4, at, mut wire)
+    r.senders[1].vp8(false, 2, at + 33_333, mut wire)
+    let n = r.sent.len()
+    for i in [2u64, 3, 4, 0, 5, 1] { r.arrive(wire[i]) }
+    // All of the key frame, in place, and none of the temporal layer after it.
+    assert r.sent.len() == n + 4 && r.sent[n].stream == 1
+    let order: Vec<u64> = []
+    for i in n..n + 4 {
+        order.push(r.sent[i].seq - r.sent[n].seq)
+        assert r.sent[i].out - r.sent[n].out == r.sent[i].seq - r.sent[n].seq
+    }
+    assert order == [0u64, 2, 3, 1]
+}
+
+test "svc ends pictures at the layer it forwards and climbs only at key frames" {
+    for ksvc in [false, true] {
+        let r = Rig.new(.Layers, .Vp9, 1, 3, 3)
+        r.s.aim(1, 2)
+        let wire: Vec<RigWire> = []
+        for k in 0..8u64 { r.senders[0].vp9(k == 0, 3, ksvc, k * 33_333, mut wire) }
+        r.arrive_all(mut wire)
+        assert r.s.layers() is .Some(a) && a.0 == 1 && a.1 == 2 && r.s.key_from() is .None
+        r.s.aim(2, 2)
+        assert r.s.key_from() is .Some(0)
+        for k in 8..12u64 { r.senders[0].vp9(false, 3, ksvc, k * 33_333, mut wire) }
+        r.arrive_all(mut wire)
+        assert r.s.layers() is .Some(b) && b.0 == 1 && r.s.key_from() is .Some(0)
+        for k in 12..20u64 { r.senders[0].vp9(k == 12, 3, ksvc, k * 33_333, mut wire) }
+        r.arrive_all(mut wire)
+        assert r.s.layers() is .Some(c) && c.0 == 2 && r.s.key_from() is .None
+        // Going down, a lower layer that was forwarded all along can take over at once.
+        r.s.aim(0, 1)
+        for k in 20..24u64 { r.senders[0].vp9(false, 3, ksvc, k * 33_333, mut wire) }
+        r.arrive_all(mut wire)
+        assert r.s.layers() is .Some(d) && d.0 == (if ksvc { 2 } else { 0 }) && d.1 == 1
+        assert ksvc == (r.s.key_from() is .Some(0))
+        for k in 24..28u64 { r.senders[0].vp9(k == 24, 3, ksvc, k * 33_333, mut wire) }
+        r.arrive_all(mut wire)
+        assert r.s.layers() is .Some(e) && e.0 == 0 && r.s.key_from() is .None
+
+        for i in 0..r.sent.len() {
+            let p = r.logs[0][r.sent[i].seq - r.senders[0].first].wire
+            if i > 0 {
+                assert r.sent[i].out == r.sent[i - 1].out + 1
+                assert (r.sent[i].ts != r.sent[i - 1].ts) == r.sent[i - 1].marker
+            }
+            let picture = p.ts.wrapping_sub(r.logs[0][0].wire.ts) / 3000
+            let key = picture == 0 || picture == 12 || picture == 24
+            let top: u8 = if picture < 12 { 1 } else if picture < 20 || (ksvc && picture < 24) { 2 } else { 0 }
+            assert p.spatial <= top
+            // Between key pictures, K-SVC sends nothing below the layer being watched.
+            if ksvc && !key { assert p.spatial == top }
+        }
+        let last = r.sent[r.sent.len() - 1]
+        assert last.marker
+    }
+}
+
+/// The picture and spatial layer of the `i`th packet sent.
+priv fn Rig.part(r: Rig, i: u64) -> (u64, u8) {
+    let k = r.sent[i].seq - r.senders[0].first
+    ((r.logs[0][k].wire.ts.wrapping_sub(r.logs[0][0].wire.ts) / 3000).to_u64(), r.logs[0][k].wire.spatial)
+}
+
+/// K-SVC pictures `from_` to `to` of three layers, of which every third has only the lowest.
+priv fn Rig.cut_pictures(mut r: Rig, from_: u64, to: u64, key: u64) {
+    let wire: Vec<RigWire> = []
+    for k in from_..to {
+        let first = wire.len()
+        let cut = k % 3 == 2 && k != key
+        r.senders[0].vp9(k == key, if cut { 1 } else { 3 }, true, k * 33_333, mut wire)
+        if cut { for i in first..wire.len() { wire[i].payload[0] = wire[i].payload[0] | 1 } }
+    }
+    r.arrive_all(mut wire)
+}
+
+test "pictures an encoder cuts short still reach receivers of upper layers" {
+    let r = Rig.new(.Layers, .Vp9, 1, 3, 3)
+    r.cut_pictures(0, 9, 0)
+    // Now and then is no reason for a key frame.
+    assert r.s.key_from() is .None
+    r.cut_pictures(9, 30, 0)
+    assert r.s.key_from() is .Some(0)
+    assert r.part(r.sent.len() - 1).1 == 2
+    // The key frame's start comes late. What follows depends on lower layers that were left out.
+    let late: Vec<RigWire> = []
+    r.senders[0].vp9(true, 3, true, 30 * 33_333, mut late)
+    let start = late.remove(0) ?? rig_wire()
+    r.arrive_all(mut late)
+    r.arrive(start)
+    r.cut_pictures(31, 40, 0)
+    for i in 0..r.sent.len() { assert r.part(i).0 <= 30 || r.part(i).1 == 2 }
+    assert r.s.key_from() is .Some(0)
+
+    r.cut_pictures(40, 60, 40)
+    assert r.s.key_from() is .None && r.s.layers() is .Some(x) && x.0 == 2
+    let seen: Vec<u64> = []
+    for i in 0..r.sent.len() {
+        let k = r.part(i).0
+        if k >= 40 && !seen.contains(k) { seen.push(k) }
+    }
+    assert seen.len() == 20
+    // Whoever watches the lowest layer never needed more.
+    let low = r.feeds[0].rate(0, 2, 60 * 33_333)
+    assert low > 0 && low < r.feeds[0].rate(2, 2, 60 * 33_333)
+
+    // Once every picture is complete for long enough, a key frame ends it.
+    let wire: Vec<RigWire> = []
+    for k in 60..400u64 { r.senders[0].vp9(k == 100 || k == 390, 3, true, k * 33_333, mut wire) }
+    r.arrive_all(mut wire)
+    let before: u64 = 0
+    let below: u64 = 0
+    for i in 0..r.sent.len() {
+        let p = r.part(i)
+        if p.0 > 100 && p.0 < 390 && p.1 < 2 { before += 1 }
+        if p.0 > 390 && p.1 < 2 { below += 1 }
+    }
+    assert before > 0 && below == 0
+}
+
+test "nobody asks for another key frame while one is arriving" {
+    for ksvc in [false, true] {
+        let r = Rig.new(.Layers, .Vp9, 1, 3, 3)
+        let wire: Vec<RigWire> = []
+        r.senders[0].vp9(true, 3, ksvc, 0, mut wire)
+        for w in wire {
+            r.arrive(w)
+            // Bandwidth is shared out at any moment, also between two layers of a picture.
+            r.s.aim(2, 2)
+            r.s.notice(7)
+            assert r.s.key_from() is .None
+        }
+        wire.clear()
+        // A key picture without the layer that is wanted was not enough.
+        r.senders[0].vp9(true, 2, ksvc, 33_333, mut wire)
+        r.senders[0].vp9(false, 3, ksvc, 66_667, mut wire)
+        r.arrive_all(mut wire)
+        r.s.aim(2, 2)
+        assert r.s.key_from() is .Some(0)
+    }
+}
+
+test "svc takes back a layer the encoder rebuilt from the one below" {
+    let r = Rig.new(.Layers, .Vp9, 1, 2, 1)
+    let wire: Vec<RigWire> = []
+    r.senders[0].vp9(true, 2, false, 0, mut wire)
+    // The encoder drops the higher layer, and the consumer follows once that is noticed.
+    for k in 1..4u64 { r.senders[0].vp9(false, 1, false, k * 33_333, mut wire) }
+    r.arrive_all(mut wire)
+    r.s.notice(1)
+    for k in 4..6u64 { r.senders[0].vp9(false, 1, false, k * 33_333, mut wire) }
+    r.arrive_all(mut wire)
+    assert r.s.layers() is .Some(a) && a.0 == 0 && r.s.key_from() is .None
+    r.s.notice(3)
+    // Layer 1 returns without P: predicted from layer 0 of its own picture alone.
+    r.senders[0].vp9(false, 2, false, 200_000, mut wire)
+    for i in 0..wire.len() {
+        if wire[i].spatial == 1 {
+            wire[i].payload[0] = wire[i].payload[0] & 0xbf
+            let _ = wire[i].payload.remove(4)?
+        }
+    }
+    r.arrive_all(mut wire)
+    assert r.s.layers() is .Some(b) && b.0 == 1 && r.s.key_from() is .None
+}
+
+test "dependency descriptors are rewritten for dropped layers and changed streams" {
+    let r = Rig.new(.Layers, .Av1, 1, 3, 3)
+    r.s.aim(1, 1)
+    let wire: Vec<RigWire> = []
+    for k in 0..9u64 { r.senders[0].av1(k == 0 || k == 8, 3, k * 33_333, mut wire) }
+    r.arrive_all(mut wire)
+    // Two of three spatial layers and every other picture: 2 frames of 5 pictures.
+    assert r.sent.len() == 10
+    let st = CodecState.new(.Av1)
+    let none = std.bytes.Bytes.new()
+    for i in 0..r.sent.len() {
+        let x = r.sent[i]
+        assert x.out == 1001 + i && x.marker == (i % 2 == 1)
+        let dd = x.bytes[5..x.bytes.len() - 3]
+        // Read as a receiver would: layers up to S1 T1, so targets 4, 5, 7 and 8.
+        let d = describe(mut st, x.out, x.ts, x.marker, b"\x10", dd, mut none)
+        assert d.targets == 9 && d.top_spatial() == 1 && dd_bits(dd, d.mask_at.to_u64(), 9) == 0b1_1011_0000
+        assert d.frame == r.logs[0][x.seq - r.senders[0].first].info.frame
+    }
+    // A late packet that brings a newer structure numbers its targets differently: leave them.
+    let k = CodecState.new(.Av1)
+    let _ = describe(mut k, 1, 1, false, b"\x18", codecs_hex(DD_L1T3), mut none)
+    let _ = describe(mut k, 2, 2, false, b"\x18", codecs_hex(DD_L1T3), mut none)
+    let later = describe(mut k, 3, 3, false, b"\x18", codecs_hex(DD_L3T3), mut none)
+    let copy = none.view_of().to_vec()
+    r.s.now.patch_descriptor(later, mut copy)
+    assert copy == none.view_of()
+
+    let s = Rig.new(.Streams, .Av1, 2, 2, 3)
+    s.s.aim(0, 2)
+    for k in 0..6u64 {
+        for i in 0..2u64 { s.senders[i].av1(k == 0, 1, k * 33_333, mut wire) }
+    }
+    s.arrive_all(mut wire)
+    s.s.aim(1, 2)
+    for k in 6..12u64 {
+        for i in 0..2u64 { s.senders[i].av1(k == 6, 1, k * 33_333, mut wire) }
+    }
+    s.arrive_all(mut wire)
+    assert s.sent.len() == 13 && s.sent[6].stream == 0 && s.sent[7].stream == 1
+    let ids: Vec<u8> = []
+    for i in 0..13u64 {
+        let dd = s.sent[i].bytes[5..s.sent[i].bytes.len() - 3]
+        ids.push(dd[0] & 63)
+        if i > 0 { assert std.bytes.load_u16_be(dd, 1) == std.bytes.load_u16_be(s.sent[i - 1].bytes, 6).wrapping_add(1) }
+        // The structure moves with the ids that refer to it.
+        if i == 0 { assert dd_bits(dd, 29, 6) == 0 }
+        if i == 7 { assert dd_bits(dd, 29, 6) == 5 }
+    }
+    assert ids == [0u8, 3, 2, 4, 1, 3, 0, 5, 8, 7, 9, 6, 8]
+}
+
+test "late packets follow their frame, and losses stay visible" {
+    let r = Rig.new(.Layers, .Vp8, 1, 1, 3)
+    r.s.aim(0, 1)
+    let wire: Vec<RigWire> = []
+    for k in 0..8u64 { r.senders[0].vp8(k == 0, 3, k * 33_333, mut wire) }
+    // Frames are T0 T2 T1 T2 T0 T2 T1 T2 of 3 packets. Late: the end of frame 1 (dropped), the
+    // middle of frame 2 (kept), all of frame 4 (kept) and the start of frame 5 (dropped).
+    let late = [5u64, 7, 12, 13, 14, 15]
+    for i in 0..wire.len() { if late.find_index({ x => x == i }) is .None { r.arrive(wire[i]) } }
+    let holes = 0u64
+    for out in 1001..r.s.top_out + 1 { if r.sent.find_index({ x => x.out == out }) is .None { holes += 1 } }
+    // Frame 5's start could have been anything when it went missing next to a missing frame.
+    assert holes == 5
+    for i in late { r.arrive(wire[i]) }
+    let got = r.sent.map({ x => (x.out, x.seq - 65_500) })
+    got.sort_by { a, b => a.0.cmp(b.0) }
+    assert got.map({ g => g.1 }) == [0u64, 1, 2, 6, 7, 8, 12, 13, 14, 18, 19, 20]
+    assert got[0].0 == 1001 && got[8].0 == 1009 && got[9].0 == 1011
+    // The packet that never was for this consumer is not resent either.
+    let hole = r.s.unmap(1010)
+    assert hole is .Some(h) && h.1 == 65_515 && !h.0.takes(r.logs[0][15].info)
+}
+
+test "packets lost around a change of layers are judged by the layers of their time" {
+    let r = Rig.new(.Layers, .Vp8, 1, 1, 3)
+    r.s.aim(0, 0)
+    let wire: Vec<RigWire> = []
+    for k in 0..8u64 { r.senders[0].vp8(k == 0, 2, k * 33_333, mut wire) }
+    for i in 0..5u64 { r.arrive(wire[i]) }
+    r.s.aim(0, 2)
+    // Missing: the end of frame 2 (layer 1, dropped), frame 3 (layer 2) and frame 4 (layer 0).
+    // Frame 5 lets the consumer climb to layer 2.
+    for i in 10..16u64 { r.arrive(wire[i]) }
+    assert r.s.layers() is .Some(a) && a.1 == 2
+    let n = r.sent.len()
+    for i in 5..10u64 { r.arrive(wire[i]) }
+    assert r.sent.len() == n + 2 && r.sent[n].seq == wire[8].seq && r.sent[n + 1].seq == wire[9].seq
+    assert r.sent[n + 1].out + 1 == r.sent[2].out
+}
+
+test "dtx can be the reason to leave packets out" {
+    let r = Rig.new(.All, .Opus, 1, 1, 1)
+    r.s.skip_dtx()
+    for i in 0..40u64 {
+        let quiet = i % 4 == 3
+        r.arrive(RigWire {
+            seq: 65_500 + i, ts: (960 * i).to_u32(), payload: if quiet { [0xf8] } else { [0xf8, 1, 2, 3] }, at: i * 100_000, ..rig_wire()
+        })
+    }
+    assert r.sent.len() == 30
+    for i in 0..30u64 { assert r.sent[i].out == 1001 + i && r.sent[i].ts == (960 * (r.sent[i].seq - 65_500)).to_u32() }
+    // A second of it can be unmapped.
+    for i in 22..30u64 { assert r.s.unmap(1001 + i) is .Some(x) && x.1 == r.sent[i].seq }
+}
+
+test "deciding does not allocate" {
+    let r = Rig.new(.Streams, .Av1, 2, 2, 3)
+    let wire: Vec<RigWire> = []
+    for k in 0..400u64 {
+        for i in 0..2u64 { r.senders[i].av1(k % 40 == 20 * i, 1, k * 33_333, mut wire) }
+    }
+    let stored = std.bytes.Bytes.with_capacity(256)
+    let warm: u64 = 0
+    let sent: u64 = 0
+    for i in 0..wire.len() {
+        if i == 100 { warm = std.perf.heap_allocs() }
+        let d = r.feeds[wire[i].stream].take(wire[i].seq, wire[i].ts, wire[i].marker, wire[i].payload, wire[i].dd, wire[i].at, mut stored)
+        if i % 80 == 0 { r.s.aim((i / 80 % 2).to_u8(), (i / 160 % 3).to_u8()) }
+        if r.s.offer(r.feeds, wire[i].stream, wire[i].seq, wire[i].ts, d, wire[i].at).send { sent += 1 }
+    }
+    assert std.perf.heap_allocs() == warm && sent > 100
+}
+
+test "preferences are clamped and bound the target" {
+    let s = Selector.new(.Streams, .Vp8, 4, 4, 5, 90_000, 0)
+    assert s.preferred().0 == 3 && s.preferred().1 == 4
+    s.prefer(66, 66)
+    assert s.preferred().0 == 3 && s.preferred().1 == 4
+    s.prefer(1, 0)
+    assert s.target() is .Some(a) && a.0 == 1 && a.1 == 0
+    s.aim(3, 3)
+    assert s.target() is .Some(b) && b.0 == 1 && b.1 == 0
+    s.starve()
+    s.prefer(2, 2)
+    assert s.target() is .None
+    s.aim(255, 255)
+    assert s.target() is .Some(c) && c.0 == 2 && c.1 == 2
+}
+
+test "steps list what each layer costs, without large pictures at a quarter of their rate" {
+    let r = Rig.new(.Layers, .Vp9, 1, 3, 3)
+    let wire: Vec<RigWire> = []
+    for k in 0..60u64 { r.senders[0].vp9(k == 0, 3, false, k * 33_333, mut wire) }
+    for i in 0..wire.len() { wire[i].payload.resize_u8(500 * (wire[i].spatial.to_u64() + 1), 7) }
+    r.arrive_all(mut wire)
+    r.s.prefer(1, 2)
+    let steps: Vec<Step> = []
+    r.s.steps(r.feeds, 60 * 33_333, mut steps)
+    assert steps.map({ x => (x.spatial * 10 + x.temporal) }) == [0u8, 1, 2, 11, 12]
+    // Layer 0 is 30 pictures a second of one or two 500-byte packets.
+    assert steps[2].bitrate > 30 * 500 * 8 && steps[2].bitrate < 2 * 31 * 500 * 8
+    assert steps[1].bitrate * 10 > steps[2].bitrate * 4 && steps[1].bitrate * 10 < steps[2].bitrate * 6
+    assert steps[4].bitrate > 2 * steps[2].bitrate
+    // An application that wants few pictures gets them.
+    steps.clear()
+    r.s.prefer(1, 0)
+    r.s.steps(r.feeds, 60 * 33_333, mut steps)
+    assert steps.map({ x => (x.spatial * 10 + x.temporal) }) == [0u8, 10]
+    r.s.prefer(1, 2)
+    // Two seconds of silence later there is nothing to offer.
+    steps.clear()
+    r.s.steps(r.feeds, 120 * 33_333, mut steps)
+    assert steps.is_empty()
+}
+
+/// Which seed-dependent stream a model run sends.
+priv fn Rig.picture(mut r: Rig, kind: u64, key: u64, packets: u64, at: u64, mut wire: Vec<RigWire>) {
+    match kind {
+        0 => { for i in 0..r.senders.len() { r.senders[i].vp8(key == i, packets, at, mut wire) } }
+        1 => r.senders[0].vp9(key == 0, 3, false, at, mut wire)
+        2 => r.senders[0].vp9(key == 0, 3, true, at, mut wire)
+        3 => r.senders[0].av1(key == 0, 3, at, mut wire)
+        _ => { for i in 0..r.senders.len() { r.senders[i].av1(key == i, 1, at, mut wire) } }
+    }
+}
+
+/// Runs one consumer through random loss, reordering, layer changes, switches and pauses, and
+/// compares its arithmetic with a plain list of everything it sent. Returns how much that was.
+priv fn rig_model(seed: u64) -> u64 {
+    let rng = std.rand.seeded(seed)
+    let kind = seed % 5
+    let choice = if kind == 0 || kind == 4 { Choice.Streams } else { Choice.Layers }
+    let format = if kind == 0 { MediaFormat.Vp8 } else if kind < 3 { MediaFormat.Vp9 } else { MediaFormat.Av1 }
+    let r = Rig.new(choice, format, if choice == .Streams { 3 } else { 1 }, 3, 3)
+    let other = Selector.new(choice, format, r.feeds.len(), 3, 3, 90_000, 7)
+    let trouble = if seed % 3 == 0 { 0u64 } else { 25 }
+    let wire: Vec<RigWire> = []
+    for k in 0..240u64 {
+        let key = if rng.below(12) == 0 || k == 0 { rng.below(r.senders.len()) } else { RIG_NO_KEY }
+        let from_ = wire.len()
+        r.picture(kind, key, 1 + rng.below(4), k * 33_333 + rng.below(5_000), mut wire)
+        // Some are lost for good, some come up to 100 ms late.
+        for i in from_..wire.len() {
+            if rng.below(1000) < trouble { wire[i].at = std.u64.MAX }
+            else if rng.below(1000) < 2 * trouble { wire[i].at += rng.below(100_000) }
+        }
+    }
+    // Every packet stays unique in time, so arrival order is well defined.
+    for i in 0..wire.len() { if wire[i].at != std.u64.MAX { wire[i].at = wire[i].at * 1000 + i % 1000 } }
+    wire.sort_by { a, b => a.at.cmp(b.at) }
+    for i in 0..wire.len() { if wire[i].at != std.u64.MAX { wire[i].at = wire[i].at / 1000 } }
+
+    // What the consumer did with each frame, by stream and frame: 1 forwarded, 2 dropped, 3 cut by a
+    // change of stream or a pause.
+    let fates: Map<u64, u8> = Map.new()
+    let by_out: Map<u64, u64> = Map.new()
+    let lost: u64 = 0
+    let settled = true
+    for w in wire {
+        if w.at == std.u64.MAX {
+            lost += 1
+            continue
+        }
+        let before = r.s.current
+        let n = r.sent.len()
+        r.arrive(w)
+        // Someone else's numbers go into the same stored bytes.
+        let i = w.seq - r.senders[w.stream].first
+        let q = other.offer(r.feeds, w.stream, w.seq, w.ts, r.logs[w.stream][i].info, w.at)
+        if q.send { let _ = rig_render(mut r.logs[w.stream][i], q.stretch, q.out) }
+
+        for j in n..r.sent.len() {
+            // One number, one packet.
+            assert !by_out.contains(r.sent[j].out)
+            by_out.insert(r.sent[j].out, j)
+            assert r.s.map(r.sent[j].stream, r.sent[j].seq) is .Some(x) && x == r.sent[j].out
+        }
+        settled = r.s.current == before && r.sent.len() - n < 2
+        let frame = (w.stream << 32) | w.frame
+        let fate = if r.sent.len() > n { 1u8 } else { 2 }
+        if !settled || before == NO_LAYER || w.stream != before.to_u64() {
+            fates.insert(frame, 3)
+        } else {
+            // A frame is forwarded whole or not at all, however late its parts are.
+            let known = fates.get(frame) ?? 0
+            if known == 0 { fates.insert(frame, fate) } else if known != 3 { assert known == fate }
+        }
+        // A missing packet of a forwarded frame has a number waiting for it.
+        if fate == 1 && settled && r.sent[r.sent.len() - 1].out == r.s.top_out {
+            let back: u64 = 1
+            while back < 4 && back <= i && !r.logs[w.stream][i - back].there { back += 1 }
+            let whole = back < 4 && back <= i && r.frame_at(w.stream, i - back) == w.frame
+            for q in 1..back { assert !whole || r.s.map(w.stream, w.seq - q) is .Some(_) }
+        }
+        // Ask for anything sent in the last second: same place, same bytes.
+        for _ in 0..2 {
+            if r.sent.is_empty() { break }
+            let j = r.sent.len() - 1 - rng.below(std.num.min(r.sent.len(), 200))
+            if r.sent[j].at + 1_000_000 < w.at { continue }
+            let hit = r.s.unmap(r.sent[j].out)
+            assert hit is .Some(_)
+            if hit is .Some(h) {
+                assert h.0.stream() == r.sent[j].stream && h.1 == r.sent[j].seq
+                let k = h.1 - r.senders[h.0.stream()].first
+                assert h.0.takes(r.logs[h.0.stream()][k].info)
+                let twice = rig_render(mut r.logs[h.0.stream()][k], h.0, r.sent[j].out)
+                assert twice.bytes == r.sent[j].bytes
+            }
+        }
+        if rng.below(60) == 0 { r.s.aim(rng.below(3).to_u8(), rng.below(3).to_u8()) }
+        if rng.below(90) == 0 { other.aim(rng.below(3).to_u8(), rng.below(3).to_u8()) }
+        if w.marker && rng.below(250) == 0 { r.s.pause() }
+    }
+    // Every number up to the newest is a packet that was sent or one that went missing on the way in.
+    let holes: u64 = 0
+    for out in 1001..r.s.top_out + 1 {
+        if by_out.contains(out) { continue }
+        holes += 1
+        if r.s.unmap(out) is .Some(h) {
+            let k = h.1 - r.senders[h.0.stream()].first
+            assert k >= r.logs[h.0.stream()].len() || !r.logs[h.0.stream()][k].there || !h.0.takes(r.logs[h.0.stream()][k].info)
+        }
+    }
+    if trouble == 0 { assert holes == 0 && lost == 0 }
+    // Without loss it is one clean stream, whose time advances as the packets arrive.
+    if trouble == 0 {
+        for i in 1..r.sent.len() {
+            let passed = (r.sent[i].at - r.sent[i - 1].at) * 9 / 100
+            assert r.sent[i].ts.wrapping_sub(r.sent[i - 1].ts).to_u64() <= passed + 4000
+        }
+        if kind == 0 { rig_check_vp8(r.sent) }
+    }
+    // With it, time still never goes back from one number to the next.
+    let clock: Vec<(u64, u32)> = r.sent.map({ x => (x.out, x.ts) })
+    clock.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 1..clock.len() { assert clock[i].1.wrapping_sub(clock[i - 1].1) < 900_000 }
+    clock.len()
+}
+
+test "numbering survives loss, reordering and switches against a full record" {
+    let sent: u64 = 0
+    for seed in 1..61u64 { sent += rig_model(seed) }
+    assert sent > 12_000
+}
+
+test "each climb that does not last makes the next one wait longer" {
+    let c = Climb {}
+    let now: u64 = 5_000_000
+    assert c.may(now)
+    for wait in [2u64, 4, 8, 16, 16] {
+        c.fell(now)
+        // Falling further is part of the same fall.
+        c.fell(now)
+        assert !c.may(now + wait * 1_000_000 - 1) && c.may(now + wait * 1_000_000)
+        now += wait * 1_000_000
+        c.rose(now)
+        now += 1_000_000
+    }
+    now += 30_000_000
+    c.fell(now)
+    assert c.may(now + 2_000_000)
+}
+
+test "pictures sent out of order do not move the clock that sender reports use" {
+    let s = Selector.new(.All, .Other, 1, 1, 1, 90_000, 0)
+    let key = PacketInfo { flags: PKT_KEY | PKT_FIRST | PKT_LAST, ..PacketInfo.none() }
+    // An encoder with B-frames: the second picture in time comes last.
+    let sent: [(u32, u64); 4] = [(0, 0), (9000, 40_000), (3000, 80_000), (6000, 120_000)]
+    for i in 0..4u64 { assert s.offer([Feed.new(.Other, 1, 1)], 0, i, sent[i].0, key, sent[i].1).send }
+    assert s.last_ts == 9000 && s.last_us == 40_000
+}
+
+test "a layer that comes back is used from its first key frame on" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    let at = r.vp8_pictures(6, 1, 0)
+    assert r.s.layers() is .Some(a) && a.0 == 1
+    r.s.notice(1)
+    let wire: Vec<RigWire> = []
+    r.senders[0].vp8(true, 1, at, mut wire)
+    r.arrive_all(mut wire)
+    assert r.s.layers() is .Some(b) && b.0 == 0
+    // Whoever watches the layers has not noticed yet.
+    r.senders[1].vp8(true, 1, at + 33_333, mut wire)
+    r.arrive_all(mut wire)
+    assert r.s.layers() is .Some(c) && c.0 == 1
+}
+
+test "on the way down the key frame of the layer above is left out, and nobody is told of the gap" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    let at = r.vp8_pictures(6, 1, 0)
+    assert r.s.layers() is .Some(a) && a.0 == 1
+    let _ = r.s.has_news()
+    r.s.aim(0, 2)
+    let sent = r.s.top_out
+    let wire: Vec<RigWire> = []
+    r.senders[1].vp8(true, 5, at, mut wire)
+    r.arrive_all(mut wire)
+    assert r.s.top_out == sent
+    assert !r.s.has_news()
+    assert r.s.key_from() is .Some(s) && s == 0
+    r.senders[0].vp8(true, 1, at, mut wire)
+    r.arrive_all(mut wire)
+    assert r.s.top_out == sent + 1 && r.s.has_news()
+    assert r.s.layers() is .Some(b) && b.0 == 0
+}
+
+test "a gap on the way down is told of when nothing comes after it" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    let at = r.vp8_pictures(6, 1, 0)
+    let _ = r.s.has_news()
+    r.s.aim(0, 2)
+    let wire: Vec<RigWire> = []
+    r.senders[1].vp8(true, 5, at, mut wire)
+    r.arrive_all(mut wire)
+    r.s.notice(0)
+    assert r.s.has_news() && r.s.layers() is .None
+}
+
+test "a gap on the way down is told of when there is no bandwidth for anything" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    let at = r.vp8_pictures(6, 1, 0)
+    let _ = r.s.has_news()
+    r.s.aim(0, 2)
+    let wire: Vec<RigWire> = []
+    r.senders[1].vp8(true, 5, at, mut wire)
+    r.arrive_all(mut wire)
+    // There is no bandwidth even for the lower one.
+    r.s.starve()
+    assert r.s.layers() is .None
+    assert r.s.has_news()
+}
+
+test "the layer it was on comes back with a key frame before a lower one had any" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    let at = r.vp8_pictures(6, 1, 0)
+    assert r.s.layers() is .Some(a) && a.0 == 1
+    // Silent for long enough to be given up.
+    r.s.notice(1)
+    let sent = r.s.top_out
+    let wire: Vec<RigWire> = []
+    r.senders[1].vp8(true, 3, at + 2_000_000, mut wire)
+    r.arrive_all(mut wire)
+    assert r.s.top_out == sent + 3
+}
+
+test "on the way down no key frame is left out if the lower one has just passed" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    let at = r.vp8_pictures(6, 1, 0)
+    let wire: Vec<RigWire> = []
+    r.senders[0].vp8(true, 2, at, mut wire)
+    r.arrive_all(mut wire)
+    r.s.aim(0, 2)
+    r.senders[1].vp8(true, 5, at, mut wire)
+    r.arrive_all(mut wire)
+    let sent = r.s.top_out
+    let _ = r.vp8_pictures(15, 99, at + 33_333)
+    assert r.s.top_out > sent
+}
+
+test "going up again in the middle of going down asks for the right key frame" {
+    for order in [0u64, 1] {
+        let r = Rig.new(.Streams, .Vp8, 3, 3, 3)
+        let at = r.vp8_pictures(6, 2, 0)
+        r.s.aim(0, 2)
+        let wire: Vec<RigWire> = []
+        r.senders[2].vp8(true, 5, at, mut wire)
+        r.arrive_all(mut wire)
+        r.s.aim(2, 2)
+        assert r.s.key_from() is .Some(s) && s == 2
+        r.senders[order].vp8(true, 1, at, mut wire)
+        r.arrive_all(mut wire)
+        assert r.s.layers() is .Some(b) && b.0.to_u64() == order
+        assert r.s.key_from() is .Some(q) && q == 2
+        r.senders[2].vp8(true, 1, at + 33_333, mut wire)
+        r.arrive_all(mut wire)
+        assert r.s.layers() is .Some(c) && c.0 == 2 && r.s.key_from() is .None && r.s.has_news()
+    }
+}
+
+test "pausing and new preferences in the middle of going down work" {
+    let r = Rig.new(.Streams, .Vp8, 2, 2, 3)
+    let at = r.vp8_pictures(6, 1, 0)
+    let _ = r.s.has_news()
+    r.s.aim(0, 2)
+    let wire: Vec<RigWire> = []
+    r.senders[1].vp8(true, 5, at, mut wire)
+    r.arrive_all(mut wire)
+    r.s.pause()
+    assert r.s.has_news() && r.s.key_from() is .Some(s) && s == 0
+    r.s.prefer(1, 2)
+    r.s.aim(255, 255)
+    r.senders[1].vp8(true, 1, at + 33_333, mut wire)
+    r.arrive_all(mut wire)
+    assert r.s.layers() is .Some(c) && c.0 == 1
+}
+
+test "a key frame does not make a layer look expensive, but many do" {
+    for all in [false, true] {
+        let r = Rig.new(.Streams, .Vp8, 1, 1, 3)
+        let wire: Vec<RigWire> = []
+        for i in 0..90u64 { r.senders[0].vp8(all || i == 0 || i == 70, if i == 70 { 40 } else { 2 }, i * 33_333, mut wire) }
+        r.arrive_all(mut wire)
+        let now: u64 = 89 * 33_333
+        let cost = r.feeds[0].cost(0, 2, now)
+        // Packets of 8 bytes, 60 a second.
+        assert cost > 3_000 && cost < (if all { 8_000 } else { 4_000 })
+        assert r.feeds[0].rate(0, 2, now) > 5_500
+    }
+}
+
+/// Sends pictures of three streams for `ms`, of stream `i` every `every[i]` ticks of a thirtieth of a
+/// second, and judges them once a second. Returns the time after that.
+priv fn Rig.uneven(mut r: Rig, at: u64, ms: u64, every: [u64; 3]) -> u64 {
+    let wire: Vec<RigWire> = []
+    let ticks = ms * 30 / 1000
+    for k in 0..ticks {
+        for i in 0..3u64 { if every[i] != 0 && k % every[i] == 0 { r.senders[i].vp8(false, 2, at + k * 33_333, mut wire) } }
+        r.arrive_all(mut wire)
+        if k % 30 == 29 { let _ = feeds_judge(mut r.feeds, at + k * 33_333) }
+    }
+    at + ticks * 33_333
+}
+
+test "a stream with far fewer pictures than a smaller one counts as silent for a while" {
+    let r = Rig.new(.Streams, .Vp8, 3, 3, 3)
+    let at = r.vp8_pictures(6, 2, 10_000_000)
+    at = r.uneven(at, 2000, [1, 1, 1])
+    assert feeds_thin(r.feeds) == 0
+    at = r.uneven(at, 2000, [1, 1, 10])
+    assert feeds_thin(r.feeds) == 4 && feeds_alive(r.feeds, at, SILENT_US) == 3
+    let steps: Vec<Step> = []
+    r.s.steps(r.feeds, at, mut steps)
+    for x in steps { assert x.spatial < 2 }
+    // Its key frames change nothing.
+    r.s.notice(3)
+    assert r.s.key_from() is .Some(1)
+    let wire: Vec<RigWire> = []
+    r.senders[1].vp8(true, 1, at, mut wire)
+    r.senders[2].vp8(true, 1, at, mut wire)
+    r.arrive_all(mut wire)
+    assert r.s.layers() is .Some(a) && a.0 == 1 && r.s.key_from() is .None
+    at = r.uneven(at, 4000, [1, 1, 1])
+    assert feeds_thin(r.feeds) == 0
+    // Each time it does not last makes the next wait longer.
+    at = r.uneven(at, 2000, [1, 1, 10])
+    at = r.uneven(at, 2000, [1, 1, 1])
+    assert feeds_thin(r.feeds) == 4
+    at = r.uneven(at, 3000, [1, 1, 1])
+    assert feeds_thin(r.feeds) == 0
+}
+
+test "streams that are slow on purpose, new or all alike are left alone" {
+    // Half the pictures, few of anything, one that has stopped, and only one that moves.
+    for every in [[1u64, 1, 2], [6, 6, 30], [1, 1, 0], [0, 0, 6]] {
+        let r = Rig.new(.Streams, .Vp8, 3, 3, 3)
+        let at = r.uneven(10_000_000, 2000, [1, 1, 1])
+        for _ in 0..4 {
+            at = r.uneven(at, 1000, every)
+            assert feeds_thin(r.feeds) == 0 || every[2] == 0
+        }
+    }
+    let r = Rig.new(.Streams, .Vp8, 3, 3, 3)
+    let at = r.uneven(10_000_000, 1800, [1, 1, 0])
+    at = r.uneven(at, 400, [1, 1, 1])
+    assert !feeds_judge(mut r.feeds, at) && feeds_alive(r.feeds, at, SILENT_US) == 7
+}
