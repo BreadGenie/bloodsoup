@@ -137,3 +137,22 @@ test "an application gets a key frame request without anything before it" {
     let .Rtcp { data, .. } = e.events[0] else { assert false; return }
     assert data.len() == 12 && data[1] == RTCP_PSFB
 }
+
+/// The first packet type and the length of what asks producer 0's browser for a key frame.
+priv fn asked_with(bare: bool) -> (u8, u64) fails { std.crypto.AeadError } {
+    let e = test_room(1, false)?
+    let tx = Tx.new()
+    e.transports[0].srtp = false
+    e.producers[0].params.codecs[0].pli = true
+    e.producers[0].params.bare_rtcp = bare
+    let params = e.producers[0].params.clone()
+    e.measure(0, params, 1000)
+    e.want_key_frame(0, 0, 1000)
+    e.tick(1000, mut tx)
+    (tx.buf[1], tx.at)
+}
+
+test "a report comes before a request only for browsers that need one" {
+    assert asked_with(true)? == (RTCP_PSFB, 12)
+    assert asked_with(false)? == (RTCP_RR, 20)
+}

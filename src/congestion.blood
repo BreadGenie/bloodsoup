@@ -97,6 +97,7 @@ pub fn Transport.limit_out(mut t: Transport) {
 
 /// Prepares to report on what a producer's browser sends, in the way it asked for.
 pub fn Engine.measure(mut e: Engine, t: u64, p: Params, now: u64) {
+    if !p.bare_rtcp { e.transports[t].whole_rtcp = true }
     let numbered = p.codecs[0].twcc && p.exts.contains(EXT_TWCC.to_u8() + 1)
     if numbered && e.transports[t].arrivals.is_empty() { e.transports[t].arrivals.push(Arrivals.new()) }
     if !numbered && p.codecs[0].remb && p.exts.contains(EXT_ABS_SEND_TIME.to_u8() + 1) { e.transports[t].timed = true }

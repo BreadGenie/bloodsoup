@@ -50,6 +50,8 @@ pub struct Encoding {
 pub struct Params {
     pub mid: str
     pub cname: str
+    /// Whether the peer takes RTCP packets that do not begin with a report (RFC 5506).
+    pub bare_rtcp: bool
     pub codecs: Vec<Codec>
     pub encodings: Vec<Encoding>
     /// Extension URI plus one, by id.
@@ -103,7 +105,8 @@ fn usual_mime(mime: [u8]) -> str {
 
 pub fn read_params(b: [u8], t: Table) -> Params {
     let p = Params {
-        mid: t.text(b, PARAMS_MID), cname: t.child(b, PARAMS_RTCP).text(b, 0), codecs: [], encodings: [],
+        mid: t.text(b, PARAMS_MID), cname: t.child(b, PARAMS_RTCP).text(b, 0),
+        bare_rtcp: t.child(b, PARAMS_RTCP).byte(b, 1, 1) != 0, codecs: [], encodings: [],
         exts: Vec.filled(256, 0u8),
     }
     for i in 0..t.count(b, PARAMS_CODECS) {

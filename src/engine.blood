@@ -852,13 +852,14 @@ pub fn Engine.inject_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: T
 
 /// Seals and queues the compound packet in `e.rtcp`.
 fn Engine.send_rtcp(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+    // The empty report is there for peers that want every packet to begin with one (RFC 3550 section
+    // 6.1). Few do, and applications look for a request in the first place.
+    let whole = e.rtcp.view_of()
+    let bare = whole.len > EMPTY_RR && whole[0] & 31 == 0 && whole[1] == RTCP_RR && !e.transports[t].whole_rtcp
+    let packet = whole[if bare { EMPTY_RR } else { 0 }..]
     if e.transports[t].kind == TRANSPORT_DIRECT {
-        // The empty report is there for peers that want every packet to begin with one (RFC 3550
-        // section 6.1). Applications look for a request in the first place.
-        let packet = e.rtcp.view_of()
-        let start: u64 = if packet.len > EMPTY_RR && packet[0] & 31 == 0 && packet[1] == RTCP_RR { EMPTY_RR } else { 0 }
-        e.transports[t].sent.add(packet.len - start, now)
-        e.events.push(.Rtcp { transport: t.to_u32(), data: packet[start..].to_vec() })
+        e.transports[t].sent.add(packet.len, now)
+        e.events.push(.Rtcp { transport: t.to_u32(), data: packet.to_vec() })
         return
     }
     if e.transports[t].stream == NONE && !e.transports[t].remote_rtcp.is_set() { return }
@@ -866,11 +867,11 @@ fn Engine.send_rtcp(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
     if e.transports[t].srtp {
         let index = e.transports[t].rtcp_out + 1
         let ok = false
-        if e.transports[t].tx_key is .Some(k) { ok = k.view().seal_rtcp(index, e.rtcp, mut e.sealed) }
+        if e.transports[t].tx_key is .Some(k) { ok = k.view().seal_rtcp(index, packet, mut e.sealed) }
         if !ok { return }
         e.transports[t].rtcp_out = index
     } else {
-        e.sealed.push_bytes(e.rtcp)
+        e.sealed.push_bytes(packet)
     }
     let d = Dest { fd: e.transports[t].rtcp_fd, to: e.transports[t].remote_rtcp, stream: e.transports[t].stream, owner: t.to_u32() + 1 }
     let n = e.sealed.len()

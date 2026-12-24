@@ -459,6 +459,8 @@ pub struct Transport {
     arrivals: Vec<Arrivals>
     pub inflow: Vec<Inflow>
     timed: bool
+    /// Whether a producer here wants every RTCP packet to begin with a report.
+    whole_rtcp: bool
     heard: u32
     /// Consumers owed packets of the current batch.
     pending: Vec<u32>
@@ -477,7 +479,7 @@ pub fn Transport.new(kind: u8, move id: str, router: u32, limits: Limits) -> Tra
         outs: [], spent: [], mids: [], rids: [], exts: [], received: Meter.new(), sent: Meter.new(), rtp_received: Meter.new(),
         rtp_sent: Meter.new(), rtx_received: Meter.new(), rtx_sent: Meter.new(), probe_sent: Meter.new(), rejected: 0, limits,
         sctp_params: .None, sctp: [], sctp_state: 0, sctp_ready: false, sctp_streams: (0, 0), half_closed: [], stirred: false, data_in: [], data_out: [], traces: 0, bwe: [], traced: 0, numbered: 0, padded: 0,
-        share_at: std.u64.MAX, pacer: Pacer.new(), rtt_us: 0, peer_clock: (0, 0, 0), arrivals: [], inflow: [], timed: false, heard: 0, pending: [], due: std.u64.MAX, next_rtcp: 0, link_due: std.u64.MAX,
+        share_at: std.u64.MAX, pacer: Pacer.new(), rtt_us: 0, peer_clock: (0, 0, 0), arrivals: [], inflow: [], timed: false, whole_rtcp: false, heard: 0, pending: [], due: std.u64.MAX, next_rtcp: 0, link_due: std.u64.MAX,
     }
 }
 

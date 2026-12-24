@@ -60,7 +60,7 @@ fn test_room_of(suite: Suite, n: u64, rtx: bool) -> Engine fails { std.crypto.Ae
     exts[4] = 6
     let p = Producer {
         live: true, id: "p", transport: 0, router: 0, kind: KIND_VIDEO, shape: TYPE_SIMPLE, paused: false,
-        params: Params { mid: "", cname: "", codecs: [a_codec(rtx)], encodings: [an_encoding()], exts }, request: [], streams: [], feeds: [], fresh: [], consumers: [],
+        params: Params { mid: "", cname: "", bare_rtcp: true, codecs: [a_codec(rtx)], encodings: [an_encoding()], exts }, request: [], streams: [], feeds: [], fresh: [], consumers: [],
         observers: [], pts: Vec.filled(128, 255u8), rtx_pts: Vec.filled(128, 255u8), key_frame_gap: 500_000, tagged: false, traces: 0, orientation: 0,
     }
     p.pts[96] = 101
