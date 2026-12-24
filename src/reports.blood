@@ -45,6 +45,7 @@ pub fn Engine.report(mut e: Engine, t: u64, now: u64, mut tx: Tx) needs { Crypt 
     if blocks > 0 {
         close_rr(mut e.rtcp, blocks)
         put_clock(mut e.rtcp, 1, ntp_of(now + e.epoch))
+        e.answer_clock(t, now)
         e.send_rtcp(t, now, mut tx)
         e.rtcp.clear()
     }
@@ -81,9 +82,16 @@ pub fn Engine.report(mut e: Engine, t: u64, now: u64, mut tx: Tx) needs { Crypt 
         }
     }
     if e.rtcp.is_empty() { return }
-    let peer = e.transports[t].peer_clock
-    if peer.2 != 0 { put_answer(mut e.rtcp, 1, peer.0, peer.1, ((now - peer.2) * 65536 / 1_000_000).to_u32()) }
+    e.answer_clock(t, now)
     e.send_rtcp(t, now, mut tx)
+}
+
+/// Adds the answer to a peer that told its clock, once: it tells it again when it wants another.
+fn Engine.answer_clock(mut e: Engine, t: u64, now: u64) {
+    let peer = e.transports[t].peer_clock
+    if peer.2 == 0 { return }
+    put_answer(mut e.rtcp, 1, peer.0, peer.1, ((now - peer.2) * 65536 / 1_000_000).to_u32())
+    e.transports[t].peer_clock = (0, 0, 0)
 }
 
 /// Has consumers leave simulcast streams that have become thin, and lets them back to those that

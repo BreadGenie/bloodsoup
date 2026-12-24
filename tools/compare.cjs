@@ -353,6 +353,7 @@ function describeRtp(x, k, b) {
   if (!k.firsts.has(ssrc)) k.firsts.set(ssrc, seq);
   let at = 12 + 4 * (b[0] & 15);
   const exts = [];
+  let numbers = '';
   if (b[0] & 16) {
     const two = b.readUInt16BE(at) !== 0xbede, end = at + 4 + 4 * b.readUInt16BE(at + 2);
     for (at += 4; at < end;) {
@@ -365,8 +366,14 @@ function describeRtp(x, k, b) {
       if (id === 1) { if (!x.pipes.has(ssrc)) exts.push(`mid=${v}`); }
       // The absolute capture time, which theirs pads.
       else if (id === 9) exts.push(`9=${v.subarray(0, 8).toString('hex')}`);
-      // Of the dependency descriptor only the frame, for ours also adapts the rest to the layers.
-      else if (id === 8 || id === 7) exts.push(`${id}=${v.subarray(0, 3).toString('hex')}`);
+      // Of the dependency descriptor only the template and the frame, for ours also adapts the rest to the
+      // layers. Where the numbers of both begin is up to the worker; a structure says it for templates.
+      else if ((id === 8 || id === 7) && n >= 3) {
+        const key = `${ssrc} templates`;
+        if (n >= 5 && v[3] & 0x80) k.last.set(key, (v[3] & 7) << 3 | v[4] >> 5);
+        exts.push(`dd=${v[0] >> 6}/${(v[0] - (k.last.get(key) ?? 0)) & 63}`);
+        numbers += ` frame${step('frame', v.readUInt16BE(1), 16)}`;
+      }
       else if (id === 4) { if (x.stamps) exts.push('time'); }
       else if (id === 5 && n === 2) { if (x.stamps) exts.push(`twcc${step('twcc', v.readUInt16BE(0), 16)}`); }
       else exts.push(`${id}=${v.toString('hex')}`);
@@ -384,8 +391,12 @@ function describeRtp(x, k, b) {
     const x8 = body[1], tl0 = x8 & 0x40 ? body[4] : undefined;
     more = ` pid${step('pid', body.readUInt16BE(2) & 0x7fff, 15)}${tl0 === undefined ? '' : ` tl0${step('tl0', tl0, 8)}`}`;
     body = Buffer.concat([body.subarray(0, 2), body.subarray(tl0 === undefined ? 4 : 5)]);
+  } else if (/vp9/i.test(x.formats.get(ssrc)) && body.length > 5 && (body[0] & 0xb0) === 0xa0 && body[1] & 0x80) {
+    // The same, for layers that do not have flexible references.
+    more = ` pid${step('pid', body.readUInt16BE(1) & 0x7fff, 15)} tl0${step('tl0', body[4], 8)}`;
+    body = Buffer.concat([body.subarray(0, 1), body.subarray(3, 4), body.subarray(5)]);
   }
-  return `${ssrc} seq${step('seq', seq, 16)} t${step('ts', ts, 32)} pt=${b[1] & 127}${b[1] & 128 ? ' M' : ''}${b[0] & 32 ? ' padded' : ''} [${exts.sort().join(' ')}]${more} ${body.length}B ${body.subarray(0, 8).toString('hex')} ${crypto.createHash('sha1').update(body).digest('hex').slice(0, 6)}`;
+  return `${ssrc} seq${step('seq', seq, 16)} t${step('ts', ts, 32)} pt=${b[1] & 127}${b[1] & 128 ? ' M' : ''}${b[0] & 32 ? ' padded' : ''} [${exts.sort().join(' ')}]${numbers}${more} ${body.length}B ${body.subarray(0, 8).toString('hex')} ${crypto.createHash('sha1').update(body).digest('hex').slice(0, 6)}`;
 }
 
 /** What kinds of RTCP came, about how often, and the last of each. */

@@ -1278,7 +1278,8 @@ for (const [codec, by] of [['vp8', 'ssrc'], ['h264', 'rid'], ['av1', 'mid'], ['v
   const { router, s, sink } = await layered(x, codec, 'simulcast', by === 'mid' ? 'ssrc' : by);
   if (!s.producer) return;
   const c = await sink.consume({ producerId: s.producer.id, rtpCapabilities: plainCaps(router), preferredLayers: { spatialLayer: 0, temporalLayer: 2 } });
-  await s.play(3);
+  // 3.34 throws AV1 away until a structure has told its layers, and then counts it as lost.
+  await s.play(3, { key: codec === 'av1' });
   await s.play(20, { key: true });
   x.look(c);
   await c.dump();
@@ -1355,7 +1356,7 @@ S['simulcast layers come and go'] = async x => {
 for (const codec of ['vp9', 'av1']) S[`svc ${codec}`] = async x => {
   const { router, s, sink } = await layered(x, codec, 'svc');
   const c = await sink.consume({ producerId: s.producer.id, rtpCapabilities: plainCaps(router), preferredLayers: { spatialLayer: 0, temporalLayer: 2 } });
-  await s.play(3);
+  await s.play(3, { key: codec === 'av1' });
   // On a transport without bandwidth estimation theirs sends no SVC until it is told what is preferred.
   await c.setPreferredLayers({ spatialLayer: 1, temporalLayer: 1 });
   await s.play(1);
@@ -1421,7 +1422,7 @@ S['one stream with temporal layers'] = async x => {
     s.f.spatial = 1;
     const c = await sink.consume({ producerId: s.producer.id, rtpCapabilities: plainCaps(router), preferredLayers: { spatialLayer: 0, temporalLayer: 1 } });
     x.look(c);
-    await s.play(1);
+    await s.play(1, { key: codec === 'av1' });
     await c.setPreferredLayers({ spatialLayer: 0, temporalLayer: 0 });
     await s.play(1);
     await c.setPreferredLayers({ spatialLayer: 0, temporalLayer: 1 });

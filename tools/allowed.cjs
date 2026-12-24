@@ -1,4 +1,4 @@
-// Differences from mediasoup 3.32's own worker that are meant, for compare.cjs.
+// Differences from the workers of mediasoup 3.32 and 3.34 that are meant, for compare.cjs.
 //
 // `at` matches the call and the path inside its value. Optional: `in` the scenario, `only` on one side
 // ('ours' or 'theirs'), and `when(theirs, ours)`, which gets the two values. The first that matches wins.
@@ -6,11 +6,12 @@
 const error = v => /^(\w*Error): /.exec(typeof v === 'string' ? v : '')?.[1];
 
 /** Packets without the numbers of their pictures. */
-const bare = v => (Array.isArray(v) ? v : [v]).map(l => String(l).replace(/ pid\S+( tl0\S+)?/, '')).join();
+const bare = v => (Array.isArray(v) ? v : [v]).map(l => String(l).replace(/ (frame|pid|tl0)\S+/g, '')).join();
 
 exports.allowed = [
   { at: /./, when: (a, b) => error(a) && error(a) === error(b), why: 'The same kind of error in other words.' },
   { at: /^createWorker\(\{"rtcMinPort":70000\}\)$/, why: 'A port over 65535 is refused.' },
+  { at: /^createWorker\(\{"rtcMinPort":0,"rtcMaxPort":0\}\)$/, why: 'Two zeros mean the usual ports, as in 3.32. 3.33 refuses them.' },
   { at: /./, in: /^nothing to listen on$/, why: 'A transport without candidates is refused; nobody could reach it.' },
   { at: /createWebRtcServer.*"min":0,"max":100/, why: 'A range from port 0 is refused, as in 3.33.' },
   { at: /createWebRtcTransport\(\{"webRtcServer":/, when: (a, b) => error(a) === 'Error' && error(b) === 'NotFoundError', why: 'NotFoundError is an Error, and says what is wrong.' },
@@ -46,13 +47,14 @@ exports.allowed = [
   { at: /^consumer\d+\.getStats\(\)\[1\]$/, when: a => a === undefined, why: 'Before it sends anything, ours has the stream it will begin with.' },
   { at: /[tT]emporalLayer$|bitrateByLayer\.0\.[12]$/, in: /h264|^one stream/, when: (a, b) => (a?.near ?? a) === 0 && (b?.near ?? b) > 0, why: 'Without a dependency descriptor H.264 does not tell its temporal layers. Ours says how many it would send, theirs none.' },
   { at: /./, in: /^simulcast (av1|vp9)$/, only: 'ours', why: 'Simulcast works for VP9 and AV1 too, as in 3.33.' },
-  { at: /^sink hears/, in: /^(simulcast (vp8|h264)|consumers of a silent.*|.*svc.*|one stream.*)$/, when: (a, b) => Math.max(a.length, b.length) <= 6, why: 'Until the key frame comes, ours goes on with the layer it is on, and begins with a lower one if that comes first.' },
+  { at: /^sink hears/, in: /^(simulcast .*|consumers of a silent.*|.*svc.*|one stream.*)$/, when: (a, b) => Math.max(a.length, b.length) <= 6, why: 'Until the key frame comes, ours goes on with the layer it is on, and begins with a lower one if that comes first.' },
   { at: /emits layerschange$/, in: /^simulcast (vp8|h264)$/, only: 'ours', when: (a, b) => b?.spatialLayer === 2 && b.temporalLayer === 1, why: 'The temporal layer changes at once, the spatial one with the key frame.' },
   { at: /emits layerschange$|is asked for key frames$/, in: /^(simulcast h264|one stream.*)$/, why: 'As with its temporal layers.' },
   { at: /emits layerschange$/, in: /^consumers of a silent/, only: 'theirs', when: a => a === undefined, why: 'It had no layers before either.' },
   { at: /^sink hears|\.packetCount$/, in: /^simulcast layers come and go$/, why: 'When a key frame is asked for, and so when it comes, differs.' },
   { at: /^consumer\d\.getStats\(\)\[0\]\.packetCount$/, in: /^one stream/, when: (a, b) => Math.abs(a - b) <= 6, why: 'As with its packets.' },
   { at: /^sink hears/, in: /^svc/, when: (a, b) => a.length - b.length <= 6, why: 'After a resume theirs lets a picture of a higher temporal layer through, and leaves a gap in the picture ids.' },
+  { at: /^consumer1(\.observer)? emits layerschange$|^consumer1\.getStats\(\)\[0\]\.packetCount$/, in: /^svc av1$/, when: (a, b) => a === undefined || b - a < 12, why: 'Ours begins with the first key frame. Without bandwidth estimation theirs waits until it is told what is preferred.' },
   { at: /is asked for key frames$/, in: /^svc/, only: 'ours', why: 'Ours asks once more when a layer is missing.' },
   { at: / hears /, when: (a, b) => bare(a) === bare(b), why: 'Ours leaves no gap in the picture ids after a pause.' },
   { at: /^sink av1 hears/, in: /^late consumers/, why: 'Ours sends no AV1 before a key frame, as 3.33 does.' },
@@ -66,6 +68,8 @@ exports.allowed = [
   { at: /availableIncomingBitrate$/, when: (a, b) => a === undefined || b === undefined, why: 'Known as soon as it is measured.' },
   { at: /trace\.info\.maxBitrate$/, when: (a, b) => a >= 1e9 && b >= 1e9, why: 'No limit.' },
   { at: /hears RTCP\.SR \d+\.octets$/, when: (a, b) => a.near > b.near, why: 'Theirs counts the headers, where RFC 3550 wants the payload alone.' },
+  { at: /roundTripTime$/, in: /^(media through two routers|srtp suites)$/, when: a => a === undefined, why: '3.34 does not tell it for what another worker sends.' },
+  { at: /hears RTCP\.XR answer$/, when: a => a === undefined, why: 'Ours answers the clock of a peer that only sends, as 3.34 does.' },
   { at: /hears RTCP\.(shapes|SDES \d+)/, in: /^(audio both ways|reports to a sender)/, why: 'What is put together in one packet. Ours names every stream it sends.' },
   { at: /score(\.producerScore)?$/, in: /^audio both ways$/, when: (a, b) => (a === undefined || a === 10) && b !== 10, why: 'A third of its few packets were lost, for which theirs waits a while.' },
   { at: /pliCount$|emits trace$|is asked for key frames$/, in: /^losses/, why: 'Ours asks for a key frame when a packet does not come back, as 3.33 does.' },

@@ -48,6 +48,29 @@ test "asking twice within a round trip gets one answer" {
     }
 }
 
+test "a publisher who tells its clock is answered once, though nothing is sent to it" {
+    provide { Crypt } {
+        let e = test_room(1, true)?
+        let tx = Tx.new()
+        let k = test_key()?
+        e.receive(0, test_addr(1000), test_packet(k, 100, 100), 1000, mut tx)
+        e.transports[0].srtp = false
+        let b = std.bytes.Bytes.new()
+        put_clock(mut b, 77, 0x1122_3344_5566_7788)
+        e.receive(0, test_addr(1000), b, 1_000_000, mut tx)
+        e.report(0, 1_500_000, mut tx)
+        // It asked half a second ago.
+        let answer = std.bytes.Bytes.new()
+        put_answer(mut answer, 1, 77, 0x3344_5566, 32_768)
+        assert tx.at > answer.len()
+        for i in 0..answer.len() { assert tx.buf[tx.at - answer.len() + i] == answer.view_of()[i] }
+        tx.clear()
+        e.report(0, 2_500_000, mut tx)
+        // Now our own clock is the last thing in the report.
+        assert tx.at > 12 && std.bytes.load_u32_be(tx.buf, tx.at - 12) == 0x0400_0002
+    }
+}
+
 test "a goodbye silences a stream until its next packet" {
     provide { Crypt } {
         let e = test_room(1, true)?
