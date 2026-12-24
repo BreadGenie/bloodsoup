@@ -142,16 +142,18 @@ static int make_certificate(EVP_PKEY **key, X509 **cert) {
     uint64_t serial = 0;
     X509 *x = X509_new();
     EVP_PKEY *k = EVP_EC_gen("P-256");
-    X509_NAME *name = x ? X509_get_subject_name(x) : NULL;
-    int ok = x && k && RAND_bytes((uint8_t *)&serial, sizeof serial) == 1
+    X509_NAME *name = X509_NAME_new();
+    int ok = x && k && name && RAND_bytes((uint8_t *)&serial, sizeof serial) == 1
         && X509_set_version(x, X509_VERSION_3)
         && ASN1_INTEGER_set_uint64(X509_get_serialNumber(x), serial >> 1 | 1)
         && X509_gmtime_adj(X509_getm_notBefore(x), -86400L)
         && X509_gmtime_adj(X509_getm_notAfter(x), 86400L * 3650)
         && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const uint8_t *)"WebRTC", -1, -1, 0)
+        && X509_set_subject_name(x, name)
         && X509_set_issuer_name(x, name)
         && X509_set_pubkey(x, k)
         && X509_sign(x, k, EVP_sha256()) > 0;
+    X509_NAME_free(name);
     if (!ok) {
         X509_free(x);
         EVP_PKEY_free(k);
