@@ -50,7 +50,9 @@ pub fn Control.produce(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, no
         let s = Stream.new(x.ssrc, x.rtx_ssrc, mapping.item(b, 1, i).word(b, 2))
         s.rid = text_bytes(x.rid)
         made.streams.push(move s)
-        made.feeds.push(Feed.new(MediaFormat.of(made.params.codecs[made.params.codec_for(x)].mime), x.spatial, x.temporal))
+        let feed = Feed.new(MediaFormat.of(made.params.codecs[made.params.codec_for(x)].mime), x.spatial, x.temporal)
+        feed.state.ksvc = x.ksvc
+        made.feeds.push(move feed)
     }
     c.engine.measure(t, made.params, now)
     let p = free_slot(c.engine.producers) { x => !x.live }

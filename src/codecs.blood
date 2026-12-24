@@ -286,6 +286,10 @@ priv fn Templates.read(mut t: Templates, b: [u8], mut at: u64) -> bool {
 /// What describing a stream's packets has to remember between them.
 pub struct CodecState {
     pub format: MediaFormat
+    /// The producer declared that VP9 spatial layers only build on each other in key pictures, and
+    /// no packet has said otherwise. Packets can say so too, with Z, but Chrome stops setting it
+    /// once an application has changed the scalability mode during a call.
+    pub ksvc: bool
     started: bool
     top: u64
     ts: u32
@@ -304,7 +308,7 @@ pub struct CodecState {
 
 pub fn CodecState.new(format: MediaFormat) -> CodecState {
     CodecState {
-        format, started: false, top: 0, ts: 0, whole: true, picture: 0, top_spatial: 0, generation: 0, active: std.u32.MAX, templates: [],
+        format, ksvc: false, started: false, top: 0, ts: 0, whole: true, picture: 0, top_spatial: 0, generation: 0, active: std.u32.MAX, templates: [],
     }
 }
 
@@ -450,8 +454,9 @@ priv fn codecs_vp9(mut st: CodecState, mut d: PacketInfo, b: [u8]) {
     info.set(PKT_LAST, head & 0x04 != 0)
     info.set(PKT_FRESH, fresh)
     info.set(PKT_KEY, fresh && head & 0x08 != 0 && spatial == 0)
+    if !fresh && spatial > 0 && info.has(PKT_LOWER) { st.ksvc = false }
     // Z: higher spatial layers do not use this frame.
-    info.need = if head & 1 != 0 { 1u8 << spatial } else { 0xffu8 << spatial }
+    info.need = if head & 1 != 0 || (st.ksvc && !fresh) { 1u8 << spatial } else { 0xffu8 << spatial }
     if head & 0x02 != 0 { st.top_spatial = b[at] >> 5 }
     if spatial > st.top_spatial { st.top_spatial = spatial }
     d = info

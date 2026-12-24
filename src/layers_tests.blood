@@ -490,18 +490,14 @@ test "pictures an encoder cuts short still reach receivers of upper layers" {
     let low = r.feeds[0].rate(0, 2, 60 * 33_333)
     assert low > 0 && low < r.feeds[0].rate(2, 2, 60 * 33_333)
 
-    // Once every picture is complete for long enough, a key frame ends it.
+    // Once every picture was complete for ten seconds it ends, without a key frame.
     let wire: Vec<RigWire> = []
-    for k in 60..400u64 { r.senders[0].vp9(k == 100 || k == 390, 3, true, k * 33_333, mut wire) }
+    for k in 60..400u64 { r.senders[0].vp9(k == 100, 3, true, k * 33_333, mut wire) }
     r.arrive_all(mut wire)
-    let before: u64 = 0
-    let below: u64 = 0
-    for i in 0..r.sent.len() {
-        let p = r.part(i)
-        if p.0 > 100 && p.0 < 390 && p.1 < 2 { before += 1 }
-        if p.0 > 390 && p.1 < 2 { below += 1 }
-    }
-    assert before > 0 && below == 0
+    assert r.s.key_from() is .None
+    let got = [0u8; 400]
+    for i in 0..r.sent.len() { got[r.part(i).0] = got[r.part(i).0] | (1u8 << r.part(i).1) }
+    for k in 60..400u64 { assert got[k] == (if k < 360 { 7 } else { 4 }) }
 }
 
 test "nobody asks for another key frame while one is arriving" {
@@ -524,6 +520,48 @@ test "nobody asks for another key frame while one is arriving" {
         r.s.aim(2, 2)
         assert r.s.key_from() is .Some(0)
     }
+}
+
+/// Pictures `from_` to `to` of `layers` layers that are said to be K-SVC, by an encoder that never
+/// says which frames upper layers do without.
+priv fn Rig.vague_pictures(mut r: Rig, from_: u64, to: u64, key: u64, layers: u8, ksvc: bool) {
+    let wire: Vec<RigWire> = []
+    for k in from_..to { r.senders[0].vp9(k == key, layers, ksvc, k * 33_333, mut wire) }
+    for i in 0..wire.len() { wire[i].payload[0] = wire[i].payload[0] & 0xfe }
+    r.arrive_all(mut wire)
+}
+
+test "a producer's word that layers are independent holds until a packet disproves it" {
+    let r = Rig.new(.Layers, .Vp9, 1, 3, 3)
+    r.feeds[0].state.ksvc = true
+    r.vague_pictures(0, 20, 0, 3, true)
+    assert r.s.key_from() is .None
+    for i in 0..r.sent.len() { assert r.part(i).0 == 0 || r.part(i).1 == 2 }
+    // The encoder goes on with two layers. Nobody waits for the third, or gets more than needed.
+    r.vague_pictures(20, 60, 20, 2, true)
+    assert r.s.key_from() is .None
+    for i in 0..r.sent.len() { assert r.part(i).0 <= 20 || r.part(i).1 == 1 }
+
+    // It goes on with one, and says so, but not at a key picture.
+    let wire: Vec<RigWire> = []
+    for k in 60..80u64 { r.senders[0].vp9(false, 1, true, k * 33_333, mut wire) }
+    wire[0].payload[0] = wire[0].payload[0] | 0x02
+    wire[0].payload.insert(5, 0)?
+    r.arrive_all(mut wire)
+    r.vague_pictures(80, 100, 80, 3, true)
+    assert r.s.key_from() is .None
+    for i in 0..r.sent.len() { assert r.part(i).0 <= 80 || r.part(i).1 == 2 }
+
+    // Then the layers do build on each other. What was left out takes a key picture to make good.
+    r.vague_pictures(100, 101, 100, 3, false)
+    assert r.s.key_from() is .None
+    r.vague_pictures(101, 104, 100, 3, false)
+    assert r.s.key_from() is .Some(0)
+    r.vague_pictures(104, 110, 104, 3, false)
+    assert r.s.key_from() is .None
+    let got = [0u8; 110]
+    for i in 0..r.sent.len() { got[r.part(i).0] = got[r.part(i).0] | (1u8 << r.part(i).1) }
+    for k in 104..110u64 { assert got[k] == 7 }
 }
 
 test "svc takes back a layer the encoder rebuilt from the one below" {

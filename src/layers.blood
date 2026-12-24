@@ -21,7 +21,7 @@ const FEED_LEAST_US: u64 = 500_000
 /// This many pictures cut short, none longer after the last than the gap, are a habit.
 const FEED_CUTS_MANY: u32 = 5
 const FEED_CUTS_GAP_US: u64 = 1_000_000
-/// How long after the last one the lower layers may be left out again.
+/// How long after the last of so many the lower layers are left out again.
 const FEED_CUTS_REST_US: u64 = 10_000_000
 
 /// A stream is only judged by its pictures while a smaller one has this many a second.
@@ -58,11 +58,16 @@ pub struct Feed {
     heard: [u64; 8]
     /// One past the newest packet.
     next: u64
-    /// Pictures the encoder ended below its top layer, and when it last did.
+    /// Pictures the encoder ended below its top layer, when it last did, and until when that is
+    /// taken for a habit.
     cuts: u32
     cut_at: u64
+    cuts_until: u64
     /// Whether upper layers are sent together with those below, for the sake of such pictures.
     joined: bool
+    /// Lower layers were left out on the producer's word, which turned out wrong, and no key picture
+    /// has come since.
+    misled: bool
 }
 
 priv fn layers_count(n: u8) -> u8 { std.num.clamp(n, 1, 8) }
@@ -75,7 +80,7 @@ pub fn Feed.new(format: MediaFormat, spatial: u8, temporal: u8) -> Feed {
         state: CodecState.new(format), sr_ntp: 0, sr_rtp: 0, spatial: s, temporal: t,
         cells: Vec.filled(FEED_BINS * s.to_u64() * t.to_u64(), 0u32), keys: Vec.filled(FEED_BINS * s.to_u64(), 0u32), key_ts: 0, key_at: 0, stamps: [0; 8],
         pictures: [0; 8], began: 0, since: 0, thin: false, climb: Climb {}, heard: [0; 8],
-        next: 0, cuts: 0, cut_at: 0, joined: false,
+        next: 0, cuts: 0, cut_at: 0, cuts_until: 0, joined: false, misled: false,
     }
 }
 
@@ -83,7 +88,9 @@ pub fn Feed.new(format: MediaFormat, spatial: u8, temporal: u8) -> Feed {
 pub fn Feed.take(
     mut f: Feed, seq: u64, ts: u32, marker: bool, payload: [u8], dd: [u8], now: u64, mut stored: std.bytes.Bytes,
 ) -> PacketInfo {
+    let trusted = f.state.ksvc
     let d = describe(mut f.state, seq, ts, marker, payload, dd, mut stored)
+    if trusted && !f.state.ksvc { f.misled = true }
     if f.spatial > 1 { f.join_layers(seq, marker, mut d, now) }
     f.next = std.num.max(f.next, seq + 1)
     let bin = now / FEED_BIN_US
@@ -128,27 +135,33 @@ pub fn Feed.take(
 /// An encoder that is short of bits leaves the upper spatial layers out of some pictures. When layers
 /// only build on each other in key pictures, a receiver of an upper layer gets nothing below it, so
 /// it would miss those pictures altogether, which can be half of them. Then it gets the lower layers
-/// too. They build on their own past, so this can only begin with a key picture.
+/// too. They build on their own past, so this can only begin with a key picture, but it can end with
+/// any: upper layers go on without them.
 priv fn Feed.join_layers(mut f: Feed, seq: u64, marker: bool, mut d: PacketInfo, now: u64) {
     let own = d.spatial() & 7
     let above = 0xffu8 << own
     if marker && d.need & above != above {
+        // Layers the sender no longer lists were given up, not cut.
         let missed = false
-        for s in own + 1..f.spatial { if f.is_heard(s, now, FEED_CUTS_GAP_US) { missed = true } }
+        for s in own + 1..std.num.min(d.top_spatial() + 1, f.spatial) { if f.is_heard(s, now, FEED_CUTS_GAP_US) { missed = true } }
         if missed {
             f.cuts = if now < f.cut_at + FEED_CUTS_GAP_US { f.cuts.saturating_add(1) } else { 1 }
             f.cut_at = now
+            if f.cuts >= FEED_CUTS_MANY { f.cuts_until = now + FEED_CUTS_REST_US }
         }
     }
     // Not if it comes late: receivers have already gone without what followed it.
-    if own == 0 && seq >= f.next && d.has(PKT_FIRST) && d.has(PKT_FRESH) {
-        f.joined = f.cuts >= FEED_CUTS_MANY && now < f.cut_at + FEED_CUTS_REST_US
+    if own == 0 && seq >= f.next && d.has(PKT_FIRST) {
+        f.joined = now < f.cuts_until && (f.joined || d.has(PKT_FRESH))
+        if d.has(PKT_FRESH) { f.misled = false }
     }
     if f.joined { d.need = d.need | above }
 }
 
 /// Whether receivers of upper layers would be better off with a new key picture, see `join_layers`.
-pub fn Feed.wants_joining(f: Feed, now: u64) -> bool { !f.joined && f.cuts >= FEED_CUTS_MANY && now < f.cut_at + FEED_CUTS_GAP_US }
+pub fn Feed.wants_joining(f: Feed, now: u64) -> bool {
+    f.misled || (!f.joined && f.cuts >= FEED_CUTS_MANY && now < f.cut_at + FEED_CUTS_GAP_US)
+}
 
 /// Bits per second of payload that a receiver of `spatial` and `temporal` gets from this stream.
 pub fn Feed.rate(f: Feed, spatial: u8, temporal: u8, now: u64) -> u64 { f.sum(spatial, temporal, true, now) }

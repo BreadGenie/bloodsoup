@@ -66,6 +66,23 @@ test "vp9 descriptors in flexible and fixed mode" {
     assert codecs_look(.Vp9, "d80503030386").pid_at == 0
 }
 
+test "vp9 layers declared to build on each other in key pictures only" {
+    let stored = std.bytes.Bytes.new()
+    for declared in [false, true] {
+        let st = CodecState.new(.Vp9)
+        st.ksvc = declared
+        // The key picture's layers 0 and 1, then the next picture's, whose encoder never sets Z.
+        assert describe(mut st, 1, 1, false, codecs_hex("bc80051086"), b"", mut stored).need == 0xff
+        assert describe(mut st, 2, 1, true, codecs_hex("bc80051386"), b"", mut stored).need == 0xfe
+        assert describe(mut st, 3, 2, false, codecs_hex("fc8006100286"), b"", mut stored).need == (if declared { 1u8 } else { 0xff })
+        assert describe(mut st, 4, 2, true, codecs_hex("fc8006120286"), b"", mut stored).need == (if declared { 2u8 } else { 0xfe })
+        assert st.ksvc == declared
+        // Layer 1 uses layer 0 outside a key picture after all.
+        assert describe(mut st, 5, 3, false, codecs_hex("fc8007130286"), b"", mut stored).need == 0xfe && !st.ksvc
+        assert describe(mut st, 6, 4, false, codecs_hex("fc8008100286"), b"", mut stored).need == 0xff
+    }
+}
+
 test "h264 key frames in single, aggregated and fragmented units" {
     assert codecs_look(.H264, "6742e01f").has(PKT_KEY)
     assert codecs_look(.H264, "6588").has(PKT_KEY)
