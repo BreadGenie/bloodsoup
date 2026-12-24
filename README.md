@@ -18,7 +18,7 @@ MEDIASOUP_WORKER_BIN=$PWD/build/bloodsoup-worker node your-app.js
 
 To switch just one worker, use `mediasoup.createWorker({ workerBin: "…/bloodsoup-worker" })`.
 
-bloodsoup has only run on Linux x86-64. It compiles for ARM64 but has never run there. mediasoup's Rust crate links its worker into the app, so it can't use this binary.
+bloodsoup runs on Linux x86-64 and ARM64. On ARM64 it has passed the tests, but its speed there has not been measured and no browser has called through it. mediasoup's Rust crate links its worker into the app, so it can't use this binary.
 
 ## Results
 
@@ -68,7 +68,7 @@ The workers differ in how they pick video layers, pace packets and recover from 
 
 ## Build
 
-Needs Blood 0.0.19, Clang 16 or newer, `ld.lld`, and OpenSSL 3 with its headers.
+Needs Blood 0.0.19, Clang 16 or newer, `ld.lld`, and OpenSSL 3 or 4 with its headers.
 
 ```sh
 . tools/env.sh
