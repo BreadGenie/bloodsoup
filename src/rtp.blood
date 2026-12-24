@@ -160,6 +160,11 @@ pub struct Log {
     /// How long to keep packets, and until when nobody nearer may shorten that.
     retain: u64
     retain_until: u64
+    /// Bytes and packets stored since [[Log.slim]] last looked, and how often in a row it found far
+    /// too much room.
+    stored: u64
+    packets: u64
+    roomy: u64
 }
 
 const LOG_MIN_BYTES: u64 = 1 << 14
@@ -170,15 +175,20 @@ const LOG_RETAIN_US: u64 = 1_000_000
 const LOG_RETAIN_MOST_US: u64 = 2_500_000
 const LOG_RETAIN_HOLD_US: u64 = 10_000_000
 const MARKS: u64 = 64
+/// Seconds of too much room before a log gives some back.
+const LOG_ROOMY: u64 = 10
 
 priv fn no_entry() -> Entry { Entry { key: 0, pos: 0, at_us: 0, ts: 0, len: 0, ext_len: 0, pt: 0, marker: false, two_byte: false, dd_at: 0, dd_len: 0, info: PacketInfo.none() } }
 
 pub fn Log.new() -> Log {
     Log {
         bytes: Vec.zeroed_u8(LOG_MIN_BYTES), entries: Vec.filled(LOG_MIN_ENTRIES, no_entry()), written: 0,
-        marks: Vec.filled(MARKS, 0u64), retain: LOG_RETAIN_US, retain_until: 0,
+        marks: Vec.filled(MARKS, 0u64), retain: LOG_RETAIN_US, retain_until: 0, stored: 0, packets: 0, roomy: 0,
     }
 }
+
+/// Bytes it takes.
+pub fn Log.size(l: Log) -> u64 { l.bytes.len() + l.entries.len() * std.mem.size_of<Entry>() }
 
 /// A receiver that hears of a loss `rtt_us` after the packet left asks for it twice if the repeat
 /// is lost too, and the packet should still be here then.
@@ -188,6 +198,10 @@ pub fn Log.keep_for(mut l: Log, rtt_us: u64, now: u64) {
     l.retain = want
     l.retain_until = now + LOG_RETAIN_HOLD_US
 }
+
+/// What it takes in the ring.
+@inline
+priv fn Entry.bytes(e: Entry) -> u64 { HEADROOM + e.len.to_u64() + e.ext_len.to_u64() }
 
 /// Whether the ring has not yet reused any of `e`'s bytes.
 priv fn intact(e: Entry, written: u64, size: u64) -> bool { e.key != 0 && e.pos + size >= written }
@@ -205,13 +219,16 @@ pub fn Log.forgot(l: Log, seq: u64) -> bool {
 }
 
 /// Stores a packet. `ext` is its extension block as consumers will send it, with the dependency
-/// descriptor at `dd`. A packet so late that a newer one holds its place is dropped.
-pub fn Log.put(mut l: Log, seq: u64, h: Rtp, pt: u8, payload: [u8], ext: [u8], dd: (u8, u8), info: PacketInfo, now: u64) {
+/// descriptor at `dd`. A packet so late that a newer one holds its place is dropped. Unless it
+/// `grows`, the log keeps less than it should when it is short of room.
+pub fn Log.put(mut l: Log, seq: u64, h: Rtp, pt: u8, payload: [u8], ext: [u8], dd: (u8, u8), info: PacketInfo, now: u64, grows: bool) {
     let need = HEADROOM + payload.len + ext.len
     let old = l.entries[seq & (l.entries.len() - 1)]
     if old.key > seq + 1 { return }
-    if old.key != 0 && old.at_us + l.retain > now && l.entries.len() < LOG_MAX_ENTRIES { l.grow_entries() }
-    while l.is_short(need, now) { l.grow_bytes() }
+    if old.key != 0 && old.at_us + l.retain > now && l.entries.len() < LOG_MAX_ENTRIES && grows { l.place_entries(2 * l.entries.len()) }
+    while need > l.bytes.len() || (grows && l.is_short(need, now)) { l.place_bytes(2 * l.bytes.len()) }
+    l.stored += need
+    l.packets += 1
     let size = l.bytes.len()
     let off = l.written % size
     if size - off < need { l.written += size - off }
@@ -254,34 +271,44 @@ priv fn Log.is_short(l: Log, need: u64, now: u64) -> bool {
     false
 }
 
-priv fn Log.grow_entries(mut l: Log) {
-    let n = 2 * l.entries.len()
+/// Gives the entries another number of places, a power of two. Of two for one place the newer stays.
+priv fn Log.place_entries(mut l: Log, n: u64) {
     let next = Vec.filled(n, no_entry())
     for e in l.entries {
-        if e.key != 0 { next[(e.key - 1) & (n - 1)] = e }
+        if e.key == 0 { continue }
+        let at = (e.key - 1) & (n - 1)
+        if e.key > next[at].key { next[at] = e }
     }
     l.entries = next
 }
 
-/// Doubles the byte ring, moving its live packets to the front in the order they arrived.
-priv fn Log.grow_bytes(mut l: Log) {
+/// Gives the byte ring another size, moving its live packets to the front in the order they arrived.
+/// When they do not all fit, the oldest go.
+priv fn Log.place_bytes(mut l: Log, to: u64) {
     let size = l.bytes.len()
-    let next = Vec.zeroed_u8(2 * size)
+    let next = Vec.zeroed_u8(to)
     let order: Vec<(u64, u64)> = []
+    let live: u64 = 0
     for i in 0..l.entries.len() {
         if intact(l.entries[i], l.written, size) {
             order.push((l.entries[i].pos, i))
+            live += l.entries[i].bytes()
         } else {
             l.entries[i] = no_entry()
         }
     }
     order.sort_by { a, b => a.0.cmp(b.0) }
     let at: u64 = 0
-    let part = 2 * size / MARKS
+    let part = to / MARKS
     for i in 0..MARKS { l.marks[i] = 0 }
     for o in order {
         let e = l.entries[o.1]
-        let n = HEADROOM + e.len.to_u64() + e.ext_len.to_u64()
+        let n = e.bytes()
+        if live > to {
+            live -= n
+            l.entries[o.1] = no_entry()
+            continue
+        }
         let from_ = e.pos % size
         let _ = std.slice.copy_bytes(mut next[at..at + n], l.bytes[from_..from_ + n])
         e.pos = at
@@ -291,4 +318,22 @@ priv fn Log.grow_bytes(mut l: Log) {
     }
     l.bytes = next
     l.written = at
+}
+
+/// Call once a second. A log that has been far too big for a while loses half, again and again, so
+/// that one spike does not take its memory for the rest of the call.
+pub fn Log.slim(mut l: Log) {
+    let secs = l.retain / 100_000
+    let bytes = l.stored * secs / 10
+    let packets = l.packets * secs / 10
+    l.stored = 0
+    l.packets = 0
+    let wide = l.bytes.len() > LOG_MIN_BYTES && 4 * bytes < l.bytes.len()
+    let long = l.entries.len() > LOG_MIN_ENTRIES && 4 * packets < l.entries.len()
+    l.roomy = if wide || long { l.roomy + 1 } else { 0 }
+    if l.roomy < LOG_ROOMY { return }
+    // The next half takes less patience, but some, since moving packets is work.
+    l.roomy = LOG_ROOMY - 3
+    if wide { l.place_bytes(l.bytes.len() / 2) }
+    if long { l.place_entries(l.entries.len() / 2) }
 }

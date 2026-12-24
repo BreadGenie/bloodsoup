@@ -1,5 +1,7 @@
 // Same harness, same traffic, only the worker binary differs.
 // Usage: node run.cjs <mediasoup dir> <load> <scenario> <rounds> <name=worker>...
+// Packets come one at a time, about as browsers pace them. `<scenario>:burst` sends each frame at
+// once, which is the best case for a worker that batches.
 const { spawn } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const readline = require('node:readline');
@@ -14,7 +16,8 @@ const SCENARIOS = {
   'big-room': [20, 30, 30, 4, 1150],
   'big-broadcast': [1, 300, 30, 9, 1150],
 };
-const [P, S, FPS, PER, SIZE] = SCENARIOS[scenario];
+const [name, arrival] = scenario.split(':');
+const [P, S, FPS, PER, SIZE] = SCENARIOS[name];
 const SECONDS = 6;
 const suite = 'AEAD_AES_128_GCM';
 const hex = b64 => Buffer.from(b64, 'base64').toString('hex');
@@ -55,7 +58,7 @@ async function once(workerBin) {
     for (const p of producers) await t.consume({ producerId: p.id, rtpCapabilities: router.rtpCapabilities });
     gen.stdin.write(`sub ${j} ${hex(t.srtpParameters.keyBase64)}\n`);
   }
-  gen.stdin.write(`run ${FPS} ${PER} ${SIZE} ${SECONDS}\n`);
+  gen.stdin.write(`run ${FPS} ${PER} ${SIZE} ${SECONDS} ${arrival === 'burst' ? 1 : 0}\n`);
   await next();
   const a = cpu(worker.pid);
   await next();

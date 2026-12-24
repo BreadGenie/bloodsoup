@@ -2,7 +2,7 @@
 namespace soup
 
 /// Sends `batch` packets of `size` bytes to `subscribers` per step.
-priv fn bench_room(mut b: std.perf.Bencher, suite: Suite, subscribers: u64, batch: u64, size: u64) -> u64 {
+priv fn bench_room(mut b: std.perf.Bencher, suite: Suite, subscribers: u64, batch: u64, size: u64) -> u64 needs { Crypt } {
     let e = test_room_of(suite, subscribers, true) catch { _ => return 0 }
     let k = test_key_of(suite) catch { _ => return 0 }
     let packets: Vec<Vec<u8>> = []
@@ -30,7 +30,7 @@ priv fn bench_room(mut b: std.perf.Bencher, suite: Suite, subscribers: u64, batc
     tx.packets
 }
 
-pub fn bench_engine_broadcast(mut b: std.perf.Bencher) -> u64 { bench_room(mut b, .Aes128Gcm, 100, 8, 1100) }
-pub fn bench_engine_broadcast_cm(mut b: std.perf.Bencher) -> u64 { bench_room(mut b, .AesCmSha1_80, 100, 8, 1100) }
-pub fn bench_engine_call(mut b: std.perf.Bencher) -> u64 { bench_room(mut b, .Aes128Gcm, 1, 1, 1100) }
-pub fn bench_engine_audio(mut b: std.perf.Bencher) -> u64 { bench_room(mut b, .Aes128Gcm, 100, 1, 100) }
+pub fn bench_engine_broadcast(mut b: std.perf.Bencher) -> u64 needs { Crypt } { bench_room(mut b, .Aes128Gcm, 100, 8, 1100) }
+pub fn bench_engine_broadcast_cm(mut b: std.perf.Bencher) -> u64 needs { Crypt } { bench_room(mut b, .AesCmSha1_80, 100, 8, 1100) }
+pub fn bench_engine_call(mut b: std.perf.Bencher) -> u64 needs { Crypt } { bench_room(mut b, .Aes128Gcm, 1, 1, 1100) }
+pub fn bench_engine_audio(mut b: std.perf.Bencher) -> u64 needs { Crypt } { bench_room(mut b, .Aes128Gcm, 100, 1, 100) }

@@ -118,26 +118,26 @@ pub fn Control.add_transport(mut c: Control, move t: Transport) -> u64 {
 }
 
 /// Makes `suite` the transport's, with a fresh sending key.
-priv fn set_new_key(mut t: Transport, suite: Suite) needs { Io } fails { Refused } {
+priv fn set_new_key(mut t: Transport, suite: Suite) needs { Io, Crypt } fails { Refused } {
     let master = Vec.zeroed_u8(suite.master_len())
     if Io.random(mut master) != 0 { fail refused("no randomness for an SRTP key") }
-    let key = Srtp.with_suite(suite, master) catch { _ => fail bad("invalid SRTP key") }
-    t.tx_key = .Some(Box.new(move key))
+    t.send_with(Srtp.new(suite, master, .Out))
+    if t.tx_key is .None { fail refused("no memory for an SRTP key") }
     t.master = move master
     t.suite = suite.to_fbs()
 }
 
 /// Applies the peer's SRTP parameters. Both directions use its suite.
-priv fn Control.set_peer_key(mut c: Control, b: [u8], srtp: Table, t: u64) needs { Io } fails { Refused } {
+priv fn Control.set_peer_key(mut c: Control, b: [u8], srtp: Table, t: u64) needs { Io, Crypt } fails { Refused } {
     let .Some(suite) = Suite.from_fbs(srtp.byte(b, 0, 0)) else { fail bad("unknown srtpCryptoSuite") }
     let master = std.enc.base64_decode_vec(srtp.text(b, 1), .Standard) catch { _ => fail bad("invalid keyBase64") }
     if master.len() != suite.master_len() { fail bad("invalid SRTP key length") }
-    let key = Srtp.with_suite(suite, master) catch { _ => fail bad("invalid SRTP key") }
     if suite.to_fbs() != c.engine.transports[t].suite { set_new_key(mut c.engine.transports[t], suite)? }
-    c.engine.transports[t].rx_key = .Some(Box.new(move key))
+    c.engine.transports[t].receive_with(Srtp.new(suite, master, .In))
+    if c.engine.transports[t].rx_key is .None { fail refused("no memory for an SRTP key") }
 }
 
-pub fn Control.create_plain(mut c: Control, b: [u8], arg: Table, router: u64, res: u64, now: u64) needs { Io, Ssl } fails { Refused } {
+pub fn Control.create_plain(mut c: Control, b: [u8], arg: Table, router: u64, res: u64, now: u64) needs { Io, Ssl, Crypt } fails { Refused } {
     let opt = arg.child(b, 1)
     let made = c.new_transport(b, arg, opt.child(b, 0), TRANSPORT_PLAIN, router)?
     let info = opt.child(b, 1)
@@ -149,7 +149,10 @@ pub fn Control.create_plain(mut c: Control, b: [u8], arg: Table, router: u64, re
         let .Some(suite) = Suite.from_fbs(opt.byte(b, 6, 2)) else { fail bad("unknown srtpCryptoSuite") }
         set_new_key(mut made, suite)?
     }
-    let s = c.listen(b, info, info.short(b, 4))?
+    let s = c.listen(b, info, info.short(b, 4)) catch { e => {
+        made.send_with(.None)
+        fail e
+    } }
     made.sockets.push(s.to_u32())
     made.fd = c.engine.sockets[s].fd
     made.rtcp_fd = made.fd
@@ -158,6 +161,7 @@ pub fn Control.create_plain(mut c: Control, b: [u8], arg: Table, router: u64, re
         let own = opt.child(b, 2)
         let r = c.listen(b, if own.at != 0 { own } else { info }, own.short(b, 4)) catch { e => {
             c.close_socket(s)
+            made.send_with(.None)
             fail e
         } }
         c.engine.sockets[r].rtcp = true
@@ -168,7 +172,7 @@ pub fn Control.create_plain(mut c: Control, b: [u8], arg: Table, router: u64, re
     c.dump_transport(res, t)
 }
 
-pub fn Control.create_pipe(mut c: Control, b: [u8], arg: Table, router: u64, res: u64, now: u64) needs { Io, Ssl } fails { Refused } {
+pub fn Control.create_pipe(mut c: Control, b: [u8], arg: Table, router: u64, res: u64, now: u64) needs { Io, Ssl, Crypt } fails { Refused } {
     let opt = arg.child(b, 1)
     let made = c.new_transport(b, arg, opt.child(b, 0), TRANSPORT_PIPE, router)?
     let info = opt.child(b, 1)
@@ -176,7 +180,10 @@ pub fn Control.create_pipe(mut c: Control, b: [u8], arg: Table, router: u64, res
     made.rtx = opt.flag(b, 2)
     made.srtp = opt.flag(b, 3)
     if made.srtp { set_new_key(mut made, .Aes256Gcm)? }
-    let s = c.listen(b, info, info.short(b, 4))?
+    let s = c.listen(b, info, info.short(b, 4)) catch { e => {
+        made.send_with(.None)
+        fail e
+    } }
     made.sockets.push(s.to_u32())
     made.fd = c.engine.sockets[s].fd
     made.rtcp_fd = made.fd
@@ -190,7 +197,7 @@ pub fn Control.create_direct(mut c: Control, b: [u8], arg: Table, router: u64, r
     c.dump_transport(res, t)
 }
 
-pub fn Control.connect_plain(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) needs { Io } fails { Refused } {
+pub fn Control.connect_plain(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) needs { Io, Crypt } fails { Refused } {
     if c.engine.transports[t].kind != TRANSPORT_PLAIN { fail refused("not a PlainTransport") }
     if c.engine.transports[t].connected { fail refused("connect() already called") }
     let srtp = arg.child(b, 3)
@@ -224,7 +231,7 @@ pub fn Control.connect_plain(mut c: Control, b: [u8], arg: Table, t: u64, res: u
     if c.engine.transports[t].srtp { put_srtp(mut c.fb, out, 2, c.engine.transports[t]) }
 }
 
-pub fn Control.connect_pipe(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) needs { Io } fails { Refused } {
+pub fn Control.connect_pipe(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64) needs { Io, Crypt } fails { Refused } {
     if c.engine.transports[t].kind != TRANSPORT_PIPE { fail refused("not a PipeTransport") }
     if c.engine.transports[t].connected { fail refused("connect() already called") }
     let srtp = arg.child(b, 2)
@@ -244,13 +251,13 @@ pub fn Control.connect_pipe(mut c: Control, b: [u8], arg: Table, t: u64, res: u6
 }
 
 /// Closes them all, so that their peers know.
-pub fn Control.close_transports(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl } {
+pub fn Control.close_transports(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     for t in 0..c.engine.transports.len() {
         if c.engine.transports[t].live { c.close_transport(t, now, mut tx) }
     }
 }
 
-pub fn Control.close_transport(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+pub fn Control.close_transport(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     while c.engine.transports[t].producers.len() > 0 { c.close_producer(c.engine.transports[t].producers[0].to_u64(), now) }
     while c.engine.transports[t].consumers.len() > 0 { c.close_consumer(c.engine.transports[t].consumers[0].to_u64(), now) }
     while c.engine.transports[t].data_producers.len() > 0 { c.close_data_producer(c.engine.transports[t].data_producers[0].to_u64()) }
@@ -267,7 +274,9 @@ pub fn Control.close_transport(mut c: Control, t: u64, now: u64, mut tx: Tx) nee
     }
     c.unname(c.engine.transports[t].id.clone())
     forget(mut c.engine.routers[c.engine.transports[t].router.to_u64()].transports, t)
-    // Frees its keys and tables now instead of when the slot is reused.
+    c.engine.transports[t].send_with(.None)
+    c.engine.transports[t].receive_with(.None)
+    // Frees its tables now instead of when the slot is reused.
     c.engine.transports[t] = Transport.new(TRANSPORT_DIRECT, "", 0, c.engine.transports[t].limits)
     c.engine.transports[t].live = false
 }

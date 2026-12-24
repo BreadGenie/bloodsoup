@@ -1,4 +1,5 @@
-// SRTP load generator and sink. Publishers send VP8-shaped frames; subscribers count every packet
+// SRTP load generator and sink. Publishers send VP8-shaped frames, packet by packet over the whole
+// frame time as browsers pace them, or each frame at once; subscribers count every packet
 // and authenticate one in SAMPLE, checking its contents and timing.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -106,9 +107,10 @@ static int udp(int *port) {
     getsockname(fd, (void *)&a, &l); *port = ntohs(a.sin_port); return fd;
 }
 
-static int frame(pub *p, int per, int size) {
+// Sends packets `from` to `to` of a frame that has `per`.
+static int frame(pub *p, int from, int to, int per, int size) {
     static uint8_t b[64][2048]; struct mmsghdr m[64]; struct iovec iov[64];
-    for (int i = 0; i < per; i++) {
+    for (int i = from; i < to; i++) {
         // Real frames end on a short packet.
         int body = i == per - 1 ? size / 2 : size, l; uint8_t pl[2048], *h = b[i], iv[12];
         for (int j = 0; j < body; j++) pl[j] = j * 7;
@@ -121,7 +123,8 @@ static int frame(pub *p, int per, int size) {
         EVP_CIPHER_CTX_ctrl(p->k.ctx, EVP_CTRL_AEAD_GET_TAG, 16, h + 12 + body); p->seq++;
         iov[i] = (struct iovec){h, 12 + body + 16}; m[i] = (struct mmsghdr){.msg_hdr = {.msg_name = &p->to, .msg_namelen = sizeof p->to, .msg_iov = &iov[i], .msg_iovlen = 1}};
     }
-    p->ts += 3000; int n = sendmmsg(p->fd, m, per, 0); return n < 0 ? 0 : n;
+    if (to == per) p->ts += 3000;
+    int n = sendmmsg(p->fd, m + from, to - from, 0); return n < 0 ? 0 : n;
 }
 
 static int cmp(const void *a, const void *b) { uint32_t x = *(uint32_t *)a, y = *(uint32_t *)b; return (x > y) - (x < y); }
@@ -132,24 +135,25 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0); int port;
     printf("ports"); for (int i = 0; i < npub; i++) { pubs[i].fd = udp(&port); printf(" %d", port); }
     for (int i = 0; i < nsub; i++) { subs[i].fd = udp(&port); printf(" %d", port); } printf("\n");
-    char line[512]; int fps = 0, per = 0, size = 0, secs = 0;
+    char line[512]; int fps = 0, per = 0, size = 0, secs = 0, burst = 0;
     while (fgets(line, sizeof line, stdin)) {
         int i, pt; char hex[64]; unsigned ssrc;
         if (sscanf(line, "pub %d %d %63s %u %d", &i, &port, hex, &ssrc, &pt) == 5) {
             pubs[i].to = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
             pubs[i].ssrc = ssrc; pubs[i].pt = pt; pubs[i].seq = 1000 + i; set_key(&pubs[i].k, hex, 1);
         } else if (sscanf(line, "sub %d %63s", &i, hex) == 2) set_key(&subs[i].k, hex, 0);
-        else if (sscanf(line, "run %d %d %d %d", &fps, &per, &size, &secs) == 4) break;
+        else if (sscanf(line, "run %d %d %d %d %d", &fps, &per, &size, &secs, &burst) == 5) break;
     }
     pthread_t th[SINKS];
     for (int i = 0; i < SINKS; i++) { lat[i] = malloc(LAT_MAX * 4); pthread_create(&th[i], NULL, sink, (void *)(intptr_t)i); }
-    uint64_t start = now_ns(), step = 1000000000ull / fps / npub, sent = 0, warm = start + 1500000000ull, end = warm + secs * 1000000000ull;
+    int parts = burst ? 1 : per;
+    uint64_t start = now_ns(), step = 1000000000ull / fps / npub / parts, sent = 0, warm = start + 1500000000ull, end = warm + secs * 1000000000ull;
     for (uint64_t i = 0;; i++) {
         uint64_t due = start + i * step, t = now_ns();
         if (due >= end) break;
         if (due >= warm && !measuring) { usleep(200000); start += 200000000; end += 200000000; warm += 200000000; measuring = 1; printf("begin\n"); }
         if (due > t) { struct timespec ts = {0, due - t}; if (due - t < 1000000000) nanosleep(&ts, NULL); }
-        int n = frame(&pubs[i % npub], per, size); if (measuring) sent += n;
+        int part = i / npub % parts, n = frame(&pubs[i % npub], part, burst ? per : part + 1, per, size); if (measuring) sent += n;
     }
     printf("end\n"); usleep(300000); measuring = 0; stop = 1;
     for (int i = 0; i < SINKS; i++) pthread_join(th[i], NULL);

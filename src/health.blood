@@ -1,0 +1,45 @@
+/// How well the worker keeps up, for its log. Nothing here is per packet.
+namespace soup
+
+const HEALTH_EVERY_US: u64 = 10_000_000
+/// Timers this late mean that media waits too.
+const HEALTH_LATE_US: u64 = 50_000
+
+pub struct Health {
+    pub tally: Tally
+    /// The tally when it was last reported, and when to report again.
+    was: Tally
+    next: u64
+    /// The latest any timer ran since then.
+    late_us: u64
+}
+
+pub fn Health.new() -> Health { Health { tally: Tally.new(), was: Tally.new(), next: 0, late_us: 0 } }
+
+/// Notes that a timer due at `due` runs now.
+@inline
+pub fn Health.ran(mut h: Health, due: u64, now: u64) { h.late_us = std.num.max(h.late_us, now.saturating_sub(due)) }
+
+/// Writes a line to the log every ten seconds in which something was sent or lost: a warning when
+/// datagrams were lost here or timers ran late.
+pub fn Control.report_health(mut c: Control, now: u64) {
+    if now < c.health.next { return }
+    let t = c.health.tally
+    let was = c.health.was
+    let late = c.health.late_us
+    let held = c.engine.held_us
+    let unknown = c.engine.unknown
+    c.health.next = now + HEALTH_EVERY_US
+    c.health.was = t
+    c.health.late_us = 0
+    c.engine.held_us = 0
+    c.engine.unknown = 0
+    let full = t.full - was.full
+    let refused = t.refused - was.refused
+    c.engine.logged = c.engine.log_bytes()
+    if t.sent == was.sent && full + refused == 0 { return }
+    let n: [u64; 4] = [0; 4]
+    for i in 0..4u64 { n[i] = t.sizes[i] - was.sizes[i] }
+    let level = if full + refused > 0 || late >= HEALTH_LATE_US { LOG_WARN } else { LOG_DEBUG }
+    c.engine.log(level, "info", "sent ${t.sent - was.sent} datagrams, in sends of 1: ${n[0]}, 2-3: ${n[1]}, 4-7: ${n[2]}, 8 or more: ${n[3]}; lost $full to full sockets and $refused refused; ${t.split - was.split} runs cut by hand; timers up to ${late / 1000} ms late; video held up to ${held / 1000} ms; $unknown numbers not known any more; ${c.engine.logged >> 10} KB of packets kept")
+}

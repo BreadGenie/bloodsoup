@@ -107,6 +107,8 @@ pub struct Control {
     pub posted: u64
     /// Whether the channel was full, so that epoll says when it has room.
     pub behind: bool
+    /// Whether so much is unread that the application is not listened to.
+    pub deaf: bool
     pub ep: i32
     pub ids: std.Map<str, (Kind, u32)>
     /// Entities closed since memory was last given back.
@@ -120,19 +122,21 @@ pub struct Control {
     strangers: std.VecDeque<(u32, u64)>
     /// The answer to a connectivity check.
     pub reply: std.bytes.Bytes
+    pub health: Health
 }
 
 pub fn Control.new(ep: i32, epoch: u64, move settings: Settings) -> Control {
     Control {
-        engine: Engine.new(epoch), fb: Fb.new(), outbox: std.bytes.Bytes.new(), posted: 0, behind: false, ep, ids: std.Map.new(), closed: 0, settings, rtcs: [],
-        dtls: [], fingerprints: [], strangers: std.VecDeque.new(), reply: std.bytes.Bytes.new(),
+        engine: Engine.new(epoch), fb: Fb.new(), outbox: std.bytes.Bytes.new(), posted: 0, behind: false, deaf: false, ep, ids: std.Map.new(), closed: 0, settings, rtcs: [],
+        dtls: [], fingerprints: [], strangers: std.VecDeque.new(), reply: std.bytes.Bytes.new(), health: Health.new(),
     }
 }
 
 /// Handles one message. Returns false when the application asked the worker to stop.
-pub fn Control.handle(mut c: Control, b: [u8], now: u64, mut tx: Tx) -> bool needs { Io, Ssl } {
+pub fn Control.handle(mut c: Control, b: [u8], now: u64, mut tx: Tx) -> bool needs { Io, Ssl, Crypt } {
     let m = fb_root(b)
     let body = m.child(b, 1)
+    Io.doing(DOING_REQUEST, body.byte(b, 1, 0).to_u32(), "")
     if m.byte(b, 0, 0) == 3 { return c.notified(b, body, now, mut tx) }
     if m.byte(b, 0, 0) != 1 { return true }
     let id = body.word(b, 0)
@@ -192,7 +196,7 @@ pub fn Control.unname(mut c: Control, id: str) {
     c.closed += 1
 }
 
-priv fn Control.dispatch(mut c: Control, b: [u8], req: Table, res: u64, now: u64, mut tx: Tx) needs { Io, Ssl } fails { Refused } {
+priv fn Control.dispatch(mut c: Control, b: [u8], req: Table, res: u64, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } fails { Refused } {
     let method = req.byte(b, 1, 0)
     let target = req.text(b, 2)
     let arg = req.child(b, 4)
@@ -511,7 +515,7 @@ pub fn add_once(mut list: Vec<u16>, x: u16) { if !list.contains(x) { list.push(x
 priv fn drop_channel(mut k: DataConsumer, x: u16) { k.subchannels.retain({ y => y != x }) }
 
 /// Handles a notification from the application. Returns false when it asks the worker to stop.
-priv fn Control.notified(mut c: Control, b: [u8], n: Table, now: u64, mut tx: Tx) -> bool needs { Io } {
+priv fn Control.notified(mut c: Control, b: [u8], n: Table, now: u64, mut tx: Tx) -> bool needs { Io, Crypt } {
     let id = n.text(b, 0)
     let body = n.child(b, 3)
     match n.byte(b, 1, 0) {

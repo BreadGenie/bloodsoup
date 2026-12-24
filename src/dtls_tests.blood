@@ -44,7 +44,7 @@ fn DtlsPair.settle(mut p: DtlsPair) needs { Ssl } {
 fn DtlsPair.both(p: DtlsPair, s: DtlsState) -> bool needs { Ssl } { p.client.state() == s && p.server.state() == s }
 
 /// Whether both ends chose `suite` and hold the same keys, each for the right direction.
-fn DtlsPair.keys_agree(p: DtlsPair, suite: Suite) -> bool needs { Ssl } {
+fn DtlsPair.keys_agree(p: DtlsPair, suite: Suite) -> bool needs { Ssl, Crypt } {
     let .Some(c) = p.client.srtp_keys() else { return false }
     let .Some(s) = p.server.srtp_keys() else { return false }
     if c.suite != suite || s.suite != suite || c.local() == c.remote() { return false }
@@ -53,22 +53,18 @@ fn DtlsPair.keys_agree(p: DtlsPair, suite: Suite) -> bool needs { Ssl } {
 }
 
 /// Whether a packet sealed with `seal` opens with `open`.
-fn dtls_t_srtp(suite: Suite, seal: [u8], open: [u8]) -> bool {
-    let ok = false
+fn dtls_t_srtp(suite: Suite, seal: [u8], open: [u8]) -> bool needs { Crypt } {
     let header: [u8; 12] = [0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9]
     let plain: [u8; 50] = [42; 50]
-    try {
-        let tx = Srtp.with_suite(suite, seal)?
-        let rx = Srtp.with_suite(suite, open)?
-        let sealed = Vec.zeroed_u8(plain.len + tx.tag)
-        let out = std.bytes.Bytes.new()
-        ok = tx.seal_rtp(header, 9, 1, plain, mut sealed) && rx.open_rtp(header, 9, 1, sealed, mut out) && out.view_of() == plain[..]
-    } catch { _ => ok = false }
-    ok
+    let .Some(tx) = Srtp.new(suite, seal, .Out) else { return false }
+    let .Some(rx) = Srtp.new(suite, open, .In) else { return false }
+    let sealed = Vec.zeroed_u8(plain.len + tx.tag)
+    let out = std.bytes.Bytes.new()
+    tx.seal_rtp(header, 9, 1, plain, mut sealed) && rx.open_rtp(header, 9, 1, sealed, mut out) && out.view_of() == plain[..]
 }
 
 test "dtls agrees keys for every srtp profile" {
-    provide { Ssl } {
+    provide { Ssl, Crypt } {
         for suite in DTLS_SUITES {
             let c = dtls_t_context([suite])?
             let p = DtlsPair.new(c, DTLS_T_MTU)
@@ -84,7 +80,7 @@ test "dtls agrees keys for every srtp profile" {
 }
 
 test "dtls server's order of profiles decides" {
-    provide { Ssl } {
+    provide { Ssl, Crypt } {
         let ours = dtls_t_context(DTLS_SUITES)?
         let theirs = dtls_t_context([.AesCmSha1_80, .Aes256Gcm, .Aes128Gcm])?
         let p = DtlsPair { client: Dtls.new(theirs), server: Dtls.new(ours), print: "" }
@@ -171,7 +167,7 @@ test "dtls refuses the wrong certificate" {
 }
 
 test "dtls gives nothing away before the fingerprint is known" {
-    provide { Ssl } {
+    provide { Ssl, Crypt } {
         let c = dtls_t_context(DTLS_SUITES)?
         let buf: [u8; 2048] = [0; 2048]
         for right in [true, false] {
@@ -209,7 +205,7 @@ test "dtls gives nothing away before the fingerprint is known" {
 }
 
 test "dtls recovers any lost flight with its timer" {
-    provide { std.sys.Host, Ssl } {
+    provide { std.sys.Host, Ssl, Crypt } {
         let c = dtls_t_context(DTLS_SUITES)?
         // Flight 0 is the ClientHello, 1 the server's certificate, 2 the client's, 3 the last word.
         let pairs: Vec<DtlsPair> = []
@@ -247,7 +243,7 @@ test "dtls recovers any lost flight with its timer" {
 }
 
 test "dtls fits every datagram in the mtu" {
-    provide { Ssl } {
+    provide { Ssl, Crypt } {
         let c = dtls_t_context(DTLS_SUITES)?
         for mtu in [256u32, 300, 577, 1200, 1472, 4096] {
             let p = DtlsPair.new(c, mtu)
@@ -298,7 +294,7 @@ fn dtls_t_fragment(d: [u8], a: u64, b: u64) -> Vec<u8> {
 
 // Chrome's ClientHello outgrows a datagram once it offers post-quantum keys for DTLS 1.3.
 test "dtls server joins a fragmented client hello" {
-    provide { Ssl } {
+    provide { Ssl, Crypt } {
         let c = dtls_t_context(DTLS_SUITES)?
         for reversed in [false, true] {
             let p = DtlsPair.new(c, DTLS_T_MTU)
@@ -430,7 +426,7 @@ fn dtls_t_damage(mut d: Vec<u8>, mut rng: std.rand.Rng, kind: u64) {
 }
 
 test "dtls survives damaged datagrams at every stage" {
-    provide { Ssl } {
+    provide { Ssl, Crypt } {
         let c = dtls_t_context(DTLS_SUITES)?
         let rng = std.rand.seeded(7)
         let bystander = DtlsPair.new(c, DTLS_T_MTU)
@@ -517,7 +513,7 @@ test "is_dtls tells it from its neighbours" {
 }
 
 test "dtls loads an rsa certificate from files" {
-    provide { std.sys.Host, Ssl } {
+    provide { std.sys.Host, Ssl, Crypt } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir)?
         let cert = dir.join("cert.pem")?

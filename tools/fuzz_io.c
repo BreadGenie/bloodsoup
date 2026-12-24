@@ -35,7 +35,9 @@ static void addresses(void) {
 
 static int got_packets;
 
-static void datagrams(const char *ip) {
+static soup_tally tally;
+
+static void traffic(const char *ip) {
     soup_addr here = parsed(ip, 0), there = here;
     int from = soup_udp_open(&here, below(4), 0, 0), to = soup_udp_open(&there, 0, 0, 0);
     if (from < 0 || to < 0) return;
@@ -55,7 +57,10 @@ static void datagrams(const char *ip) {
             runs[i] = (soup_run){.fd = below(20) ? from : below(2) ? -1 : to, .off = at, .len = len, .seg = seg, .to = dest};
             at += len;
         }
-        soup_udp_send(out, runs, count);
+        uint64_t want = 0, was = tally.sent + tally.full + tally.refused;
+        for (uint32_t i = 0; i < count; i++) want += datagrams(&runs[i]);
+        soup_udp_send(out, runs, count, &tally);
+        assert(tally.sent + tally.full + tally.refused == was + want);
         free(runs);
         uint32_t stride = 1 + below(1600);
         uint8_t *in = malloc((size_t)stride * BATCH);
@@ -126,6 +131,7 @@ static void channel(int rfd, int wfd, int reader, int ep) {
     assert(soup_epoll_room(ep, wfd, 9, 1) == 0 && soup_epoll_wait(ep, tokens, 0) == 0);
     while (recv(reader, some, sizeof some, MSG_DONTWAIT) > 0) {}
     assert(soup_epoll_wait(ep, tokens, 1000) == 1 && tokens[0] == 9 && soup_epoll_room(ep, wfd, 9, 0) == 0);
+    assert(soup_epoll_wait(-1, tokens, 0) < 0);
     close(reader);
     assert(soup_write(wfd, much, 10) == -1);
 }
@@ -138,9 +144,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; i++) {
         seed = (first + (uint64_t)i) * 0x9e3779b97f4a7c15u | 1;
         addresses();
-        datagrams("127.0.0.1");
-        datagrams("::1");
-        gso_ok = i % 2;
+        traffic("127.0.0.1");
+        traffic("::1");
+        use_gso = i % 2;
     }
     connections();
     int ep = soup_epoll_open();

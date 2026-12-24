@@ -133,7 +133,7 @@ fn Engine.note_arrival(mut e: Engine, t: u64, x: Exts, data: [u8], ssrc: u32, no
 }
 
 /// Runs what is due. Returns nothing; [[Transport.congestion_due]] says when to come back.
-fn Engine.run_congestion(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+fn Engine.run_congestion(mut e: Engine, t: u64, now: u64, mut tx: Tx) needs { Crypt } {
     if !e.transports[t].arrivals.is_empty() {
         while e.transports[t].arrivals[0].due <= now {
             e.rtcp.clear()
@@ -153,7 +153,6 @@ fn Engine.run_congestion(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
     }
     if e.transports[t].pacer.due <= now {
         e.send_waiting(t, now, mut tx)
-        e.sign(t, mut tx)
     }
     if e.transports[t].bwe.is_empty() { return }
     if e.transports[t].bwe[0].due <= now {
@@ -270,7 +269,7 @@ pub fn Engine.share(mut e: Engine, t: u64, now: u64) {
 
 /// Sends about `bytes` that nobody needs, to see whether the path can carry them. Repeating recent
 /// packets repairs a loss now and then, which bare padding never does.
-priv fn Engine.probe(mut e: Engine, t: u64, bytes: u64, now: u64, mut tx: Tx) {
+priv fn Engine.probe(mut e: Engine, t: u64, bytes: u64, now: u64, mut tx: Tx) needs { Crypt } {
     let .Some(d) = e.dest(t) else { return }
     let before = tx.at
     let id: u8 = 0
@@ -287,13 +286,12 @@ priv fn Engine.probe(mut e: Engine, t: u64, bytes: u64, now: u64, mut tx: Tx) {
         }
     }
     if id != 0 { while tx.at < before + bytes { e.pad(t, id, d, now, mut tx) } }
-    e.sign(t, mut tx)
     e.transports[t].sent.add(tx.at - before, now)
     e.transports[t].probe_sent.add(tx.at - before, now)
 }
 
 /// Sends one packet of nothing but padding.
-priv fn Engine.pad(mut e: Engine, t: u64, id: u8, d: Dest, now: u64, mut tx: Tx) {
+priv fn Engine.pad(mut e: Engine, t: u64, id: u8, d: Dest, now: u64, mut tx: Tx) needs { Crypt } {
     e.transports[t].padded += 1
     e.transports[t].numbered = e.transports[t].numbered.wrapping_add(1)
     let index = e.transports[t].padded

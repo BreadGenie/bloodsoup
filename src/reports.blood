@@ -18,7 +18,7 @@ fn Engine.has_reports(e: Engine, t: u64) -> bool {
 }
 
 /// Once a second: scores, receiver reports for what arrives and sender reports for what leaves.
-pub fn Engine.report(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+pub fn Engine.report(mut e: Engine, t: u64, now: u64, mut tx: Tx) needs { Crypt } {
     e.rtcp.clear()
     let blocks: u64 = 0
     for i in 0..e.transports[t].producers.len() {
@@ -33,6 +33,7 @@ pub fn Engine.report(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
                 blocks = 0
             }
             if blocks == 0 { put_empty_rr(mut e.rtcp, 1) }
+            e.producers[p.to_u64()].streams[s].log.slim()
             let old = e.producers[p.to_u64()].streams[s].score
             put_block(mut e.rtcp, mut e.producers[p.to_u64()].streams[s], e.producers[p.to_u64()].shape == TYPE_SIMULCAST, now)
             blocks += 1

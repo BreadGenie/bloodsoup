@@ -51,6 +51,8 @@ const rows = {
   'pub out 3 s': { plan: outage('pub', 3) },
   'pub out 10 s': { plan: outage('pub', 10), seconds: 25 },
   'start, loss 10%': { plan: '0 pub.up loss=10; 0 pub.down loss=10; 0 sub.up loss=10; 0 sub.down loss=10' },
+  'start, down 2M': { plan: '0 sub.down rate=2000 queue=100' },
+  'start, down 1M': { plan: '0 sub.down rate=1000 queue=100' },
   'start, down 500k': { plan: '0 sub.down rate=500 queue=100' },
   'ice restart, pub': { plan: '5 ice pub; 5 end', seconds: 14 },
   'ice restart, sub': { plan: '5 ice sub; 5 end', seconds: 14 },
@@ -107,7 +109,7 @@ const table = records => {
     // What Chromium took its uplink to carry before the condition began. Below 1500 the top layer starves.
     groups.get(key)[r.ours ? 'ours' : 'theirs'].push({ ...r.result, began: r.result.uplink?.[3] });
   }
-  const video = [['fps', 'fps', 1], ['kbit/s', 'kbps', 0], ['frozen s', 'frozen', 1], ['first s', 'first', 1], ['back s', 'recover', 1], ['full s', 'full', 1], ['resent up', 'upRepeated', 0], ['down', 'downRepeated', 0], ['keys up', 'upKeysAsked', 0], ['sound %', 'concealed', 1], ['width', 'width', 0], ['uplink', 'began', 0]];
+  const video = [['fps', 'fps', 1], ['kbit/s', 'kbps', 0], ['frozen s', 'frozen', 1], ['first s', 'first', 2], ['delay ms', 'delay', 0], ['1% over ms', 'late', 0], ['back s', 'recover', 1], ['full s', 'full', 1], ['resent up', 'upRepeated', 0], ['down', 'downRepeated', 0], ['keys up', 'upKeysAsked', 0], ['sound %', 'concealed', 1], ['width', 'width', 0], ['uplink', 'began', 0]];
   let head = '';
   for (const [key, g] of groups) {
     const [kind, row, sub] = key.split('|');

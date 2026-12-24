@@ -237,3 +237,38 @@ fn stun_error(request: [u8], code: u16, unknown: [u16], mut out: std.bytes.Bytes
         stun_put(mut out, STUN_UNKNOWN, ids[..2 * n])
     }
 }
+
+/// HMAC-SHA1 with the key's two blocks already absorbed.
+struct HmacSha1 {
+    inner: std.crypto.Sha1
+    outer: std.crypto.Sha1
+}
+
+fn HmacSha1.new(key: [u8]) -> HmacSha1 {
+    if key.len > 64 { return HmacSha1.new(std.crypto.sha1(key)) }
+    let pads: [u8; 128] = [0; 128]
+    for i in 0..64u64 {
+        let x: u8 = if i < key.len { key[i] } else { 0 }
+        pads[i] = x ^ 0x36
+        pads[64 + i] = x ^ 0x5c
+    }
+    let m = HmacSha1 { inner: std.crypto.Sha1.new(), outer: std.crypto.Sha1.new() }
+    m.inner.update(pads[..64])
+    m.outer.update(pads[64..])
+    std.mem.volatile_zero(mut pads)
+    m
+}
+
+/// The digest of `a`, `b` and `c` in a row.
+fn HmacSha1.sign(m: HmacSha1, a: [u8], b: [u8], c: [u8]) -> [u8; 20] {
+    let h = m.inner
+    h.update(a)
+    h.update(b)
+    h.update(c)
+    let digest: [u8; 20] = [0; 20]
+    h.finish_into(mut digest)
+    let o = m.outer
+    o.update(digest)
+    o.finish_into(mut digest)
+    digest
+}

@@ -13,6 +13,8 @@ const MISSING_MAX: u64 = 512
 pub const KEY_FRAME_INTERVAL_US: u64 = 500_000
 /// How much of a header, for which there are 320 bytes, may be extensions carried on.
 const MAX_EXT: u64 = 262
+/// What the logs of all streams may take together before none grows any more.
+const LOGS_MOST: u64 = 512 << 20
 /// A stream silent for this long counts as gone.
 const SILENT_US: u64 = 1_500_000
 /// A stream silent for this long, and not merely full of late packets, may go on under other numbers.
@@ -25,12 +27,12 @@ pub fn Engine.new(epoch: u64) -> Engine {
         routers: [], servers: [], sockets: [], transports: [], producers: [], consumers: [], data_producers: [],
         data_consumers: [], observers: [], touched: [], dirty: [], plain: std.bytes.Bytes.with_capacity(2048),
         ext: std.bytes.Bytes.with_capacity(256), descriptor: std.bytes.Bytes.with_capacity(64), rtcp: std.bytes.Bytes.with_capacity(2048),
-        sealed: std.bytes.Bytes.with_capacity(2048), timers: std.BinaryHeap.new(), links: [], channels: Channels.new(), shares: Shares.new(), events: [], arrived: 0, epoch, tag: epoch.to_u32(),
+        sealed: std.bytes.Bytes.with_capacity(2048), timers: std.BinaryHeap.new(), links: [], channels: Channels.new(), shares: Shares.new(), events: [], arrived: 0, epoch, tag: epoch.to_u32(), held_us: 0, unknown: 0, logged: 0,
     }
 }
 
 /// Takes one datagram that arrived on a plain or pipe transport's socket `s`.
-pub fn Engine.receive(mut e: Engine, s: u64, from_: Addr, data: [u8], now: u64, mut tx: Tx) {
+pub fn Engine.receive(mut e: Engine, s: u64, from_: Addr, data: [u8], now: u64, mut tx: Tx) needs { Crypt } {
     let t = e.sockets[s].transport.to_u64()
     let on_rtcp = e.sockets[s].rtcp
     let rtcp = is_rtcp(data)
@@ -57,7 +59,7 @@ pub fn Engine.receive(mut e: Engine, s: u64, from_: Addr, data: [u8], now: u64, 
 }
 
 /// Takes RTP or RTCP from a peer whose path ICE has vouched for.
-pub fn Engine.receive_media(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) {
+pub fn Engine.receive_media(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) needs { Crypt } {
     e.transports[t].received.add(data.len, now)
     // Nothing can be read before DTLS has agreed on keys.
     if e.transports[t].rx_key is .None { return }
@@ -121,7 +123,7 @@ priv fn Engine.learn(mut e: Engine, t: u64, rtcp: bool, from_: Addr, now: u64) {
 }
 
 /// Handles one RTP packet and returns whether it authenticated.
-pub fn Engine.receive_rtp(mut e: Engine, t: u64, data: [u8], now: u64) -> bool {
+pub fn Engine.receive_rtp(mut e: Engine, t: u64, data: [u8], now: u64) -> bool needs { Crypt } {
     // Applications and TCP peers can hand over more than a subscriber could be sent.
     if data.len > SLOT { return false }
     let .Some(h) = rtp_parse(data) else { return false }
@@ -273,7 +275,9 @@ priv fn Engine.ingest(mut e: Engine, t: u64, r: Route, h: Rtp, x: Exts, data: [u
         put_tag(mut e.ext, h.ext_two_byte && h.ext_len > 0, e.tag)
     }
     if e.producers[p].traces & (TRACE_KEY_FRAME | TRACE_RTP) != 0 { e.trace_arrival(p, h, x, data, info, r.rtx) }
-    e.producers[p].streams[s].log.put(seq, h, out_pt, e.plain.view_of()[start..len], e.ext.view_of(), dd, info, now)
+    let had = e.producers[p].streams[s].log.size()
+    e.producers[p].streams[s].log.put(seq, h, out_pt, e.plain.view_of()[start..len], e.ext.view_of(), dd, info, now, e.logged < LOGS_MOST)
+    e.logged += e.producers[p].streams[s].log.size() - had
     if e.producers[p].fresh.is_empty() { e.touched.push(r.producer) }
     e.producers[p].fresh.push((s.to_u32(), seq))
     if lost_too_much { e.want_key_frame(p, s, now) }
@@ -333,22 +337,27 @@ priv fn Engine.start_stream(mut e: Engine, p: u64, s: u64, pt: u8, now: u64) {
 /// where the dependency descriptor landed. MID, RID and congestion control belong to one hop and are
 /// left out.
 priv fn copy_exts(h: Rtp, x: Exts, data: [u8], descriptor: [u8], mut out: std.bytes.Bytes) -> (u8, u8) {
-    let dd: (u8, u8) = (0, 0)
+    // First, so that its place fits a byte whatever a publisher sends beside it.
+    let dd = copy_ext(h, EXT_DEPENDENCY, if descriptor.len > 0 { descriptor } else { x.of(EXT_DEPENDENCY, data) }, mut out)
     for uri in EXT_AUDIO_LEVEL..EXT_COUNT {
-        let value = if uri == EXT_DEPENDENCY && descriptor.len > 0 { descriptor } else { x.of(uri, data) }
-        let n = value.len
-        if n == 0 || out.len() + n + 2 > MAX_EXT { continue }
-        if h.ext_two_byte {
-            out.push_byte(uri.to_u8() + 1)
-            out.push_byte(n.to_u8())
-        } else {
-            out.push_byte(((uri.to_u8() + 1) << 4) | (n - 1).to_u8())
-        }
-        // The descriptor comes second at the latest, so its place always fits a byte.
-        if uri == EXT_DEPENDENCY { dd = (out.len().to_u8(), n.to_u8()) }
-        out.push_bytes(value)
+        if uri != EXT_DEPENDENCY { let _ = copy_ext(h, uri, x.of(uri, data), mut out) }
     }
     dd
+}
+
+/// Copies one extension, if there is one and it fits, and returns where it landed.
+priv fn copy_ext(h: Rtp, uri: u64, value: [u8], mut out: std.bytes.Bytes) -> (u8, u8) {
+    let n = value.len
+    if n == 0 || out.len() + n + 2 > MAX_EXT { return (0, 0) }
+    if h.ext_two_byte {
+        out.push_byte(uri.to_u8() + 1)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(((uri.to_u8() + 1) << 4) | (n - 1).to_u8())
+    }
+    let at = out.len()
+    out.push_bytes(value)
+    (at.to_u8(), n.to_u8())
 }
 
 priv fn put_tag(mut out: std.bytes.Bytes, two: bool, tag: u32) {
@@ -423,7 +432,7 @@ pub fn Engine.dest(e: Engine, t: u64) -> Option<Dest> {
 }
 
 /// Writes everything planned subscriber `i` is owed into `tx`.
-pub fn Engine.send_to(mut e: Engine, i: u64, now: u64, mut tx: Tx) {
+pub fn Engine.send_to(mut e: Engine, i: u64, now: u64, mut tx: Tx) needs { Crypt } {
     let t = e.dirty[i].to_u64()
     let to = e.dest(t)
     if to is .Some(d) {
@@ -438,24 +447,14 @@ pub fn Engine.send_to(mut e: Engine, i: u64, now: u64, mut tx: Tx) {
         }
         e.transports[t].sent.add(tx.at - before, now)
         e.transports[t].rtp_sent.add(tx.at - before, now)
-        e.sign(t, mut tx)
         if !e.transports[t].bwe.is_empty() { e.wake(t, std.num.min(e.transports[t].bwe[0].due, e.transports[t].pacer.due)) }
     }
     e.transports[t].pending.clear()
 }
 
-/// Signs what was written for a transport since the last time. Everything that calls
-/// [[write_sealed]] must end with this: HMAC-SHA1 is far cheaper for many packets at once.
-@inline
-fn Engine.sign(mut e: Engine, t: u64, mut tx: Tx) {
-    if tx.unsigned.is_empty() { return }
-    if e.transports[t].tx_key is .Some(k) { k.view().sign_rtp(mut tx.buf, tx.unsigned) }
-    tx.unsigned.clear()
-}
-
 /// Offers a consumer's stream `o` the batch. A pipe forwards every stream as it is; other consumers
 /// receive one, made from all of them.
-priv fn Engine.forward(mut e: Engine, c: u64, p: u64, o: u64, t: u64, d: Dest, now: u64, mut tx: Tx) {
+priv fn Engine.forward(mut e: Engine, c: u64, p: u64, o: u64, t: u64, d: Dest, now: u64, mut tx: Tx) needs { Crypt } {
     let pipe = e.consumers[c].shape == TYPE_PIPE
     for q in 0..e.producers[p].fresh.len() {
         let f = e.producers[p].fresh[q]
@@ -477,7 +476,7 @@ priv fn is_among(fresh: [(u32, u64)], stream: u32, seq: u64) -> bool {
 }
 
 /// Sends one packet if the consumer wants it, and returns how many after it must be offered again.
-priv fn Engine.offer(mut e: Engine, c: u64, p: u64, s: u64, o: u64, seq: u64, t: u64, d: Dest, now: u64, mut tx: Tx) -> u64 {
+priv fn Engine.offer(mut e: Engine, c: u64, p: u64, s: u64, o: u64, seq: u64, t: u64, d: Dest, now: u64, mut tx: Tx) -> u64 needs { Crypt } {
     let .Some(entry) = e.producers[p].streams[s].log.find(seq) else { return 0 }
     let pipe = e.consumers[c].shape == TYPE_PIPE
     let pick = if pipe {
@@ -508,7 +507,7 @@ priv fn Engine.offer(mut e: Engine, c: u64, p: u64, s: u64, o: u64, seq: u64, t:
 @inline
 fn Engine.write_media(
     mut e: Engine, c: u64, p: u64, s: u64, o: u64, entry: Entry, stretch: Stretch, out: u64, t: u64, d: Dest, now: u64, mut tx: Tx,
-) {
+) needs { Crypt } {
     let at = tx.at
     write_packet(mut e.producers[p].streams[s].log, entry, e.consumers[c], o, stretch, out, mut e.transports[t], d, now, mut tx)
     if tx.at > at {
@@ -609,7 +608,7 @@ fn put_be32(mut h: [u8; 320], at: u64, v: u32) {
 
 priv fn write_packet(
     mut log: Log, entry: Entry, c: Consumer, o: u64, stretch: Stretch, out: u64, mut t: Transport, d: Dest, now: u64, mut tx: Tx,
-) {
+) needs { Crypt } {
     let base = entry.pos % log.bytes.len() + HEADROOM
     let mid = base + entry.len.to_u64()
     stretch.patch_payload(entry.info, mut log.bytes[base..mid])
@@ -622,16 +621,15 @@ priv fn write_packet(
     t.note(stamp, write_sealed(h[..n], f.ssrc, out, log.bytes[base..mid], t, d, mut tx))
 }
 
-/// Encrypts one packet into `tx` and returns its size. [[Engine.sign]] completes it.
-fn write_sealed(h: [u8], ssrc: u32, index: u64, payload: [u8], t: Transport, d: Dest, mut tx: Tx) -> u64 {
+/// Encrypts one packet into `tx` and returns its size.
+fn write_sealed(h: [u8], ssrc: u32, index: u64, payload: [u8], t: Transport, d: Dest, mut tx: Tx) -> u64 needs { Crypt } {
     let n = h.len
     let total = n + payload.len + t.tag()
     let at = tx.reserve(total, d)
     let _ = std.slice.copy_bytes(mut tx.buf[at..at + n], h)
     if t.srtp {
         let .Some(k) = t.tx_key else { return 0 }
-        if !k.view().encrypt_rtp(h, ssrc, index, payload, mut tx.buf[at + n..at + total]) { return 0 }
-        if k.view().signs_apart() { tx.unsigned.push(Unsigned { at: at.to_u32(), len: (n + payload.len).to_u32(), roc: (index >> 16).to_u32() }) }
+        if !k.view().seal_rtp(h, ssrc, index, payload, mut tx.buf[at + n..at + total]) { return 0 }
     } else if payload.len > 0 {
         let _ = std.slice.copy_bytes(mut tx.buf[at + n..at + total], payload)
     }
@@ -652,9 +650,13 @@ priv fn rtx_pt_of(c: Consumer, pt: u8) -> u8 {
 }
 
 /// Writes a packet a consumer was sent once more, straight from the shared log, if it is still there.
-fn Engine.repeat(mut e: Engine, c: u64, o: u64, seq16: u16, d: Dest, now: u64, mut tx: Tx) {
+fn Engine.repeat(mut e: Engine, c: u64, o: u64, seq16: u16, d: Dest, now: u64, mut tx: Tx) needs { Crypt } {
     let out = extend_seq(e.consumers[c].outs[o].sel.top_out, seq16)
-    let .Some(found) = e.consumers[c].outs[o].sel.unmap(out) else { return }
+    let .Some(found) = e.consumers[c].outs[o].sel.unmap(out) else {
+        // Nobody was sent numbers above the last one, whatever is asked.
+        if out <= e.consumers[c].outs[o].sel.top_out { e.unknown += 1 }
+        return
+    }
     let stretch = found.0
     let p = e.consumers[c].producer.to_u64()
     let t = e.consumers[c].transport.to_u64()
@@ -690,7 +692,7 @@ fn Engine.repeat(mut e: Engine, c: u64, o: u64, seq16: u16, d: Dest, now: u64, m
 /// Sends a logged packet as RTX: its original number goes in the spare bytes before its payload.
 priv fn write_rtx(
     mut log: Log, entry: Entry, c: Consumer, stretch: Stretch, seq16: u16, f: Face, mut t: Transport, d: Dest, now: u64, mut tx: Tx,
-) {
+) needs { Crypt } {
     let base = entry.pos % log.bytes.len()
     let mid = base + HEADROOM + entry.len.to_u64()
     log.bytes[base] = (seq16 >> 8).to_u8()
@@ -725,7 +727,7 @@ priv fn Transport.is_new_rtcp(mut t: Transport, ssrc: u32, index: u64) -> bool {
 }
 
 /// Handles one compound RTCP packet and returns whether it authenticated.
-pub fn Engine.receive_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) -> bool {
+pub fn Engine.receive_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) -> bool needs { Crypt } {
     e.rtcp.clear()
     if e.transports[t].srtp {
         let index: Option<u32> = .None
@@ -741,7 +743,6 @@ pub fn Engine.receive_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: 
     let items: Vec<Rtcp> = []
     rtcp_each(e.rtcp) { item => items.push(item) }
     for item in items { e.handle_rtcp(t, item, now, mut tx) }
-    e.sign(t, mut tx)
     true
 }
 
@@ -749,7 +750,7 @@ pub fn Engine.receive_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: 
 /// machine it can be less than the clock tells.
 priv fn trip_us(rtt: u32) -> u64 { std.num.max(rtt, 1).to_u64() * 1_000_000 / 65536 }
 
-priv fn Engine.handle_rtcp(mut e: Engine, t: u64, item: Rtcp, now: u64, mut tx: Tx) {
+priv fn Engine.handle_rtcp(mut e: Engine, t: u64, item: Rtcp, now: u64, mut tx: Tx) needs { Crypt } {
     match item {
         .Sender { ssrc, ntp, rtp, packets, octets } => {
             let .Some(r) = find_route(e.transports[t].routes, ssrc) else { return }
@@ -845,13 +846,13 @@ priv fn Engine.handle_rtcp(mut e: Engine, t: u64, item: Rtcp, now: u64, mut tx: 
 }
 
 /// Sends an application's own RTCP packet, for direct transports.
-pub fn Engine.inject_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) {
+pub fn Engine.inject_rtcp(mut e: Engine, t: u64, data: [u8], now: u64, mut tx: Tx) needs { Crypt } {
     e.transports[t].received.add(data.len, now)
     if is_rtcp(data) { let _ = e.receive_rtcp(t, data, now, mut tx) }
 }
 
 /// Seals and queues the compound packet in `e.rtcp`.
-fn Engine.send_rtcp(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+fn Engine.send_rtcp(mut e: Engine, t: u64, now: u64, mut tx: Tx) needs { Crypt } {
     // The empty report is there for peers that want every packet to begin with one (RFC 3550 section
     // 6.1). Few do, and applications look for a request in the first place.
     let whole = e.rtcp.view_of()
@@ -892,7 +893,7 @@ pub fn Engine.wake(mut e: Engine, t: u64, at: u64) {
 pub fn Engine.due(e: Engine) -> u64 { if e.timers.peek_view() is .Some(top) { top.value.0 } else { std.u64.MAX } }
 
 /// Runs the timers that are due.
-pub fn Engine.tick(mut e: Engine, now: u64, mut tx: Tx) {
+pub fn Engine.tick(mut e: Engine, now: u64, mut tx: Tx) needs { Crypt } {
     loop {
         let at = e.due()
         if at == std.u64.MAX { return }
@@ -923,7 +924,7 @@ priv fn Engine.is_stale(e: Engine, at: u64, who: u32) -> bool {
     !e.transports[who.to_u64()].live || e.transports[who.to_u64()].due != at
 }
 
-priv fn Engine.run_timers(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+priv fn Engine.run_timers(mut e: Engine, t: u64, now: u64, mut tx: Tx) needs { Crypt } {
     for i in 0..e.transports[t].producers.len() {
         let p = e.transports[t].producers[i].to_u64()
         for s in 0..e.producers[p].streams.len() {

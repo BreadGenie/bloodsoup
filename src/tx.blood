@@ -21,11 +21,9 @@ pub struct Tx {
     /// Who the last run belongs to.
     owner: u32
     pub packets: u64
-    /// Packets that still lack their tag.
-    unsigned: Vec<Unsigned>
 }
 
-pub fn Tx.new() -> Tx { Tx { buf: Vec.zeroed_u8(1 << 16), runs: [], streams: [], at: 0, owner: 0, packets: 0, unsigned: [] } }
+pub fn Tx.new() -> Tx { Tx { buf: Vec.zeroed_u8(1 << 16), runs: [], streams: [], at: 0, owner: 0, packets: 0 } }
 
 pub fn Tx.clear(mut tx: Tx) {
     tx.at = 0

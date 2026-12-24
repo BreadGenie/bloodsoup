@@ -23,7 +23,7 @@ pub fn Engine.want_key_frame(mut e: Engine, p: u64, s: u64, now: u64) {
     e.wake(e.producers[p].transport.to_u64(), at)
 }
 
-fn Engine.ask_key_frame(mut e: Engine, p: u64, s: u64, now: u64, mut tx: Tx) {
+fn Engine.ask_key_frame(mut e: Engine, p: u64, s: u64, now: u64, mut tx: Tx) needs { Crypt } {
     e.producers[p].streams[s].ask_at = 0
     e.producers[p].streams[s].asked_us = now
     if e.producers[p].feeds[s].state.format.has_key_frames() { e.producers[p].streams[s].unanswered += 1 }
@@ -54,7 +54,7 @@ fn first_ask(s: Stream, patience: u64) -> u64 {
     if m.sent_us == 0 { 0 } else { m.sent_us + patience }
 }
 
-fn Engine.retry_nacks(mut e: Engine, p: u64, s: u64, now: u64, mut tx: Tx) {
+fn Engine.retry_nacks(mut e: Engine, p: u64, s: u64, now: u64, mut tx: Tx) needs { Crypt } {
     let patience = e.transports[e.producers[p].transport.to_u64()].patience()
     // After a second or so a key frame is the quicker repair.
     let tries = std.num.clamp(NACK_RETRY_MOST_US / patience, 3, NACK_TRIES).to_u32()

@@ -8,7 +8,7 @@
 bloodsoup is a drop-in replacement for [mediasoup](https://mediasoup.org)'s media worker, written in [Blood](https://blood-lang.org). It used less CPU and memory in our loopback tests. Your app, mediasoup's Node library and your clients stay the same.
 
 > [!WARNING]
-> Blood is pre-alpha. Nobody has audited bloodsoup's cryptography. Use it only for calls you can afford to lose.
+> Blood is pre-alpha. Nobody has audited bloodsoup, and it has never carried production traffic. Use it only for calls you can afford to lose.
 
 [Build the worker](#build), then start your app with it from the repo root.
 
@@ -22,24 +22,36 @@ bloodsoup has only run on Linux x86-64. It compiles for ARM64 but has never run 
 
 ## Results
 
-We ran the same traffic through mediasoup 3.32.1 on loopback with AES-GCM, changing only the worker. We divided each worker's CPU time by the number of packets received.
+We ran the same traffic through mediasoup 3.32.1 on loopback with AES-GCM, changing only the worker. Packets arrive one at a time, about as browsers send them. We divided each worker's CPU time by the number of packets received.
 
-| Publishers × subscribers | mediasoup | bloodsoup | CPU reduction | Memory (mediasoup → bloodsoup) |
-| --- | --- | --- | --- | --- |
-| 4 × 4, video | 44.3 µs | 15.6 µs | 2.8× less | 19.2 → 6.3 MB |
-| 10 × 10, video | 36.1 µs | 11.3 µs | 3.2× less | 42.3 → 7.6 MB |
-| 10 × 10, audio | 38.7 µs | 27.0 µs | 1.4× less | 22.8 → 6.2 MB |
-| 1 × 60, video | 32.4 µs | 7.0 µs | 4.6× less | 44.8 → 7.6 MB |
-| 20 × 30, video | 18.1 µs, lost 23% | 8.7 µs, lost none | 2.1× less | 127 → 11.5 MB |
-| 1 × 300, video | 21.7 µs, lost 43% | 6.2 µs, lost none | 3.5× less | 119 → 11.9 MB |
+| Publishers × subscribers | mediasoup | bloodsoup | CPU reduction | Slowest 1% of packets | Memory |
+| --- | --- | --- | --- | --- | --- |
+| 4 × 4, video | 54.7 µs | 39.1 µs | 1.4× less | 0.7 → 1.5 ms | 19.2 → 9.2 MB |
+| 10 × 10, video | 38.9 µs | 28.8 µs | 1.4× less | 2.5 → 2.5 ms | 42.3 → 10.7 MB |
+| 10 × 10, audio | 41.0 µs | 27.3 µs | 1.5× less | 1.8 → 1.5 ms | 22.8 → 9.1 MB |
+| 1 × 60, video | 33.7 µs | 26.0 µs | 1.3× less | 4.5 → 3.4 ms | 44.8 → 10.7 MB |
+| 20 × 30, video | 15.8 µs, lost 22% | 13.5 µs, lost none | 1.2× less | 1,315 → 4.8 ms | 136 → 14.7 MB |
+| 1 × 300, video | 19.2 µs, lost 36% | 12.3 µs, lost none | 1.6× less | 735 → 19 ms | 125 → 15.8 MB |
 
-These are medians of seven rounds, alternating workers on a busy machine with 8 virtual cores. Trust the ratios more than the times. With a dedicated core, mediasoup would lose fewer packets.
+The last two columns read mediasoup → bloodsoup. "Slowest 1%" is the time from publisher to subscriber that 99% of packets stay under.
 
-bloodsoup uses 5.0 MB at idle versus mediasoup's 11.2 MB. Its binary is 1.2 MB versus 9.7 MB. bloodsoup uses the system's OpenSSL for DTLS. mediasoup ships its own.
+bloodsoup saves the most when a whole video frame arrives at once, as from another server. That is its best case:
+
+| Whole frames at once | mediasoup | bloodsoup | CPU reduction |
+| --- | --- | --- | --- |
+| 4 × 4 | 45.1 µs | 16.5 µs | 2.7× less |
+| 10 × 10 | 37.8 µs | 12.8 µs | 3.0× less |
+| 1 × 60 | 32.4 µs | 7.6 µs | 4.3× less |
+| 20 × 30 | 16.2 µs, lost 14% | 9.1 µs, lost none | 1.8× less |
+| 1 × 300 | 18.0 µs, lost 31% | 6.4 µs, lost none | 2.8× less |
+
+These are medians of seven rounds, alternating workers on a shared machine with 8 virtual cores. Trust the ratios more than the times. With a dedicated core, mediasoup would lose fewer packets. Nothing here was measured on a real network card.
+
+bloodsoup uses 5.0 MB at idle versus mediasoup's 11.2 MB. Its binary is 1.1 MB versus 9.7 MB. bloodsoup uses the system's OpenSSL for DTLS and SRTP. mediasoup ships its own.
 
 ## How it works
 
-bloodsoup reads the packets already waiting on a socket and stores them once per stream. It then sends each subscriber's packets together using UDP segmentation offload (GSO). It never waits for a batch to fill.
+bloodsoup reads the packets already waiting on a socket and stores them once per stream. It then sends each subscriber's packets together using UDP segmentation offload (GSO). It never waits for a batch to fill, so a lightly loaded worker saves less.
 
 [Design and benchmark method](docs/design.md)
 
@@ -80,7 +92,7 @@ node tools/soak.cjs $MS/mediasoup build/bloodsoup-worker 10
 # mediasoup-client, esbuild and playwright.
 node tools/browser.cjs $MS build/bloodsoup-worker codec=vp9 mode=svc
 
-# Compare CPU and memory over five rounds per worker.
+# Compare CPU, delay and memory over five rounds per worker. room:burst sends whole frames at once.
 clang -O2 -o build/load bench/load.c -lcrypto -lpthread
 node bench/run.cjs $MS/mediasoup "$PWD/build/load" room 5 \
   mediasoup=$MS/mediasoup/worker/out/Release/mediasoup-worker bloodsoup="$PWD/build/bloodsoup-worker"

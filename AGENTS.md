@@ -30,7 +30,7 @@ tools/sanitize.sh                                                      # native/
 ## Rules
 
 - **Write original code.** Work from RFCs, the FlatBuffers schemas and mediasoup's documented behaviour. Do not translate mediasoup, libwebrtc or dcSCTP source.
-- **Protocol modules are pure.** No sockets, no clock, no randomness: take `now` in microseconds and random bytes as arguments. Only `native/` and `src/main.blood` touch the system.
+- **Protocol modules are pure.** No sockets, no clock, no randomness: take `now` in microseconds and random bytes as arguments. Only `native/` and `src/main.blood` touch the system. SRTP's ciphers are the `Crypt` service: what seals or opens packets `needs { Crypt }`, and its tests `provide { Crypt }`.
 - **Never trap on input.** Slicing, indexing and `+ - *` are checked and a trap kills every call in the worker. Check lengths before reading. Use `wrapping_add` and friends for wire arithmetic. Every parser needs a test that feeds it random and truncated bytes.
 - **Nothing on the per-packet path allocates or scans** transports, producers or packets.
 - Comments say why, not what. Names are plain words. No dead options.

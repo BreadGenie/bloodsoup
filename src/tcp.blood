@@ -22,7 +22,7 @@ pub fn Control.accept(mut c: Control, s: u64, now: u64) needs { Io } {
 }
 
 /// Reads what connection `s` has for us and handles each whole packet.
-pub fn Control.read_stream(mut c: Control, s: u64, mut room: [u8], now: u64, mut tx: Tx) needs { Io, Ssl } {
+pub fn Control.read_stream(mut c: Control, s: u64, mut room: [u8], now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     let n = Io.read(c.engine.sockets[s].fd, mut room)
     if n < 0 {
         c.lose_path(s, now, mut tx)
@@ -36,6 +36,7 @@ pub fn Control.read_stream(mut c: Control, s: u64, mut room: [u8], now: u64, mut
     let at: u64 = 0
     let from_ = c.engine.sockets[s].remote
     while tcp_frame(inbox.view_of()[at..]) is .Some(len) {
+        Io.doing(DOING_PACKET, len.to_u32(), inbox.view_of()[at + 2..at + 2 + len])
         c.receive(s, from_, inbox.view_of()[at + 2..at + 2 + len], now, mut tx)
         if tx.at >= SEND_AT { c.send(mut tx) }
         at += 2 + len
@@ -46,7 +47,7 @@ pub fn Control.read_stream(mut c: Control, s: u64, mut room: [u8], now: u64, mut
 
 /// Sends everything queued.
 pub fn Control.send(mut c: Control, mut tx: Tx) needs { Io } {
-    if tx.runs.len() > 0 { let _ = Io.udp_send(tx.buf, tx.runs, tx.runs.len().to_u32()) }
+    if tx.runs.len() > 0 { Io.udp_send(tx.buf, tx.runs, tx.runs.len().to_u32(), mut c.health.tally) }
     if tx.streams.len() > 0 { c.send_streams(tx) }
     tx.clear()
 }

@@ -119,7 +119,7 @@ priv fn Control.listen_all(mut c: Control, b: [u8], t: Table, i: u64, mut socket
     }
 }
 
-pub fn Control.close_server(mut c: Control, v: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+pub fn Control.close_server(mut c: Control, v: u64, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     while c.engine.servers[v].transports.len() > 0 { c.close_transport(c.engine.servers[v].transports[0].to_u64(), now, mut tx) }
     for s in 0..c.engine.sockets.len() {
         if c.engine.sockets[s].live && c.engine.sockets[s].server == v.to_u32() { c.close_socket(s) }
@@ -258,7 +258,7 @@ pub fn Control.put_rtc_stats(mut c: Control, out: u64, t: u64) needs { Io, Ssl }
     c.fb.set_u8(out, 4, c.rtcs[r].dtls.state().to_fbs())
 }
 
-pub fn Control.connect_webrtc(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64, mut tx: Tx) needs { Io, Ssl } fails { Refused } {
+pub fn Control.connect_webrtc(mut c: Control, b: [u8], arg: Table, t: u64, res: u64, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } fails { Refused } {
     let params = arg.child(b, 0)
     // The digest browsers and mediasoup agree on; any other will do without it.
     let pick: Option<(DtlsHash, str)> = .None
@@ -302,7 +302,7 @@ pub fn Control.restart_ice(mut c: Control, t: u64, res: u64, now: u64) needs { I
 }
 
 /// Takes one packet that arrived on socket or connection `s`.
-pub fn Control.receive(mut c: Control, s: u64, from_: Addr, data: [u8], now: u64, mut tx: Tx) needs { Io, Ssl } {
+pub fn Control.receive(mut c: Control, s: u64, from_: Addr, data: [u8], now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     let t = c.engine.sockets[s].transport
     let path = Path { sock: s.to_u32(), remote: from_ }
     if t == NONE {
@@ -339,7 +339,7 @@ priv fn Control.knows_path(c: Control, t: u64, path: Path) -> bool {
 }
 
 /// Handles STUN and DTLS.
-priv fn Control.receive_link(mut c: Control, t: u64, path: Path, data: [u8], now: u64, mut tx: Tx) needs { Io, Ssl } {
+priv fn Control.receive_link(mut c: Control, t: u64, path: Path, data: [u8], now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     let r = c.engine.transports[t].rtc.to_u64()
     if r == NO_RTC { return }
     if is_stun(data) {
@@ -399,7 +399,7 @@ priv fn Control.forget_paths(mut c: Control, t: u64, now: u64) {
     if v != NONE && !c.rtcs[r].ice.dropped_ufrag.is_empty() { let _ = c.engine.servers[v.to_u64()].ufrags.remove(c.rtcs[r].ice.dropped_ufrag) }
 }
 
-priv fn Control.apply_ice(mut c: Control, t: u64, change: IceChange, now: u64, mut tx: Tx) needs { Io, Ssl } {
+priv fn Control.apply_ice(mut c: Control, t: u64, change: IceChange, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     let r = c.engine.transports[t].rtc.to_u64()
     if r == NO_RTC { return }
     c.forget_paths(t, now)
@@ -428,7 +428,7 @@ priv fn Control.apply_ice(mut c: Control, t: u64, change: IceChange, now: u64, m
 }
 
 /// Starts the handshake once there is a path and a role, and sends what it has to say.
-priv fn Control.run_dtls(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+priv fn Control.run_dtls(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     let r = c.engine.transports[t].rtc.to_u64()
     if r == NO_RTC { return }
     if c.rtcs[r].role == DTLS_AUTO || c.rtcs[r].dtls.state() != .New || c.rtcs[r].ice.selected is .None { return }
@@ -438,7 +438,7 @@ priv fn Control.run_dtls(mut c: Control, t: u64, now: u64, mut tx: Tx) needs { I
 }
 
 /// Acts on a change of the DTLS state.
-priv fn Control.apply_dtls(mut c: Control, t: u64, before: DtlsState, after: DtlsState, now: u64) needs { Ssl } {
+priv fn Control.apply_dtls(mut c: Control, t: u64, before: DtlsState, after: DtlsState, now: u64) needs { Ssl, Crypt } {
     if before == after { return }
     let r = c.engine.transports[t].rtc.to_u64()
     if r == NO_RTC { return }
@@ -447,10 +447,9 @@ priv fn Control.apply_dtls(mut c: Control, t: u64, before: DtlsState, after: Dtl
     if after == .Connected {
         let ok = false
         if c.rtcs[r].dtls.srtp_keys() is .Some(k) {
-            let ours = Srtp.with_suite(k.suite, k.local()) catch { _ => return }
-            let theirs = Srtp.with_suite(k.suite, k.remote()) catch { _ => return }
-            c.engine.transports[t].tx_key = .Some(Box.new(move ours))
-            c.engine.transports[t].rx_key = .Some(Box.new(move theirs))
+            c.engine.transports[t].send_with(Srtp.new(k.suite, k.local(), .Out))
+            c.engine.transports[t].receive_with(Srtp.new(k.suite, k.remote(), .In))
+            if c.engine.transports[t].tx_key is .None || c.engine.transports[t].rx_key is .None { return }
             c.engine.transports[t].suite = k.suite.to_fbs()
             ok = true
         }
@@ -458,8 +457,8 @@ priv fn Control.apply_dtls(mut c: Control, t: u64, before: DtlsState, after: Dtl
         if ok { c.engine.opened(t, now) } else { c.engine.start_sctp(t, now) }
     } else if after == .Failed || after == .Closed {
         if after == .Failed { c.engine.log(LOG_WARN, "dtls", "DTLS failed in transport ${c.engine.transports[t].id}: ${c.rtcs[r].dtls.reason()}") }
-        c.engine.transports[t].tx_key = .None
-        c.engine.transports[t].rx_key = .None
+        c.engine.transports[t].send_with(.None)
+        c.engine.transports[t].receive_with(.None)
     }
 }
 
@@ -497,7 +496,7 @@ priv fn Control.arm_link(mut c: Control, t: u64, now: u64) needs { Ssl } {
 }
 
 /// Runs everything that is due.
-pub fn Control.tick(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl } {
+pub fn Control.tick(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     c.engine.tick(now, mut tx)
     for t_ in std.mem.replace(mut c.engine.links, []) {
         let t = t_.to_u64()
@@ -510,10 +509,11 @@ pub fn Control.tick(mut c: Control, now: u64, mut tx: Tx) needs { Io, Ssl } {
         c.flush_dtls(t, now, mut tx)
     }
     c.flush_channels(now, mut tx)
+    c.drop_strangers(now)
 }
 
 /// Tells the transports that used connection `s` that it is gone.
-pub fn Control.lose_path(mut c: Control, s: u64, now: u64, mut tx: Tx) needs { Io, Ssl } {
+pub fn Control.lose_path(mut c: Control, s: u64, now: u64, mut tx: Tx) needs { Io, Ssl, Crypt } {
     let t = c.engine.sockets[s].transport
     let v = c.engine.sockets[s].server
     if v != NONE { t = c.engine.servers[v.to_u64()].find_path(Path { sock: s.to_u32(), remote: c.engine.sockets[s].remote }) }
@@ -530,17 +530,23 @@ pub fn Control.add_stranger(mut c: Control, s: u64, now: u64) {
     c.strangers.push_back((s.to_u32(), now))
 }
 
-/// Closes connections that never showed whose they are. Runs when new ones arrive, which is when
-/// it matters.
+/// When the oldest connection that has not shown whose it is has had its time.
+pub fn Control.stranger_due(c: Control) -> u64 {
+    if c.strangers.front() is .Some(x) { x.1 + STRANGER_US + 1 } else { std.u64.MAX }
+}
+
+/// Closes connections that never showed whose they are.
 pub fn Control.drop_strangers(mut c: Control, now: u64) needs { Io } {
     loop {
         let first = (NONE, 0u64)
         if c.strangers.front() is .Some(x) { first = (x.0, x.1) } else { return }
-        if now <= first.1 + STRANGER_US && c.strangers.len() <= STRANGERS_MAX { return }
-        let _ = c.strangers.pop_front()
         let x = c.engine.sockets[first.0.to_u64()]
-        // It may have become known, or its slot something else's.
-        if x.live && x.kind == SOCKET_STREAM && !x.known && x.opened == first.1 { c.close_socket(first.0.to_u64()) }
+        // It may have become known, or its slot something else's. That goes before its time, so that
+        // it wakes nobody.
+        let still = x.live && x.kind == SOCKET_STREAM && !x.known && x.opened == first.1
+        if still && now <= first.1 + STRANGER_US && c.strangers.len() <= STRANGERS_MAX { return }
+        let _ = c.strangers.pop_front()
+        if still { c.close_socket(first.0.to_u64()) }
     }
 }
 

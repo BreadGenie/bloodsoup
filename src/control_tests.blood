@@ -38,14 +38,14 @@ priv fn Desk.ask(mut d: Desk, method: u8, target: str, fields: u64) -> u64 {
 }
 
 /// Sends the request and returns whether it was accepted.
-priv fn Desk.send(mut d: Desk, now: u64) -> bool needs { Io, Ssl } {
+priv fn Desk.send(mut d: Desk, now: u64) -> bool needs { Io, Ssl, Crypt } {
     d.c.outbox.clear()
     let _ = d.c.handle(d.f.finish()[4..], now, mut d.tx)
     let b = d.c.outbox.view_of()[4..]
     fb_root(b).child(b, 1).flag(b, 1)
 }
 
-priv fn Desk.router(mut d: Desk) -> bool needs { Io, Ssl } {
+priv fn Desk.router(mut d: Desk) -> bool needs { Io, Ssl, Crypt } {
     d.f.set_bytes(d.ask(METHOD_CREATE_ROUTER, "", 1), 0, "router")
     d.send(0)
 }
@@ -57,7 +57,7 @@ priv fn put_listen(mut f: Fb, info: u64) {
     let _ = f.set_table(info, 6, 2)
 }
 
-priv fn Desk.server(mut d: Desk) -> bool needs { Io, Ssl } {
+priv fn Desk.server(mut d: Desk) -> bool needs { Io, Ssl, Crypt } {
     let body = d.ask(METHOD_CREATE_SERVER, "", 2)
     d.f.set_bytes(body, 0, "server")
     let list = d.f.set_vec(body, 1, 1)
@@ -67,10 +67,10 @@ priv fn Desk.server(mut d: Desk) -> bool needs { Io, Ssl } {
 }
 
 /// A WebRTC transport on the server.
-priv fn Desk.webrtc(mut d: Desk, id: str) -> bool needs { Io, Ssl } { d.webrtc_with(id, []) }
+priv fn Desk.webrtc(mut d: Desk, id: str) -> bool needs { Io, Ssl, Crypt } { d.webrtc_with(id, []) }
 
 /// The same with some fields of its options set.
-priv fn Desk.webrtc_with(mut d: Desk, id: str, options: [(u64, u8)]) -> bool needs { Io, Ssl } {
+priv fn Desk.webrtc_with(mut d: Desk, id: str, options: [(u64, u8)]) -> bool needs { Io, Ssl, Crypt } {
     let body = d.ask(METHOD_CREATE_WEBRTC_ON_SERVER, "router", 2)
     d.f.set_bytes(body, 0, id)
     let opt = d.f.set_table(body, 1, 8)
@@ -93,7 +93,7 @@ priv fn Desk.connection(mut d: Desk, port: u16, now: u64) -> u64 needs { Io } {
 }
 
 /// Sends a connectivity check for transport `t` over connection `s`.
-priv fn Desk.check(mut d: Desk, s: u64, t: u64, now: u64) needs { Io, Ssl } {
+priv fn Desk.check(mut d: Desk, s: u64, t: u64, now: u64) needs { Io, Ssl, Crypt } {
     let r = d.c.engine.transports[t].rtc.to_u64()
     let out = std.bytes.Bytes.new()
     stun_begin(mut out, 1, hex("2112a442b7e7a701bc34d686fa87dfae"))
@@ -106,7 +106,7 @@ priv fn Desk.check(mut d: Desk, s: u64, t: u64, now: u64) needs { Io, Ssl } {
     d.c.receive(s, peer, out, now, mut d.tx)
 }
 
-priv fn Desk.close(mut d: Desk, id: str, now: u64) -> bool needs { Io, Ssl } {
+priv fn Desk.close(mut d: Desk, id: str, now: u64) -> bool needs { Io, Ssl, Crypt } {
     d.f.set_bytes(d.ask(METHOD_CLOSE_TRANSPORT, "router", 1), 0, id)
     d.send(now)
 }
@@ -118,7 +118,7 @@ priv fn Desk.streams(d: Desk) -> u64 {
 }
 
 test "a transport's TCP connections close with it, unless another took them over" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server() && d.webrtc("a") && d.webrtc("b")
         let first = d.connection(5001, 10)
@@ -134,7 +134,7 @@ test "a transport's TCP connections close with it, unless another took them over
 }
 
 test "a peer cannot pile up TCP connections" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server() && d.webrtc("a")
         // ICE keeps a few of the connections that prove themselves, and the others count as strangers.
@@ -154,8 +154,43 @@ test "a peer cannot pile up TCP connections" {
     }
 }
 
-test "an application that stops reading does not make the worker's memory grow" {
+test "a stranger goes when its time is up, also when nobody new comes" {
+    provide { Io, Ssl, Crypt } {
+        let d = Desk.new()
+        assert d.router() && d.server() && d.webrtc("a")
+        let _ = d.connection(5000, 10)
+        assert d.c.stranger_due() == 11 + STRANGER_US
+        d.c.tick(10 + STRANGER_US, mut d.tx)
+        assert d.streams() == 1
+        d.c.tick(d.c.stranger_due(), mut d.tx)
+        assert d.streams() == 0 && d.c.stranger_due() == std.u64.MAX
+        // One that left by itself wakes nobody later.
+        d.c.close_socket(d.connection(5001, 20))
+        d.c.tick(30, mut d.tx)
+        assert d.c.stranger_due() == std.u64.MAX
+    }
+}
+
+test "the log hears of datagrams lost here, and of nothing while all is quiet" {
     provide { Io, Ssl } {
+        let d = Desk.new()
+        d.c.report_health(1000)
+        assert d.c.engine.events.is_empty()
+        d.c.health.tally.sent = 70
+        d.c.report_health(2000)
+        assert d.c.engine.events.is_empty()
+        d.c.report_health(11_000_000)
+        assert d.c.engine.events.len() == 1 && d.c.engine.events[0] is .Log { level: LOG_DEBUG, .. }
+        d.c.health.tally.full = 3
+        d.c.report_health(22_000_000)
+        assert d.c.engine.events.len() == 2 && d.c.engine.events[1] is .Log { level: LOG_WARN, .. }
+        d.c.report_health(33_000_000)
+        assert d.c.engine.events.len() == 2
+    }
+}
+
+test "an application that stops reading does not make the worker's memory grow" {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server() && d.webrtc("a")
         for _ in 0..200u64 {
@@ -182,7 +217,7 @@ test "an application that stops reading does not make the worker's memory grow" 
 
 test "damaged requests are refused or ignored, never fatal" (seed: u64) {
     let rng = std.rand.seeded(seed)
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server()
         for round in 0..400u64 {
@@ -211,21 +246,23 @@ test "damaged requests are refused or ignored, never fatal" (seed: u64) {
 }
 
 test "bitrate is divided anew when a consumer closes" {
-    let d = Desk.new()
-    d.c.engine = test_room(1, false)?
-    d.c.engine.transports[1].limits.bwe = true
-    d.c.engine.transports[1].estimate()
-    assert d.c.engine.due() == std.u64.MAX
-    d.c.close_consumer(0, 1000)
-    assert d.c.engine.due() < 1_000_000
-    d.c.engine.tick(1_000_000, mut d.tx)
-    assert d.c.engine.due() == std.u64.MAX
+    provide { Crypt } {
+        let d = Desk.new()
+        d.c.engine = test_room(1, false)?
+        d.c.engine.transports[1].limits.bwe = true
+        d.c.engine.transports[1].estimate()
+        assert d.c.engine.due() == std.u64.MAX
+        d.c.close_consumer(0, 1000)
+        assert d.c.engine.due() < 1_000_000
+        d.c.engine.tick(1_000_000, mut d.tx)
+        assert d.c.engine.due() == std.u64.MAX
+    }
 }
 
 /// Asks transport "t1" for a consumer that has the given SSRCs.
-priv fn Desk.consume(mut d: Desk, id: str, ssrc: u32, rtx: u32) -> bool needs { Io, Ssl } { d.consume_as(id, ssrc, rtx, TYPE_SIMPLE, "") }
+priv fn Desk.consume(mut d: Desk, id: str, ssrc: u32, rtx: u32) -> bool needs { Io, Ssl, Crypt } { d.consume_as(id, ssrc, rtx, TYPE_SIMPLE, "") }
 
-priv fn Desk.consume_as(mut d: Desk, id: str, ssrc: u32, rtx: u32, shape: u8, mid: str) -> bool needs { Io, Ssl } {
+priv fn Desk.consume_as(mut d: Desk, id: str, ssrc: u32, rtx: u32, shape: u8, mid: str) -> bool needs { Io, Ssl, Crypt } {
     let body = d.ask(METHOD_CONSUME, "t1", 9)
     d.f.set_bytes(body, 0, id)
     d.f.set_bytes(body, 1, "p")
@@ -257,8 +294,26 @@ priv fn Desk.consume_as(mut d: Desk, id: str, ssrc: u32, rtx: u32, shape: u8, mi
     d.send(0)
 }
 
+test "nothing waits any longer for a consumer that closed" {
+    provide { Crypt } {
+        let d = Desk.new()
+        d.c.engine = test_room(2, true)?
+        let t = d.c.engine.consumers[0].transport.to_u64()
+        d.c.engine.consumers[1].transport = t.to_u32()
+        for k in 0..2u32 {
+            d.c.engine.transports[t].pacer.repeats.push_back(Repeat { consumer: k, ssrc: 900, stream: 0, seq: 1 })
+            d.c.engine.transports[t].pacer.held.push_back(Held { consumer: k, stream: 0, ssrc: 900, size: 100, out: 1, by: 0 })
+            d.c.engine.transports[t].pacer.waiting += 100
+        }
+        d.c.close_consumer(0, 0)
+        assert d.c.engine.transports[t].pacer.repeats.len() == 1
+        assert d.c.engine.transports[t].pacer.held.len() == 1
+        assert d.c.engine.transports[t].pacer.waiting == 100
+    }
+}
+
 test "only packets whose arrival is reported are numbered" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         for reports in [false, true] {
             let d = Desk.new()
             d.reports = reports
@@ -272,7 +327,7 @@ test "only packets whose arrival is reported are numbered" {
 }
 
 test "no SSRC is used twice under one SRTP key" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         d.c.engine = test_room(1, false)?
         d.c.name("t1", .Transport, 1)
@@ -290,7 +345,7 @@ test "no SSRC is used twice under one SRTP key" {
 }
 
 /// Asks transport "t0" for a video producer with an SSRC, an RTX SSRC and a scalability mode for each encoding.
-priv fn Desk.produce(mut d: Desk, id: str, encodings: [(u32, u32, str)], pt: u8, ext: u8) -> bool needs { Io, Ssl } {
+priv fn Desk.produce(mut d: Desk, id: str, encodings: [(u32, u32, str)], pt: u8, ext: u8) -> bool needs { Io, Ssl, Crypt } {
     let body = d.ask(METHOD_PRODUCE, "t0", 7)
     d.f.set_bytes(body, 0, id)
     d.f.set_u8(body, 1, KIND_VIDEO)
@@ -317,7 +372,7 @@ priv fn Desk.produce(mut d: Desk, id: str, encodings: [(u32, u32, str)], pt: u8,
 }
 
 test "a producer or a consumer that cannot work is refused" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         d.c.engine = test_room(1, false)?
         d.c.name("t0", .Transport, 0)
@@ -336,7 +391,7 @@ test "a producer or a consumer that cannot work is refused" {
 }
 
 /// A plain transport with SCTP whose messages have at most 1000 bytes. Its ports start at `low`.
-priv fn Desk.plain(mut d: Desk, id: str, comedia: bool, low: u16) -> bool needs { Io, Ssl } {
+priv fn Desk.plain(mut d: Desk, id: str, comedia: bool, low: u16) -> bool needs { Io, Ssl, Crypt } {
     let body = d.ask(METHOD_CREATE_PLAIN, "router", 2)
     d.f.set_bytes(body, 0, id)
     let opt = d.f.set_table(body, 1, 7)
@@ -355,7 +410,7 @@ priv fn Desk.plain(mut d: Desk, id: str, comedia: bool, low: u16) -> bool needs 
     d.send(0)
 }
 
-priv fn Desk.connect(mut d: Desk, id: str, port: u16) -> bool needs { Io, Ssl } {
+priv fn Desk.connect(mut d: Desk, id: str, port: u16) -> bool needs { Io, Ssl, Crypt } {
     let body = d.ask(METHOD_PLAIN_CONNECT, id, 4)
     d.f.set_bytes(body, 0, HERE)
     d.f.set_u16(body, 1, port)
@@ -363,14 +418,14 @@ priv fn Desk.connect(mut d: Desk, id: str, port: u16) -> bool needs { Io, Ssl } 
 }
 
 test "a port range that starts at 0 is refused" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && !d.plain("a", false, 0) && d.plain("a", false, 20_000)
     }
 }
 
 test "a connect() meant for another kind of transport is refused" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server() && d.webrtc("a") && d.plain("b", false, 20_000)
         d.f.set_bytes(d.ask(METHOD_CREATE_DIRECT, "router", 2), 0, "c")
@@ -386,7 +441,7 @@ test "a connect() meant for another kind of transport is refused" {
 }
 
 test "with comedia the peer's packets say where it is, before and after connect()" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.plain("a", true, 20_000) && d.plain("b", true, 20_000)
         d.c.engine.transports[0].remote = test_addr(7000)
@@ -397,7 +452,7 @@ test "with comedia the peer's packets say where it is, before and after connect(
 }
 
 test "the lower limit of a bitrate may be above the upper one, which wins" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.plain("a", false, 20_000)
         d.c.engine.transports[0].limits.bwe = true
@@ -410,7 +465,7 @@ test "the lower limit of a bitrate may be above the upper one, which wins" {
 }
 
 /// Asks for a data producer on stream `stream`, or with `of` for a data consumer of that producer.
-priv fn Desk.data(mut d: Desk, t: str, id: str, of: str, stream: u16, limits: [u64]) -> bool needs { Io, Ssl } {
+priv fn Desk.data(mut d: Desk, t: str, id: str, of: str, stream: u16, limits: [u64]) -> bool needs { Io, Ssl, Crypt } {
     let method = if of == "" { METHOD_PRODUCE_DATA } else { METHOD_CONSUME_DATA }
     let body = d.ask(method, t, 8)
     d.f.set_bytes(body, 0, id)
@@ -432,7 +487,7 @@ fn test_data_consumer() -> DataConsumer {
     }
 }
 
-priv fn Desk.say(mut d: Desk, id: str, size: u64) -> bool needs { Io, Ssl } {
+priv fn Desk.say(mut d: Desk, id: str, size: u64) -> bool needs { Io, Ssl, Crypt } {
     let body = d.ask(METHOD_DATA_SEND, id, 2)
     d.f.set_u32(body, 0, 53)
     d.f.set_bytes(body, 1, Vec.filled(size, 1u8))
@@ -469,7 +524,7 @@ priv fn Desk.carry(mut d: Desk, now: u64) -> Vec<u8> needs { Io, Ssl } {
 }
 
 test "an association waits for a data channel, and what is sent too early waits for the association" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.plain("a", false, 20_000) && d.plain("b", false, 20_000)
         let port_a = d.c.engine.sockets[0].local.port
@@ -497,7 +552,7 @@ test "an association waits for a data channel, and what is sent too early waits 
 }
 
 test "a data consumer's threshold outlives a peer that restarts" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.plain("a", false, 20_000) && d.plain("b", false, 20_000)
         let port_a = d.c.engine.sockets[0].local.port
@@ -524,7 +579,7 @@ test "a data consumer's threshold outlives a peer that restarts" {
 }
 
 test "a transport takes a server's sockets that its options allow, and prefers those it is told to" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server()
         // The server has UDP alone. Field 3 enables that, field 5 prefers it, and field 6 prefers TCP.
@@ -541,7 +596,7 @@ test "a transport takes a server's sockets that its options allow, and prefers t
 }
 
 test "a peer that leaves the DTLS role open is the server" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server() && d.webrtc("a")
         let dtls = d.f.set_table(d.ask(METHOD_WEBRTC_CONNECT, "a", 1), 0, 2)
@@ -571,7 +626,7 @@ priv fn Desk.told(d: Desk) -> Vec<(u8, u8)> {
 }
 
 /// Carries DTLS between connection `s` and `peer` until neither has more to say.
-priv fn Desk.shake(mut d: Desk, s: u64, mut peer: Dtls, now: u64) needs { Io, Ssl } {
+priv fn Desk.shake(mut d: Desk, s: u64, mut peer: Dtls, now: u64) needs { Io, Ssl, Crypt } {
     for _ in 0..10 {
         for run in d.tx.streams.clone() {
             let at = run.off.to_u64()
@@ -588,7 +643,7 @@ priv fn Desk.shake(mut d: Desk, s: u64, mut peer: Dtls, now: u64) needs { Io, Ss
 }
 
 test "keys and data channels wait for the right certificate, and the application hears of that first" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         for right in [true, false] {
             let d = Desk.new()
             assert d.router() && d.server() && d.webrtc("a")
@@ -631,7 +686,7 @@ test "keys and data channels wait for the right certificate, and the application
 }
 
 test "a data channel closed by the application closes at the browser too" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.plain("a", false, 20_000) && d.plain("b", false, 20_000)
         let port_a = d.c.engine.sockets[0].local.port
@@ -646,7 +701,7 @@ test "a data channel closed by the application closes at the browser too" {
 }
 
 test "what is sent after the browser closed a data channel does not reach the next one" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.plain("a", false, 20_000) && d.plain("b", false, 20_000)
         let port_a = d.c.engine.sockets[0].local.port
@@ -671,7 +726,7 @@ test "what is sent after the browser closed a data channel does not reach the ne
 }
 
 test "both sides reset a channel's stream once, whoever closes it first" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.plain("a", false, 20_000) && d.plain("b", false, 20_000)
         let port_a = d.c.engine.sockets[0].local.port
@@ -709,7 +764,7 @@ test "both sides reset a channel's stream once, whoever closes it first" {
 }
 
 test "a peer has at least as long to show that it is there as a browser takes" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server() && d.webrtc_with("a", [(7, 1)]) && d.webrtc_with("b", [(7, 0)])
         for t in 0..2u64 {
@@ -728,7 +783,7 @@ test "a peer has at least as long to show that it is there as a browser takes" {
 }
 
 test "closing every transport leaves none" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         assert d.router() && d.server() && d.webrtc("a") && d.plain("b", false, 20_000) && d.webrtc("c")
         d.c.close_transports(1000, mut d.tx)
@@ -738,7 +793,7 @@ test "closing every transport leaves none" {
 }
 
 /// The publisher of [[test_room]] with two VP8 layers, and one consumer that gets the best.
-priv fn Desk.simulcast(mut d: Desk) fails { std.crypto.AeadError } {
+priv fn Desk.simulcast(mut d: Desk) needs { Crypt } fails { std.Malformed } {
     d.c.engine = test_room(1, false)?
     for t in 0..2u64 {
         d.c.engine.transports[t].srtp = false
@@ -753,7 +808,7 @@ priv fn Desk.simulcast(mut d: Desk) fails { std.crypto.AeadError } {
 }
 
 /// Has the publisher send a frame of one packet in every layer.
-priv fn Desk.frames(mut d: Desk, seq: u8, key: bool, now: u64) {
+priv fn Desk.frames(mut d: Desk, seq: u8, key: bool, now: u64) needs { Crypt } {
     for s in 0..2u8 {
         let b = Vec.zeroed_u8(112)
         let _ = std.slice.copy_bytes(mut b[..19], [0x80, 96, 0, seq, 0, 0, seq, 0, 0, 0, 0, 7 + s, 0x10, if key { 0 } else { 1 }, 0, 0, 0x9d, 1, 0x2a])
@@ -774,31 +829,33 @@ priv fn Desk.news(mut d: Desk) -> str {
 }
 
 test "a consumer that gets nothing has no layers, and the application is told" {
-    let d = Desk.new()
-    d.simulcast()?
-    d.frames(1, true, 1000)
-    assert d.c.engine.consumers[0].outs[0].sel.layers() is .Some(_) && d.news() == "l"
-    d.c.pause_consumer(0, true, 2000)
-    assert d.c.engine.consumers[0].outs[0].sel.layers() is .None && d.news() == "l"
-    d.c.pause_consumer(0, false, 3000)
-    d.frames(2, true, 4000)
-    assert d.c.engine.consumers[0].outs[0].sel.layers() is .Some(_) && d.news() == "l"
-    // The layers go first, so that the application never sees some for a producer that is paused.
-    d.c.pause_producer(0, true, 5000)
-    assert d.c.engine.consumers[0].outs[0].sel.layers() is .None && d.news() == "lp"
-    d.c.pause_producer(0, false, 6000)
-    d.frames(3, true, 7000)
-    assert d.c.engine.consumers[0].outs[0].sel.layers() is .Some(_) && d.news() == "pl"
-    // Its publisher stops without a word.
-    for ms in 7..6000u64 { d.c.engine.tick(ms * 1000, mut d.tx) }
-    assert d.c.engine.consumers[0].outs[0].sel.layers() is .None && d.news() == "l"
-    // And goes on where it was.
-    d.frames(4, false, 6_000_000)
-    assert d.c.engine.consumers[0].outs[0].sel.layers() is .Some(_) && d.news() == "l"
+    provide { Crypt } {
+        let d = Desk.new()
+        d.simulcast()?
+        d.frames(1, true, 1000)
+        assert d.c.engine.consumers[0].outs[0].sel.layers() is .Some(_) && d.news() == "l"
+        d.c.pause_consumer(0, true, 2000)
+        assert d.c.engine.consumers[0].outs[0].sel.layers() is .None && d.news() == "l"
+        d.c.pause_consumer(0, false, 3000)
+        d.frames(2, true, 4000)
+        assert d.c.engine.consumers[0].outs[0].sel.layers() is .Some(_) && d.news() == "l"
+        // The layers go first, so that the application never sees some for a producer that is paused.
+        d.c.pause_producer(0, true, 5000)
+        assert d.c.engine.consumers[0].outs[0].sel.layers() is .None && d.news() == "lp"
+        d.c.pause_producer(0, false, 6000)
+        d.frames(3, true, 7000)
+        assert d.c.engine.consumers[0].outs[0].sel.layers() is .Some(_) && d.news() == "pl"
+        // Its publisher stops without a word.
+        for ms in 7..6000u64 { d.c.engine.tick(ms * 1000, mut d.tx) }
+        assert d.c.engine.consumers[0].outs[0].sel.layers() is .None && d.news() == "l"
+        // And goes on where it was.
+        d.frames(4, false, 6_000_000)
+        assert d.c.engine.consumers[0].outs[0].sel.layers() is .Some(_) && d.news() == "l"
+    }
 }
 
 test "a pipe consumer's statistics tell of the streams it is made of" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         d.c.engine = test_room(1, false)?
         d.c.name("t1", .Transport, 1)
@@ -817,7 +874,7 @@ test "a pipe consumer's statistics tell of the streams it is made of" {
 }
 
 test "a producer's statistics count every repeat" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         d.c.engine = test_room(1, false)?
         d.c.engine.transports[0].srtp = false
@@ -835,7 +892,7 @@ test "a producer's statistics count every repeat" {
 }
 
 test "without anything to tell from, no incoming bitrate is made up" {
-    provide { Io, Ssl } {
+    provide { Io, Ssl, Crypt } {
         let d = Desk.new()
         d.c.engine = test_room(1, false)?
         d.c.name("t0", .Transport, 0)

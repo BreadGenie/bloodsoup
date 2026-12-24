@@ -27,7 +27,6 @@ struct Repeat {
 struct Held {
     consumer: u32
     stream: u32
-    /// Tells whether that is still the same consumer, since its SSRC is not used twice.
     ssrc: u32
     size: u32
     out: u64
@@ -108,10 +107,29 @@ fn Engine.ask_repeat(mut e: Engine, t: u64, c: u64, o: u64, seq: u16, now: u64) 
     e.transports[t].pacer.repeats.push_back(Repeat { consumer: c.to_u32(), ssrc: e.consumers[c].outs[o].ssrc, stream: o.to_u16(), seq })
 }
 
+/// Drops what waits for a consumer that closes. Without SRTP another may take its place under the
+/// same SSRC, and must not be sent the rest.
+fn Engine.forget_waiting(mut e: Engine, c: u64) {
+    let t = e.consumers[c].transport.to_u64()
+    for _ in 0..e.transports[t].pacer.repeats.len() {
+        if e.transports[t].pacer.repeats.pop_front() is .Some(r) && r.consumer.to_u64() != c { e.transports[t].pacer.repeats.push_back(r) }
+    }
+    for _ in 0..e.transports[t].pacer.held.len() {
+        let .Some(h) = e.transports[t].pacer.held.pop_front() else { break }
+        if h.consumer.to_u64() == c {
+            e.transports[t].pacer.waiting -= h.size.to_u64()
+        } else {
+            e.transports[t].pacer.held.push_back(h)
+        }
+    }
+}
+
 /// Sends what the path can take by now of what waits.
-fn Engine.send_waiting(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
+fn Engine.send_waiting(mut e: Engine, t: u64, now: u64, mut tx: Tx) needs { Crypt } {
     e.transports[t].pacer.due = std.u64.MAX
     let .Some(d) = e.dest(t) else {
+        // Marked as waiting they would be refused for ever.
+        while e.transports[t].pacer.repeats.pop_front() is .Some(r) { e.drop_repeat(t, r) }
         e.transports[t].pacer = Pacer.new()
         return
     }
@@ -129,6 +147,7 @@ fn Engine.send_waiting(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
             return
         }
         e.transports[t].pacer.waiting -= h.size.to_u64()
+        e.held_us = std.num.max(e.held_us, (now + HELD_MOST_US / 2).saturating_sub(h.by))
         let size = e.send_held(t, h, d, now, mut tx)
         // The path may have turned out to be free after all, and then none of it needs to wait.
         let pace = e.transports[t].pacer.pace
@@ -142,8 +161,16 @@ fn Engine.send_waiting(mut e: Engine, t: u64, now: u64, mut tx: Tx) {
     e.wake(t, e.transports[t].pacer.due)
 }
 
+/// Forgets a repeat that will not go out, so that it can be asked for again.
+priv fn Engine.drop_repeat(mut e: Engine, t: u64, r: Repeat) {
+    let c = r.consumer.to_u64()
+    let o = r.stream.to_u64()
+    if e.consumers[c].transport.to_u64() != t || o >= e.consumers[c].outs.len() || e.consumers[c].outs[o].ssrc != r.ssrc { return }
+    e.consumers[c].outs[o].forget_repeat(extend_seq(e.consumers[c].outs[o].sel.top_out, r.seq))
+}
+
 /// Returns how many bytes that took.
-priv fn Engine.send_again(mut e: Engine, t: u64, r: Repeat, d: Dest, now: u64, mut tx: Tx) -> u64 {
+priv fn Engine.send_again(mut e: Engine, t: u64, r: Repeat, d: Dest, now: u64, mut tx: Tx) -> u64 needs { Crypt } {
     let c = r.consumer.to_u64()
     let o = r.stream.to_u64()
     // It may have closed since, and another have its place.
@@ -167,11 +194,14 @@ priv fn Engine.send_again(mut e: Engine, t: u64, r: Repeat, d: Dest, now: u64, m
 }
 
 /// Returns how many bytes that took.
-priv fn Engine.send_held(mut e: Engine, t: u64, h: Held, d: Dest, now: u64, mut tx: Tx) -> u64 {
+priv fn Engine.send_held(mut e: Engine, t: u64, h: Held, d: Dest, now: u64, mut tx: Tx) -> u64 needs { Crypt } {
     let c = h.consumer.to_u64()
     let o = h.stream.to_u64()
     if o >= e.consumers[c].outs.len() || e.consumers[c].outs[o].ssrc != h.ssrc || e.consumers[c].transport.to_u64() != t { return 0 }
-    let .Some(found) = e.consumers[c].outs[o].sel.unmap(h.out) else { return 0 }
+    let .Some(found) = e.consumers[c].outs[o].sel.unmap(h.out) else {
+        e.unknown += 1
+        return 0
+    }
     let p = e.consumers[c].producer.to_u64()
     let s = if e.consumers[c].shape == TYPE_PIPE { o } else { found.0.stream() }
     let .Some(entry) = e.producers[p].streams[s].log.find(found.1) else { return 0 }

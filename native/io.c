@@ -16,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -203,27 +204,67 @@ int32_t soup_udp_recv(int32_t fd, uint8_t *buf, uint32_t stride, uint32_t *lens,
     return n;
 }
 
-static int gso_ok = 1;
+static int use_gso = 1;
 
-static void send_run_plain(const uint8_t *buf, const soup_run *r) {
+// What became of the datagrams, counted since the start.
+typedef struct {
+    uint64_t sent;
+    // Lost because the socket was full, or because the system refused them for another reason.
+    uint64_t full, refused;
+    // Runs the kernel would not cut, sent one datagram at a time.
+    uint64_t split;
+    // Sends of 1, 2 to 3, 4 to 7, and 8 or more datagrams.
+    uint64_t sizes[4];
+} soup_tally;
+
+static uint32_t datagrams(const soup_run *r) { return r->seg ? (r->len + r->seg - 1) / r->seg : 1; }
+
+static void count_send(soup_tally *t, uint32_t n) {
+    t->sent += n;
+    t->sizes[n < 2 ? 0 : n < 4 ? 1 : n < 8 ? 2 : 3]++;
+}
+
+static void count_loss(soup_tally *t, uint32_t n, int e) {
+    if (e == EAGAIN || e == ENOBUFS) t->full += n;
+    else t->refused += n;
+}
+
+static void send_run_plain(const uint8_t *buf, const soup_run *r, soup_tally *t) {
     struct sockaddr_storage ss;
     socklen_t sl = to_sockaddr(&r->to, &ss);
     for (uint32_t o = 0; o < r->len; o += r->seg) {
         uint32_t left = r->len - o;
-        (void)!sendto(r->fd, buf + r->off + o, left < r->seg ? left : r->seg, MSG_DONTWAIT, (void *)&ss, sl);
+        ssize_t n;
+        do n = sendto(r->fd, buf + r->off + o, left < r->seg ? left : r->seg, MSG_DONTWAIT, (void *)&ss, sl);
+        while (n < 0 && errno == EINTR);
+        if (n >= 0) count_send(t, 1);
+        else count_loss(t, 1, errno);
     }
 }
 
-// Sends every run and returns how many were dropped. Media is never queued behind a full socket:
-// a late packet is worth less than a lost one, and NACK recovers the ones that matter.
-int32_t soup_udp_send(const uint8_t *buf, const soup_run *runs, uint32_t count) {
-    int32_t dropped = 0;
+// How often in a row a socket may be full before the rest of a batch is given up. It drains
+// while we try, so the first refusal says little.
+#define FULL_MOST 4
+
+// Sends every run. Media is never queued behind a full socket: a late packet is worth less than a
+// lost one, and NACK recovers the ones that matter.
+void soup_udp_send(const uint8_t *buf, const soup_run *runs, uint32_t count, soup_tally *tally) {
+    int full = 0;
     for (uint32_t at = 0; at < count;) {
         struct mmsghdr m[BATCH];
         struct iovec iov[BATCH];
         struct sockaddr_storage ss[BATCH];
         union { char b[CMSG_SPACE(sizeof(uint16_t))]; struct cmsghdr align; } ctl[BATCH];
         int fd = runs[at].fd, n = 0;
+        if (at > 0 && runs[at - 1].fd != fd) full = 0;
+        if (full >= FULL_MOST) {
+            count_loss(tally, datagrams(&runs[at++]), EAGAIN);
+            continue;
+        }
+        if (!use_gso) {
+            send_run_plain(buf, &runs[at++], tally);
+            continue;
+        }
         for (; n < BATCH && at + n < count && runs[at + n].fd == fd; n++) {
             const soup_run *r = &runs[at + n];
             iov[n] = (struct iovec){(void *)(buf + r->off), r->len};
@@ -240,26 +281,22 @@ int32_t soup_udp_send(const uint8_t *buf, const soup_run *runs, uint32_t count) 
                 memcpy(CMSG_DATA(c), &seg, sizeof seg);
             }
         }
-        if (!gso_ok) {
-            for (int i = 0; i < n; i++) send_run_plain(buf, &runs[at + i]);
-            at += n;
-            continue;
-        }
         int sent = sendmmsg(fd, m, (unsigned)n, MSG_DONTWAIT);
         if (sent > 0) {
+            for (int i = 0; i < sent; i++) count_send(tally, datagrams(&runs[at + i]));
             at += (uint32_t)sent;
+            full = 0;
         } else if (errno == EINTR) {
             continue;
         } else if ((errno == EIO || errno == EINVAL || errno == EMSGSIZE || errno == EOPNOTSUPP) && runs[at].len > runs[at].seg) {
-            // One peer's path may be too narrow, which older kernels call EINVAL. The others mean no GSO at all.
-            gso_ok = errno == EINVAL || errno == EMSGSIZE;
-            send_run_plain(buf, &runs[at++]);
+            // This peer's path is too narrow, or its network device cannot cut runs. Others may be fine.
+            tally->split++;
+            send_run_plain(buf, &runs[at++], tally);
         } else {
-            at++;
-            dropped++;
+            full = errno == EAGAIN ? full + 1 : 0;
+            count_loss(tally, datagrams(&runs[at++]), errno);
         }
     }
-    return dropped;
 }
 
 int32_t soup_epoll_open(void) { return epoll_create1(EPOLL_CLOEXEC); }
@@ -275,17 +312,24 @@ int32_t soup_epoll_mod(int32_t ep, int32_t fd, uint32_t token, uint32_t writable
     return epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev) < 0 ? -errno : 0;
 }
 
+// Listens to a pipe, or leaves what it brings where it is.
+int32_t soup_epoll_hear(int32_t ep, int32_t fd, uint32_t token, int32_t on) {
+    struct epoll_event ev = {.events = on ? EPOLLIN : 0, .data.u32 = token};
+    return epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev) < 0 ? -errno : 0;
+}
+
 // Waits for room to write in a pipe, or stops waiting.
 int32_t soup_epoll_room(int32_t ep, int32_t fd, uint32_t token, int32_t on) {
     struct epoll_event ev = {.events = EPOLLOUT, .data.u32 = token};
     return epoll_ctl(ep, on ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, fd, &ev) < 0 ? -errno : 0;
 }
 
+// Negative only when waiting can never work again.
 int32_t soup_epoll_wait(int32_t ep, uint32_t *tokens, int32_t timeout_ms) {
     struct epoll_event ev[BATCH];
     int n = epoll_wait(ep, ev, BATCH, timeout_ms);
     for (int i = 0; i < n; i++) tokens[i] = ev[i].data.u32;
-    return n < 0 ? 0 : n;
+    return n >= 0 ? n : errno == EINTR ? 0 : -errno;
 }
 
 // Channel pipes. Reading returns -1 at end of stream and 0 when there is nothing to read.
@@ -307,11 +351,76 @@ static int nonblocking(int fd) {
     return fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 ? -errno : 0;
 }
 
+// What the worker is busy with, for its last words. Of a packet only the first bytes, which are never
+// encrypted media and never a key.
+enum { DOING_TIMERS, DOING_PACKET, DOING_REQUEST, DOING_SENDS };
+static struct { uint32_t what, detail, head_len; uint8_t head[12]; } doing;
+
+void soup_doing(uint32_t what, uint32_t detail, const uint8_t *data, size_t len) {
+    doing.what = what;
+    doing.detail = detail;
+    doing.head_len = len < sizeof doing.head ? (uint32_t)len : sizeof doing.head;
+    memcpy(doing.head, data, doing.head_len);
+}
+
+static char *put_text(char *at, const char *text) { while (*text) *at++ = *text++; return at; }
+
+static char *put_number(char *at, uint32_t n) {
+    char digits[10];
+    int count = 0;
+    do digits[count++] = (char)('0' + n % 10); while (n /= 10);
+    while (count) *at++ = digits[--count];
+    return at;
+}
+
+// Runs in signal handlers, so it calls nothing but write().
+static void last_words(void) {
+    char text[160], *at = put_text(text, "bloodsoup died ");
+    switch (doing.what) {
+    case DOING_PACKET:
+        at = put_number(put_text(at, "on a packet of "), doing.detail);
+        at = put_text(at, " bytes that begins ");
+        for (uint32_t i = 0; i < doing.head_len; i++) {
+            *at++ = "0123456789abcdef"[doing.head[i] >> 4];
+            *at++ = "0123456789abcdef"[doing.head[i] & 15];
+        }
+        break;
+    case DOING_REQUEST: at = put_number(put_text(at, "on a message from the application, method "), doing.detail); break;
+    case DOING_SENDS: at = put_text(at, "sending media"); break;
+    default: at = put_text(at, "running timers, or idle");
+    }
+    *at++ = '\n';
+    (void)!write(STDERR_FILENO, text, (size_t)(at - text));
+}
+
+// Blood ends a program that broke one of its rules here, after saying which and where.
+#define TRAPPED 101
+__attribute__((noreturn)) void _exit(int code) {
+    if (code == TRAPPED) last_words();
+    for (;;) syscall(SYS_exit_group, code);
+}
+
+static void on_fatal(int sig) {
+    last_words();
+    // The handler is gone by now, so this ends us as it would have.
+    raise(sig);
+}
+
+static void hear_fatal_signals(void) {
+    static uint8_t stack[16 << 10];
+    stack_t own = {.ss_sp = stack, .ss_size = sizeof stack};
+    sigaltstack(&own, NULL);
+    struct sigaction a = {.sa_handler = on_fatal, .sa_flags = SA_RESETHAND | SA_ONSTACK};
+    const int fatal[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+    for (size_t i = 0; i < sizeof fatal / sizeof *fatal; i++) sigaction(fatal[i], &a, NULL);
+}
+
 int32_t soup_setup(int32_t rfd, int32_t wfd) {
-    if (getenv("BLOODSOUP_NO_GSO")) gso_ok = 0;
+    if (getenv("BLOODSOUP_NO_GSO")) use_gso = 0;
     // The signals mediasoup's worker ignores; `soup_stop_fd` tells of those that end it.
     const int ignored[] = {SIGPIPE, SIGHUP, SIGALRM, SIGUSR1, SIGUSR2};
     for (size_t i = 0; i < sizeof ignored / sizeof *ignored; i++) signal(ignored[i], SIG_IGN);
+    hear_fatal_signals();
     spare_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     int e = nonblocking(rfd);
     return e ? e : nonblocking(wfd);

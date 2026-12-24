@@ -33,6 +33,28 @@ pub struct Run {
     pub to: Addr
 }
 
+/// What became of the datagrams handed to the kernel, counted since the start.
+@derive(Copy)
+@repr(C)
+pub struct Tally {
+    pub sent: u64
+    /// Lost to a full socket, or refused for another reason.
+    pub full: u64
+    pub refused: u64
+    /// Runs the kernel would not cut into datagrams.
+    pub split: u64
+    /// Sends of 1, 2 to 3, 4 to 7, and 8 or more datagrams.
+    pub sizes: [u64; 4]
+}
+
+pub fn Tally.new() -> Tally { Tally { sent: 0, full: 0, refused: 0, split: 0, sizes: [0; 4] } }
+
+/// As in `native/io.c`.
+pub const DOING_TIMERS: u32 = 0
+pub const DOING_PACKET: u32 = 1
+pub const DOING_REQUEST: u32 = 2
+pub const DOING_SENDS: u32 = 3
+
 pub extern service Io {
     fn addr_parse(text: [u8], port: u32, mut out: Addr) -> i32 = "soup_addr_parse"
     fn addr_text(a: Addr, mut out: [u8]) -> i32 = "soup_addr_text"
@@ -42,15 +64,18 @@ pub extern service Io {
     fn tcp_send(fd: i32, buf: [u8]) -> i32 = "soup_tcp_send"
     fn close(fd: i32) -> i32 = "soup_close"
     fn udp_recv(fd: i32, @ptr mut buf: [u8], stride: u32, @ptr mut lens: [u32], @ptr mut from_: [Addr], @ptr mut when: [u64]) -> i32 = "soup_udp_recv"
-    fn udp_send(@ptr buf: [u8], @ptr runs: [Run], count: u32) -> i32 = "soup_udp_send"
+    fn udp_send(@ptr buf: [u8], @ptr runs: [Run], count: u32, mut tally: Tally) = "soup_udp_send"
     fn epoll_open() -> i32 = "soup_epoll_open"
     fn epoll_add(ep: i32, fd: i32, token: u32) -> i32 = "soup_epoll_add"
     fn epoll_mod(ep: i32, fd: i32, token: u32, writable: u32) -> i32 = "soup_epoll_mod"
     fn epoll_room(ep: i32, fd: i32, token: u32, on: i32) -> i32 = "soup_epoll_room"
+    fn epoll_hear(ep: i32, fd: i32, token: u32, on: i32) -> i32 = "soup_epoll_hear"
     fn epoll_wait(ep: i32, @ptr mut tokens: [u32], timeout_ms: i32) -> i32 = "soup_epoll_wait"
     fn read(fd: i32, mut buf: [u8]) -> i32 = "soup_read"
     fn write(fd: i32, buf: [u8]) -> i32 = "soup_write"
     fn setup(rfd: i32, wfd: i32) -> i32 = "soup_setup"
+    /// Notes what comes next, one of `DOING_…`, for the worker's last words should it die of it.
+    fn doing(what: u32, detail: u32, data: [u8]) = "soup_doing"
     fn stop_fd() -> i32 = "soup_stop_fd"
     fn now_us() -> u64 = "soup_now_us"
     fn wall_us() -> u64 = "soup_wall_us"

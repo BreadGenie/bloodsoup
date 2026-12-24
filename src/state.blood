@@ -397,6 +397,7 @@ pub struct Transport {
     pub srtp: bool
     pub suite: u8
     pub master: Vec<u8>
+    /// Set these through [[Transport.send_with]] and [[Transport.receive_with]].
     pub tx_key: Option<Box<Srtp>>
     pub rx_key: Option<Box<Srtp>>
     pub rtcp_out: u32
@@ -481,6 +482,20 @@ pub fn Transport.new(kind: u8, move id: str, router: u32, limits: Limits) -> Tra
         sctp_params: .None, sctp: [], sctp_state: 0, sctp_ready: false, sctp_streams: (0, 0), half_closed: [], stirred: false, data_in: [], data_out: [], traces: 0, bwe: [], traced: 0, numbered: 0, padded: 0,
         share_at: std.u64.MAX, pacer: Pacer.new(), rtt_us: 0, peer_clock: (0, 0, 0), arrivals: [], inflow: [], timed: false, whole_rtcp: false, heard: 0, pending: [], due: std.u64.MAX, next_rtcp: 0, link_due: std.u64.MAX,
     }
+}
+
+/// Has a transport seal what it sends with `key`, or with none. The key before it is freed.
+pub fn Transport.send_with(mut t: Transport, move key: Option<Srtp>) needs { Crypt } {
+    if t.tx_key is .Some(old) { old.view().free() }
+    t.tx_key = .None
+    if move key is .Some(k) { t.tx_key = .Some(Box.new(move k)) }
+}
+
+/// The same for what it receives.
+pub fn Transport.receive_with(mut t: Transport, move key: Option<Srtp>) needs { Crypt } {
+    if t.rx_key is .Some(old) { old.view().free() }
+    t.rx_key = .None
+    if move key is .Some(k) { t.rx_key = .Some(Box.new(move k)) }
 }
 
 /// Index of the route for `ssrc`, or of where it would go.
@@ -584,4 +599,19 @@ pub struct Engine {
     pub epoch: u64
     /// The last number given to a packet of a producer that wants them.
     pub tag: u32
+    /// The longest a packet waited in a pacer since the worker last said so.
+    pub held_us: u64
+    /// Numbers since then that no stretch was left to explain.
+    pub unknown: u64
+    /// About how many bytes the logs take: what [[Engine.log_bytes]] last found, and growth since.
+    pub logged: u64
+}
+
+/// Bytes the logs of all streams take.
+pub fn Engine.log_bytes(e: Engine) -> u64 {
+    let n: u64 = 0
+    for p in e.producers {
+        if p.live { for s in p.streams { n += s.log.size() } }
+    }
+    n
 }

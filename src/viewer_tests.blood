@@ -22,7 +22,7 @@ struct Viewer {
     every: u64
 }
 
-fn viewer_of(low: u64, high: u64, audio: bool) -> Viewer fails { std.crypto.AeadError } {
+fn viewer_of(low: u64, high: u64, audio: bool) -> Viewer needs { Crypt } fails { std.Malformed } {
     let e = test_room(1, true)?
     for t in 0..2u64 { without_srtp(mut e.transports[t]) }
     e.transports[1].limits.bwe = true
@@ -50,7 +50,7 @@ fn viewer_number(b: [u8]) -> Option<u16> {
     got
 }
 
-fn Viewer.picture(mut w: Viewer, s: u64, key: bool, now: u64) {
+fn Viewer.picture(mut w: Viewer, s: u64, key: bool, now: u64) needs { Crypt } {
     let left = if key { 6 * w.bytes[s] } else { w.bytes[s] }
     let first = true
     while left > 0 {
@@ -87,7 +87,7 @@ fn Viewer.carry(mut w: Viewer, now: u64) {
     w.tx.clear()
 }
 
-fn Viewer.step(mut w: Viewer) {
+fn Viewer.step(mut w: Viewer) needs { Crypt } {
     w.ms += 1
     let now = 1_000_000 + w.ms * 1000
     if w.ms % 33 == 0 {
@@ -126,7 +126,7 @@ fn Viewer.step(mut w: Viewer) {
 }
 
 /// Kilobits of video per second over the next seconds.
-fn Viewer.run(mut w: Viewer, seconds: u64) -> u64 {
+fn Viewer.run(mut w: Viewer, seconds: u64) -> u64 needs { Crypt } {
     w.got = 0
     for _ in 0..seconds * 1000 { w.step() }
     w.got * 8 / 1000 / seconds
@@ -134,36 +134,42 @@ fn Viewer.run(mut w: Viewer, seconds: u64) -> u64 {
 
 /// Video and nothing else, on a path that is below the lowest layer for a second and then wide open.
 test "a second on too narrow a path does not leave the viewer without a picture for good" {
-    let w = viewer_of(400_000, 1_500_000, false)?
-    assert w.run(10) > 1_000
-    w.bps = 300_000
-    let _ = w.run(1)
-    w.bps = 50_000_000
-    let _ = w.run(10)
-    assert w.run(20) > 300
+    provide { Crypt } {
+        let w = viewer_of(400_000, 1_500_000, false)?
+        assert w.run(10) > 1_000
+        w.bps = 300_000
+        let _ = w.run(1)
+        w.bps = 50_000_000
+        let _ = w.run(10)
+        assert w.run(20) > 300
+    }
 }
 
 /// The route gets 100 ms longer, and there is sound too.
 test "neither does a longer route" {
-    let w = viewer_of(400_000, 1_500_000, true)?
-    assert w.run(10) > 1_000
-    w.longer = 100_000
-    let _ = w.run(10)
-    assert w.run(20) > 300
+    provide { Crypt } {
+        let w = viewer_of(400_000, 1_500_000, true)?
+        assert w.run(10) > 1_000
+        w.longer = 100_000
+        let _ = w.run(10)
+        assert w.run(20) > 300
+    }
 }
 
 test "a larger picture that hardly moves is left for the smaller one until it moves again" {
-    let w = viewer_of(200_000, 900_000, true)?
-    let _ = w.run(6)
-    assert w.e.consumers[0].outs[0].sel.layers() is .Some(a) && a.0 == 1
-    // The publisher's own link has become too narrow.
-    w.every = 10
-    let _ = w.run(3)
-    let plis = w.plis
-    let _ = w.run(10)
-    assert w.e.consumers[0].outs[0].sel.layers() is .Some(b) && b.0 == 0
-    assert w.plis == plis
-    w.every = 1
-    let _ = w.run(2)
-    assert w.e.consumers[0].outs[0].sel.layers() is .Some(c) && c.0 == 1
+    provide { Crypt } {
+        let w = viewer_of(200_000, 900_000, true)?
+        let _ = w.run(6)
+        assert w.e.consumers[0].outs[0].sel.layers() is .Some(a) && a.0 == 1
+        // The publisher's own link has become too narrow.
+        w.every = 10
+        let _ = w.run(3)
+        let plis = w.plis
+        let _ = w.run(10)
+        assert w.e.consumers[0].outs[0].sel.layers() is .Some(b) && b.0 == 0
+        assert w.plis == plis
+        w.every = 1
+        let _ = w.run(2)
+        assert w.e.consumers[0].outs[0].sel.layers() is .Some(c) && c.0 == 1
+    }
 }

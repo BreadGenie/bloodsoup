@@ -12,16 +12,21 @@ const MESSAGE_MAX: u64 = 8 << 20
 const SLOT: u64 = 1600
 /// Batches of 64 datagrams a socket may read before timers and the channel get a turn.
 const TURNS: u64 = 4
+/// What the application may have done before media gets a turn: messages, and bytes read.
+const CHANNEL_MESSAGES: u64 = 64
+const CHANNEL_BYTES: u64 = 256 << 10
+/// An application that leaves this much unread is not listened to until it reads on.
+const OUTBOX_MOST: u64 = 80 << 20
 pub const SEND_AT: u64 = 192 << 10
 /// Tells the library its settings were wrong.
 const EXIT_BAD_SETTINGS: u8 = 42
 
 pub fn main() -> u8 needs { std.sys.Env } {
     let args = std.os.args()
-    provide { Io, Ssl } { run(args) }
+    provide { Io, Ssl, Crypt } { run(args) }
 }
 
-fn run(args: [str]) -> u8 needs { Io, Ssl } {
+fn run(args: [str]) -> u8 needs { Io, Ssl, Crypt } {
     let .Some(settings) = read_settings(args) else { return EXIT_BAD_SETTINGS }
     if Io.setup(CHANNEL_IN, CHANNEL_OUT) != 0 { return EXIT_BAD_SETTINGS }
     let ep = Io.epoll_open()
@@ -40,7 +45,7 @@ fn run(args: [str]) -> u8 needs { Io, Ssl } {
 }
 
 /// Works until the application or the system says stop.
-fn serve(mut c: Control, mut tx: Tx) needs { Io, Ssl } {
+fn serve(mut c: Control, mut tx: Tx) needs { Io, Ssl, Crypt } {
     let inbox = std.bytes.Bytes.with_capacity(4096)
     let rx = Vec.zeroed_u8(64 * SLOT)
     let lens: [u32; 64] = [0; 64]
@@ -49,11 +54,17 @@ fn serve(mut c: Control, mut tx: Tx) needs { Io, Ssl } {
     let tokens: [u32; 64] = [0; 64]
     // UDP sockets that may have more to read.
     let full: Vec<u64> = []
+    // Whether whole messages of the application still wait for their turn.
+    let more_messages = false
     if !post(mut c) { return }
     loop {
-        let n = Io.epoll_wait(c.ep, mut tokens, wait_ms(c.engine, Io.now_us())).to_u64()
+        let got = Io.epoll_wait(c.ep, mut tokens, if more_messages { 0 } else { wait_ms(c, Io.now_us()) })
+        if got < 0 { return }
+        let n = got.to_u64()
         let now = Io.now_us()
-        let control = false
+        let due = c.engine.due()
+        c.health.ran(due, now)
+        let control = more_messages
         for i in 0..n {
             if tokens[i] == 0 {
                 control = true
@@ -85,7 +96,9 @@ fn serve(mut c: Control, mut tx: Tx) needs { Io, Ssl } {
                 let got = Io.udp_recv(c.engine.sockets[s].fd, mut rx, SLOT.to_u32(), mut lens, mut from_, mut arrived).to_u64()
                 for j in 0..got {
                     c.engine.arrived = arrived[j]
-                    c.receive(s, from_[j], rx[j * SLOT..j * SLOT + lens[j].to_u64()], now, mut tx)
+                    let data = rx[j * SLOT..j * SLOT + lens[j].to_u64()]
+                    Io.doing(DOING_PACKET, lens[j], data)
+                    c.receive(s, from_[j], data, now, mut tx)
                     if tx.at >= SEND_AT { c.send(mut tx) }
                 }
                 c.engine.arrived = 0
@@ -96,23 +109,28 @@ fn serve(mut c: Control, mut tx: Tx) needs { Io, Ssl } {
             }
             forward(mut c, now, mut tx)
             full.truncate(more)
+            // Reading and sending that much may have taken milliseconds.
+            now = Io.now_us()
             if more == 0 { break }
         }
         full.clear()
         if control {
-            if !read_channel(mut c, mut inbox, now, mut tx) { return }
+            if !read_channel(mut c, mut inbox, now, mut tx, mut more_messages) { return }
             // Direct transports send their packets through the channel.
             forward(mut c, now, mut tx)
         }
+        Io.doing(DOING_TIMERS, 0, "")
         c.tick(now, mut tx)
         c.send(mut tx)
+        c.report_health(now)
         c.report(now)
         if !post(mut c) { return }
     }
 }
 
-fn forward(mut c: Control, now: u64, mut tx: Tx) needs { Io } {
+fn forward(mut c: Control, now: u64, mut tx: Tx) needs { Io, Crypt } {
     let n = c.engine.plan()
+    if n > 0 { Io.doing(DOING_SENDS, 0, "") }
     for i in 0..n {
         c.engine.send_to(i, now, mut tx)
         if tx.at >= SEND_AT { c.send(mut tx) }
@@ -121,29 +139,40 @@ fn forward(mut c: Control, now: u64, mut tx: Tx) needs { Io } {
 }
 
 /// Sleeps until the next deadline, or for good when the worker is idle.
-fn wait_ms(e: Engine, now: u64) -> i32 {
-    let due = e.due()
+fn wait_ms(c: Control, now: u64) -> i32 {
+    let due = std.num.min(c.engine.due(), c.stranger_due())
     if due == std.u64.MAX { return -1 }
-    if due <= now { 0 } else { ((due - now) / 1000 + 1).to_i32() }
+    // Epoll counts in milliseconds. Early would be for nothing.
+    if due <= now { 0 } else { ((due - now + 999) / 1000).to_i32() }
 }
 
-/// Reads and handles whole messages. Returns false once the application is gone or says stop.
-fn read_channel(mut c: Control, mut inbox: std.bytes.Bytes, now: u64, mut tx: Tx) -> bool needs { Io, Ssl } {
+/// Reads and handles whole messages, as many as fit a turn, and sets `more` when others wait.
+/// Returns false once the application is gone or says stop.
+fn read_channel(mut c: Control, mut inbox: std.bytes.Bytes, now: u64, mut tx: Tx, mut more: bool) -> bool needs { Io, Ssl, Crypt } {
     let chunk: [u8; 16384] = [0; 16384]
-    loop {
+    let had = inbox.len()
+    // What is here already goes first, so what waits stays small.
+    while !more && inbox.len() - had < CHANNEL_BYTES {
         let n = Io.read(CHANNEL_IN, mut chunk)
         if n < 0 { return false }
         if n == 0 { break }
         inbox.push_bytes(chunk[..n.to_u64()])
         if n < 16384 { break }
     }
+    more = false
     let at: u64 = 0
+    let done: u64 = 0
     while inbox.len() - at >= 4 {
         let len = std.bytes.load_u32_le(inbox.view_of(), at).to_u64()
         if len > MESSAGE_MAX { return false }
         if inbox.len() - at - 4 < len { break }
+        if done == CHANNEL_MESSAGES {
+            more = true
+            break
+        }
         if !c.handle(inbox.view_of()[at + 4..at + 4 + len], now, mut tx) { return false }
         at += 4 + len
+        done += 1
     }
     inbox.consume(at)
     true
@@ -156,6 +185,11 @@ fn post(mut c: Control) -> bool needs { Io } {
     let n = Io.write(CHANNEL_OUT, c.outbox.view_of()[c.posted..])
     if n < 0 { return false }
     c.posted += n.to_u64()
+    let deaf = c.outbox.len() - c.posted > OUTBOX_MOST
+    if deaf != c.deaf {
+        c.deaf = deaf
+        if Io.epoll_hear(c.ep, CHANNEL_IN, 0, if deaf { 0 } else { 1 }) != 0 { return false }
+    }
     let behind = c.posted < c.outbox.len()
     if !behind {
         c.outbox.clear()

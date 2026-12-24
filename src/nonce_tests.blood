@@ -5,7 +5,7 @@ namespace soup
 struct NonceRoom {
     e: Engine
     tx: Tx
-    k: Srtp
+    k: Keys
     /// What each transport sent under each SSRC and index, header included.
     record: Map<(i32, u32, u64), Vec<u8>>
     windows: Map<(i32, u32), Window>
@@ -44,7 +44,7 @@ priv fn nonce_consumer(mut e: Engine, i: u64, shape: u8, rtx: bool, repeats: boo
     }
 }
 
-priv fn NonceRoom.new() -> NonceRoom fails { std.crypto.AeadError } {
+priv fn NonceRoom.new() -> NonceRoom needs { Crypt } fails { std.Malformed } {
     let e = test_room(5, true)?
     e.transports[0].srtp = false
     e.producers[0].shape = TYPE_SIMULCAST
@@ -98,8 +98,7 @@ priv fn NonceRoom.picture(mut r: NonceRoom, s: u64, key: bool, packets: u64, mut
 }
 
 /// Files everything in `tx` under its nonce.
-priv fn NonceRoom.file(mut r: NonceRoom) {
-    assert r.tx.unsigned.is_empty()
+priv fn NonceRoom.file(mut r: NonceRoom) needs { Crypt } {
     for run in r.tx.runs {
         let at = run.off.to_u64()
         let end = at + run.len.to_u64()
@@ -129,242 +128,250 @@ priv fn NonceRoom.file(mut r: NonceRoom) {
 }
 
 test "whatever happens in a room, no number covers two packets" (seed: u64) {
-    let rng = std.rand.seeded(seed)
-    let r = NonceRoom.new()?
-    let wire: Vec<Vec<u8>> = []
-    let repeats: Vec<Vec<u8>> = []
-    let now: u64 = 1_000_000
-    for step in 0..1000u64 {
-        now += 10_000 + rng.below(20_000)
-        for s in 0..3u64 { r.picture(s, rng.below(8) == 0 || step == 0, 1 + rng.below(3), mut wire, mut repeats) }
-        // What is left on the wire comes later or, one time in ten, only as a repeat.
-        while !wire.is_empty() && rng.below(12) != 0 {
-            let i = rng.below(std.num.min(wire.len(), 6))
-            let b = wire.remove(i)?
-            let again = repeats.remove(i)?
-            if rng.below(10) == 0 {
-                let s = (again[11] - 17).to_u64()
-                again.put_u16_be(2, r.rtx[s].to_u16())
-                r.rtx[s] += 1
-                b = again
-            }
-            r.e.receive(0, test_addr(1000), b, now, mut r.tx)
-            if rng.below(20) == 0 { r.e.receive(0, test_addr(1000), b, now, mut r.tx) }
-            if rng.below(6) == 0 {
-                for i in 0..r.e.plan() { r.e.send_to(i, now, mut r.tx) }
-                r.e.finish()
-            }
-        }
-        r.file()
-        for _ in 0..3 {
-            let c = rng.below(5)
-            let o = rng.below(r.e.consumers[c].outs.len())
-            let top = r.e.consumers[c].outs[o].sel.top_out
-            match rng.below(40) {
-                0 => r.e.consumers[c].paused = true
-                1 | 2 => {
-                    r.e.consumers[c].paused = false
-                    r.e.restart(c, now)
+    provide { Crypt } {
+        let rng = std.rand.seeded(seed)
+        let r = NonceRoom.new()?
+        let wire: Vec<Vec<u8>> = []
+        let repeats: Vec<Vec<u8>> = []
+        let now: u64 = 1_000_000
+        for step in 0..1000u64 {
+            now += 10_000 + rng.below(20_000)
+            for s in 0..3u64 { r.picture(s, rng.below(8) == 0 || step == 0, 1 + rng.below(3), mut wire, mut repeats) }
+            // What is left on the wire comes later or, one time in ten, only as a repeat.
+            while !wire.is_empty() && rng.below(12) != 0 {
+                let i = rng.below(std.num.min(wire.len(), 6))
+                let b = wire.remove(i)?
+                let again = repeats.remove(i)?
+                if rng.below(10) == 0 {
+                    let s = (again[11] - 17).to_u64()
+                    again.put_u16_be(2, r.rtx[s].to_u16())
+                    r.rtx[s] += 1
+                    b = again
                 }
-                3 => if r.e.consumers[c].is_layered() { r.e.consumers[c].outs[0].sel.aim(rng.below(3).to_u8(), rng.below(3).to_u8()) }
-                4 => if r.e.consumers[c].is_layered() { r.e.consumers[c].outs[0].sel.starve() }
-                5 => r.e.opened(c + 1, now)
-                6 => if !r.e.transports[c + 1].bwe.is_empty() { r.e.transports[c + 1].bwe[0].wants(rng.below(4_000_000), now) }
-                _ => {
-                    let ask = std.bytes.Bytes.new()
-                    put_empty_rr(mut ask, 1)
-                    let from_ = top.saturating_sub(rng.below(60))
-                    put_nack(mut ask, 1, r.e.consumers[c].outs[o].ssrc, [from_, from_ + 1, from_ + 5])
-                    let sealed = std.bytes.Bytes.new()
-                    let _ = r.k.seal_rtcp((step * 3 + 1 + c + 100_000 * c).to_u32(), ask, mut sealed)
-                    r.e.receive(c + 1, test_addr(1001 + c.to_u16()), sealed, now, mut r.tx)
+                r.e.receive(0, test_addr(1000), b, now, mut r.tx)
+                if rng.below(20) == 0 { r.e.receive(0, test_addr(1000), b, now, mut r.tx) }
+                if rng.below(6) == 0 {
+                    for i in 0..r.e.plan() { r.e.send_to(i, now, mut r.tx) }
+                    r.e.finish()
                 }
             }
+            r.file()
+            for _ in 0..3 {
+                let c = rng.below(5)
+                let o = rng.below(r.e.consumers[c].outs.len())
+                let top = r.e.consumers[c].outs[o].sel.top_out
+                match rng.below(40) {
+                    0 => r.e.consumers[c].paused = true
+                    1 | 2 => {
+                        r.e.consumers[c].paused = false
+                        r.e.restart(c, now)
+                    }
+                    3 => if r.e.consumers[c].is_layered() { r.e.consumers[c].outs[0].sel.aim(rng.below(3).to_u8(), rng.below(3).to_u8()) }
+                    4 => if r.e.consumers[c].is_layered() { r.e.consumers[c].outs[0].sel.starve() }
+                    5 => r.e.opened(c + 1, now)
+                    6 => if !r.e.transports[c + 1].bwe.is_empty() { r.e.transports[c + 1].bwe[0].wants(rng.below(4_000_000), now) }
+                    _ => {
+                        let ask = std.bytes.Bytes.new()
+                        put_empty_rr(mut ask, 1)
+                        let from_ = top.saturating_sub(rng.below(60))
+                        put_nack(mut ask, 1, r.e.consumers[c].outs[o].ssrc, [from_, from_ + 1, from_ + 5])
+                        let sealed = std.bytes.Bytes.new()
+                        let _ = r.k.seal_rtcp((step * 3 + 1 + c + 100_000 * c).to_u32(), ask, mut sealed)
+                        r.e.receive(c + 1, test_addr(1001 + c.to_u16()), sealed, now, mut r.tx)
+                    }
+                }
+            }
+            r.e.tick(now, mut r.tx)
+            r.file()
+            r.e.events.clear()
+            assert r.clash == ""
         }
-        r.e.tick(now, mut r.tx)
-        r.file()
-        r.e.events.clear()
-        assert r.clash == ""
+        assert r.sent > 3000 && r.repeated > 20
     }
-    assert r.sent > 3000 && r.repeated > 20
 }
 
 test "a call that lasts for hours stays readable, repeats at each rollover too" (cm: bool) {
-    let suite = if cm { Suite.AesCmSha1_80 } else { Suite.Aes128Gcm }
-    let e = test_room_of(suite, 1, false)?
-    let k = test_key_of(suite)?
-    let tx = Tx.new()
-    let w = Window.new()
-    let opened: u64 = 0
-    let repeats: u64 = 0
-    for i in 0..140_000u64 {
-        let now = 1_000_000 + i * 1000
-        e.receive(0, test_addr(1000), test_packet(k, 65_000 + i, 20), now, mut tx)
-        for j in 0..e.plan() { e.send_to(j, now, mut tx) }
-        e.finish()
-        let top = e.consumers[0].outs[0].sel.top_out
-        // Three times around every rollover the subscriber asks for a packet from before it.
-        if top & 0xffff == 2 || top & 0xffff == 5 || top & 0xffff == 9 {
-            e.receive(1, test_addr(1001), test_nack(k, i.to_u32() + 1, 900, top - 6), now + 500, mut tx)
-        }
-        for run in tx.runs {
-            let at = run.off.to_u64()
-            while at < run.off.to_u64() + run.len.to_u64() {
-                let b = tx.buf[at..std.num.min(at + run.seg.to_u64(), run.off.to_u64() + run.len.to_u64())]
-                at += run.seg.to_u64()
-                if is_rtcp(b) { continue }
-                let .Some(h) = rtp_parse(b) else { assert false; continue }
-                let index = w.guess(std.bytes.load_u16_be(b, 2))
-                let plain = std.bytes.Bytes.new()
-                assert k.open_rtp(b[..h.payload], 900, index, b[h.payload..], mut plain)
-                if w.is_fresh(index) { opened += 1 } else { repeats += 1 }
-                w.accept(index)
+    provide { Crypt } {
+        let suite = if cm { Suite.AesCmSha1_80 } else { Suite.Aes128Gcm }
+        let e = test_room_of(suite, 1, false)?
+        let k = test_key_of(suite)?
+        let tx = Tx.new()
+        let w = Window.new()
+        let opened: u64 = 0
+        let repeats: u64 = 0
+        for i in 0..140_000u64 {
+            let now = 1_000_000 + i * 1000
+            e.receive(0, test_addr(1000), test_packet(k, 65_000 + i, 20), now, mut tx)
+            for j in 0..e.plan() { e.send_to(j, now, mut tx) }
+            e.finish()
+            let top = e.consumers[0].outs[0].sel.top_out
+            // Three times around every rollover the subscriber asks for a packet from before it.
+            if top & 0xffff == 2 || top & 0xffff == 5 || top & 0xffff == 9 {
+                e.receive(1, test_addr(1001), test_nack(k, i.to_u32() + 1, 900, top - 6), now + 500, mut tx)
             }
+            for run in tx.runs {
+                let at = run.off.to_u64()
+                while at < run.off.to_u64() + run.len.to_u64() {
+                    let b = tx.buf[at..std.num.min(at + run.seg.to_u64(), run.off.to_u64() + run.len.to_u64())]
+                    at += run.seg.to_u64()
+                    if is_rtcp(b) { continue }
+                    let .Some(h) = rtp_parse(b) else { assert false; continue }
+                    let index = w.guess(std.bytes.load_u16_be(b, 2))
+                    let plain = std.bytes.Bytes.new()
+                    assert k.open_rtp(b[..h.payload], 900, index, b[h.payload..], mut plain)
+                    if w.is_fresh(index) { opened += 1 } else { repeats += 1 }
+                    w.accept(index)
+                }
+            }
+            tx.clear()
+            e.events.clear()
         }
-        tx.clear()
-        e.events.clear()
+        assert opened == 140_000
+        assert repeats >= 4
     }
-    assert opened == 140_000
-    assert repeats >= 4
 }
 
 test "nor do they when packets wait and consumers take the place of others" (seed: u64) {
-    let rng = std.rand.seeded(seed)
-    let r = NonceRoom.new()?
-    let wire: Vec<Vec<u8>> = []
-    let repeats: Vec<Vec<u8>> = []
-    let now: u64 = 1_000_000
-    let most_held: u64 = 0
-    let reused: u32 = 0
-    for t in 1..6u64 {
-        r.e.transports[t].limits.bwe = true
-        r.e.transports[t].estimate()
-    }
-    for step in 0..1000u64 {
-        now += 10_000 + rng.below(20_000)
-        for s in 0..3u64 { r.picture(s, rng.below(8) == 0 || step == 0, 1 + rng.below(6), mut wire, mut repeats) }
-        // What is left on the wire comes later or, one time in ten, only as a repeat.
-        while !wire.is_empty() && rng.below(12) != 0 {
-            let i = rng.below(std.num.min(wire.len(), 6))
-            let b = wire.remove(i)?
-            let again = repeats.remove(i)?
-            if rng.below(10) == 0 {
-                let s = (again[11] - 17).to_u64()
-                again.put_u16_be(2, r.rtx[s].to_u16())
-                r.rtx[s] += 1
-                b = again
-            }
-            r.e.receive(0, test_addr(1000), b, now, mut r.tx)
-            if rng.below(20) == 0 { r.e.receive(0, test_addr(1000), b, now, mut r.tx) }
-            if rng.below(6) == 0 {
-                for i in 0..r.e.plan() { r.e.send_to(i, now, mut r.tx) }
-                r.e.finish()
-            }
-        }
-        r.file()
+    provide { Crypt } {
+        let rng = std.rand.seeded(seed)
+        let r = NonceRoom.new()?
+        let wire: Vec<Vec<u8>> = []
+        let repeats: Vec<Vec<u8>> = []
+        let now: u64 = 1_000_000
+        let most_held: u64 = 0
+        let reused: u32 = 0
         for t in 1..6u64 {
-            most_held = std.num.max(most_held, r.e.transports[t].pacer.held.len())
-            if rng.below(15) == 0 {
-                r.e.transports[t].bwe[0].link.narrow = 40_000 + rng.below(60_000)
-                r.e.transports[t].bwe[0].link.rate = 30_000 + rng.below(60_000)
-            }
-            if rng.below(60) == 0 { r.e.transports[t].bwe[0].link.rate = 3_000_000 }
-            if rng.below(100) == 0 {
-                // Closed, and another in its slot, as media.blood does it.
-                let i = t - 1
-                reused += 100
-                for o in 0..r.e.consumers[i].outs.len() {
-                    let ssrc = 10_000 + reused + i.to_u32() * 10 + o.to_u32()
-                    let rtx = if r.e.consumers[i].outs[o].rtx_ssrc != 0 { 1_000_000 + ssrc } else { 0u32 }
-                    let sel = Selector.new(if r.e.consumers[i].shape == TYPE_PIPE { .All } else { .Streams }, .Vp8, 3, 3, 3, 90_000, first_seq(ssrc))
-                    r.e.consumers[i].outs[o] = Out.new(ssrc, rtx, move sel)
-                    if o == 0 { r.e.transports[t].outs.clear() }
-                    let _ = add_route(mut r.e.transports[t].outs, Route { ssrc, producer: i.to_u32(), stream: o.to_u16(), rtx: false })
-                }
-            }
+            r.e.transports[t].limits.bwe = true
+            r.e.transports[t].estimate()
         }
-        for _ in 0..3 {
-            let c = rng.below(5)
-            let o = rng.below(r.e.consumers[c].outs.len())
-            let top = r.e.consumers[c].outs[o].sel.top_out
-            match rng.below(40) {
-                0 => r.e.consumers[c].paused = true
-                1 | 2 => {
-                    r.e.consumers[c].paused = false
-                    r.e.restart(c, now)
+        for step in 0..1000u64 {
+            now += 10_000 + rng.below(20_000)
+            for s in 0..3u64 { r.picture(s, rng.below(8) == 0 || step == 0, 1 + rng.below(6), mut wire, mut repeats) }
+            // What is left on the wire comes later or, one time in ten, only as a repeat.
+            while !wire.is_empty() && rng.below(12) != 0 {
+                let i = rng.below(std.num.min(wire.len(), 6))
+                let b = wire.remove(i)?
+                let again = repeats.remove(i)?
+                if rng.below(10) == 0 {
+                    let s = (again[11] - 17).to_u64()
+                    again.put_u16_be(2, r.rtx[s].to_u16())
+                    r.rtx[s] += 1
+                    b = again
                 }
-                3 => if r.e.consumers[c].is_layered() { r.e.consumers[c].outs[0].sel.aim(rng.below(3).to_u8(), rng.below(3).to_u8()) }
-                4 => if r.e.consumers[c].is_layered() { r.e.consumers[c].outs[0].sel.starve() }
-                5 => r.e.opened(c + 1, now)
-                6 => if !r.e.transports[c + 1].bwe.is_empty() { r.e.transports[c + 1].bwe[0].wants(rng.below(4_000_000), now) }
-                _ => {
-                    let ask = std.bytes.Bytes.new()
-                    put_empty_rr(mut ask, 1)
-                    let from_ = top.saturating_sub(rng.below(60))
-                    put_nack(mut ask, 1, r.e.consumers[c].outs[o].ssrc, [from_, from_ + 1, from_ + 5])
-                    let sealed = std.bytes.Bytes.new()
-                    let _ = r.k.seal_rtcp((step * 3 + 1 + c + 100_000 * c).to_u32(), ask, mut sealed)
-                    r.e.receive(c + 1, test_addr(1001 + c.to_u16()), sealed, now, mut r.tx)
+                r.e.receive(0, test_addr(1000), b, now, mut r.tx)
+                if rng.below(20) == 0 { r.e.receive(0, test_addr(1000), b, now, mut r.tx) }
+                if rng.below(6) == 0 {
+                    for i in 0..r.e.plan() { r.e.send_to(i, now, mut r.tx) }
+                    r.e.finish()
                 }
             }
+            r.file()
+            for t in 1..6u64 {
+                most_held = std.num.max(most_held, r.e.transports[t].pacer.held.len())
+                if rng.below(15) == 0 {
+                    r.e.transports[t].bwe[0].link.narrow = 40_000 + rng.below(60_000)
+                    r.e.transports[t].bwe[0].link.rate = 30_000 + rng.below(60_000)
+                }
+                if rng.below(60) == 0 { r.e.transports[t].bwe[0].link.rate = 3_000_000 }
+                if rng.below(100) == 0 {
+                    // Closed, and another in its slot, as media.blood does it.
+                    let i = t - 1
+                    reused += 100
+                    for o in 0..r.e.consumers[i].outs.len() {
+                        let ssrc = 10_000 + reused + i.to_u32() * 10 + o.to_u32()
+                        let rtx = if r.e.consumers[i].outs[o].rtx_ssrc != 0 { 1_000_000 + ssrc } else { 0u32 }
+                        let sel = Selector.new(if r.e.consumers[i].shape == TYPE_PIPE { .All } else { .Streams }, .Vp8, 3, 3, 3, 90_000, first_seq(ssrc))
+                        r.e.consumers[i].outs[o] = Out.new(ssrc, rtx, move sel)
+                        if o == 0 { r.e.transports[t].outs.clear() }
+                        let _ = add_route(mut r.e.transports[t].outs, Route { ssrc, producer: i.to_u32(), stream: o.to_u16(), rtx: false })
+                    }
+                }
+            }
+            for _ in 0..3 {
+                let c = rng.below(5)
+                let o = rng.below(r.e.consumers[c].outs.len())
+                let top = r.e.consumers[c].outs[o].sel.top_out
+                match rng.below(40) {
+                    0 => r.e.consumers[c].paused = true
+                    1 | 2 => {
+                        r.e.consumers[c].paused = false
+                        r.e.restart(c, now)
+                    }
+                    3 => if r.e.consumers[c].is_layered() { r.e.consumers[c].outs[0].sel.aim(rng.below(3).to_u8(), rng.below(3).to_u8()) }
+                    4 => if r.e.consumers[c].is_layered() { r.e.consumers[c].outs[0].sel.starve() }
+                    5 => r.e.opened(c + 1, now)
+                    6 => if !r.e.transports[c + 1].bwe.is_empty() { r.e.transports[c + 1].bwe[0].wants(rng.below(4_000_000), now) }
+                    _ => {
+                        let ask = std.bytes.Bytes.new()
+                        put_empty_rr(mut ask, 1)
+                        let from_ = top.saturating_sub(rng.below(60))
+                        put_nack(mut ask, 1, r.e.consumers[c].outs[o].ssrc, [from_, from_ + 1, from_ + 5])
+                        let sealed = std.bytes.Bytes.new()
+                        let _ = r.k.seal_rtcp((step * 3 + 1 + c + 100_000 * c).to_u32(), ask, mut sealed)
+                        r.e.receive(c + 1, test_addr(1001 + c.to_u16()), sealed, now, mut r.tx)
+                    }
+                }
+            }
+            r.e.tick(now, mut r.tx)
+            r.file()
+            r.e.events.clear()
+            assert r.clash == ""
         }
-        r.e.tick(now, mut r.tx)
-        r.file()
-        r.e.events.clear()
-        assert r.clash == ""
+        assert r.sent > 3000 && r.repeated > 5 && most_held > 20
     }
-    assert r.sent > 3000 && r.repeated > 5 && most_held > 20
 }
 
 test "a call whose packets wait stays readable and in order, at each rollover too" (cm: bool) {
-    let suite = if cm { Suite.AesCmSha1_80 } else { Suite.Aes128Gcm }
-    let e = test_room_of(suite, 1, false)?
-    let k = test_key_of(suite)?
-    let tx = Tx.new()
-    let w = Window.new()
-    let opened: u64 = 0
-    let newest: u64 = 0
-    let most_held: u64 = 0
-    e.transports[1].limits.bwe = true
-    e.transports[1].estimate()
-    for i in 0..140_000u64 {
-        let now = 1_000_000 + i * 1000
-        if i % 200 == 0 {
-            // 160 kbit/s arrive, unevenly for the pace.
-            e.transports[1].bwe[0].link.rate = if i % 400 == 0 { 100_000 } else { 2_000_000 }
-            e.transports[1].bwe[0].link.narrow = e.transports[1].bwe[0].link.rate
-        }
-        e.receive(0, test_addr(1000), test_packet(k, 65_000 + i, 20), now, mut tx)
-        for j in 0..e.plan() { e.send_to(j, now, mut tx) }
-        e.finish()
-        let top = e.consumers[0].outs[0].sel.top_out
-        // Three times around every rollover the subscriber asks for a packet from before it.
-        if e.transports[1].pacer.held.is_empty() && (top & 0xffff == 2 || top & 0xffff == 5 || top & 0xffff == 9) {
-            e.receive(1, test_addr(1001), test_nack(k, i.to_u32() + 1, 900, top - 6), now + 500, mut tx)
-        }
-        if e.due() <= now + 700 { e.tick(now + 700, mut tx) }
-        most_held = std.num.max(most_held, e.transports[1].pacer.held.len())
-        for run in tx.runs {
-            let at = run.off.to_u64()
-            while at < run.off.to_u64() + run.len.to_u64() {
-                let b = tx.buf[at..std.num.min(at + run.seg.to_u64(), run.off.to_u64() + run.len.to_u64())]
-                at += run.seg.to_u64()
-                if is_rtcp(b) { continue }
-                let .Some(h) = rtp_parse(b) else { assert false; continue }
-                let index = w.guess(std.bytes.load_u16_be(b, 2))
-                let plain = std.bytes.Bytes.new()
-                assert k.open_rtp(b[..h.payload], 900, index, b[h.payload..], mut plain)
-                if w.is_fresh(index) {
-                    opened += 1
-                    assert index > newest
-                    newest = index
-                }
-                w.accept(index)
+    provide { Crypt } {
+        let suite = if cm { Suite.AesCmSha1_80 } else { Suite.Aes128Gcm }
+        let e = test_room_of(suite, 1, false)?
+        let k = test_key_of(suite)?
+        let tx = Tx.new()
+        let w = Window.new()
+        let opened: u64 = 0
+        let newest: u64 = 0
+        let most_held: u64 = 0
+        e.transports[1].limits.bwe = true
+        e.transports[1].estimate()
+        for i in 0..140_000u64 {
+            let now = 1_000_000 + i * 1000
+            if i % 200 == 0 {
+                // 160 kbit/s arrive, unevenly for the pace.
+                e.transports[1].bwe[0].link.rate = if i % 400 == 0 { 100_000 } else { 2_000_000 }
+                e.transports[1].bwe[0].link.narrow = e.transports[1].bwe[0].link.rate
             }
+            e.receive(0, test_addr(1000), test_packet(k, 65_000 + i, 20), now, mut tx)
+            for j in 0..e.plan() { e.send_to(j, now, mut tx) }
+            e.finish()
+            let top = e.consumers[0].outs[0].sel.top_out
+            // Three times around every rollover the subscriber asks for a packet from before it.
+            if e.transports[1].pacer.held.is_empty() && (top & 0xffff == 2 || top & 0xffff == 5 || top & 0xffff == 9) {
+                e.receive(1, test_addr(1001), test_nack(k, i.to_u32() + 1, 900, top - 6), now + 500, mut tx)
+            }
+            if e.due() <= now + 700 { e.tick(now + 700, mut tx) }
+            most_held = std.num.max(most_held, e.transports[1].pacer.held.len())
+            for run in tx.runs {
+                let at = run.off.to_u64()
+                while at < run.off.to_u64() + run.len.to_u64() {
+                    let b = tx.buf[at..std.num.min(at + run.seg.to_u64(), run.off.to_u64() + run.len.to_u64())]
+                    at += run.seg.to_u64()
+                    if is_rtcp(b) { continue }
+                    let .Some(h) = rtp_parse(b) else { assert false; continue }
+                    let index = w.guess(std.bytes.load_u16_be(b, 2))
+                    let plain = std.bytes.Bytes.new()
+                    assert k.open_rtp(b[..h.payload], 900, index, b[h.payload..], mut plain)
+                    if w.is_fresh(index) {
+                        opened += 1
+                        assert index > newest
+                        newest = index
+                    }
+                    w.accept(index)
+                }
+            }
+            tx.clear()
+            e.events.clear()
         }
-        tx.clear()
-        e.events.clear()
+        assert opened + e.transports[1].pacer.held.len() == 140_000
+        assert most_held > 20
     }
-    assert opened + e.transports[1].pacer.held.len() == 140_000
-    assert most_held > 20
 }

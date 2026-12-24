@@ -73,7 +73,7 @@ window.watch = async p => {
   el.srcObject = new MediaStream([c.track]);
   document.body.append(el);
   if (p.kind === 'video' && el.requestVideoFrameCallback) {
-    const seen = (now, frame) => { shown.push([performance.timeOrigin + frame.presentationTime, frame.width]); el.requestVideoFrameCallback(seen); };
+    const seen = (now, frame) => { shown.push([performance.timeOrigin + frame.presentationTime, frame.width, frame.rtpTimestamp]); el.requestVideoFrameCallback(seen); };
     el.requestVideoFrameCallback(seen);
   }
   el.play().catch(() => {});
@@ -321,21 +321,25 @@ const round = (x, digits = 2) => x === null || x === undefined ? null : Number(x
   const total = (list, key) => list.reduce((n, x) => n + (x[key] ?? 0), 0);
   const began = changes[0]?.at;
   for (const x of subs) {
-    const shown = (await x.page.evaluate(() => shown)).map(f => [(f[0] - start) / 1000, f[1]]).filter(f => f[0] <= until);
+    const shown = (await x.page.evaluate(() => shown)).map(f => [(f[0] - start) / 1000, f[1], f[2]]).filter(f => f[0] <= until);
     const out = judge(shown, until, began, ended);
     const during = x.seconds.filter(s => s.at > (began ?? 0) + 0.5 && s.at <= (ended ?? until) + 0.5);
     const seen = await x.page.evaluate(() => inbound('video')), sound = await x.page.evaluate(() => inbound('audio'));
     const stats = (await x.consumers.video.getStats()).find(s => s.type === 'outbound-rtp');
     // Concealment before the first audio packet is not the network's fault.
     const heard = x.seconds.find(s => s.packets > 20) ?? sound;
+    // How much longer a frame took than the fastest one, from the camera to the screen.
+    const took = shown.filter(f => f[2] !== undefined).map((f, i, all) => (f[0] - all[0][0]) * 1000 - (f[2] - all[0][2] | 0) / 90);
+    const best = took.reduce((a, b) => Math.min(a, b), Infinity);
+    const delays = took.map(t => t - best).sort((a, b) => a - b);
     const result = {
-      sub: x.name, fps: round(out.fps, 1), before: round(out.before, 1), uplink: uplinks, estimates: x.seconds.map(s => s.estimate), kbps: Math.round(total(during, 'kbps') / Math.max(during.length, 1)), first: round(out.first), freezes: out.freezes, frozen: round(out.frozen),
+      sub: x.name, delay: round(delays[delays.length >> 1], 0), late: round(delays[Math.floor(delays.length * 0.99)], 0), fps: round(out.fps, 1), before: round(out.before, 1), uplink: uplinks, estimates: x.seconds.map(s => s.estimate), kbps: Math.round(total(during, 'kbps') / Math.max(during.length, 1)), first: round(out.first), freezes: out.freezes, frozen: round(out.frozen),
       longest: round(out.longest), stuck: out.stuck, recover: round(out.recover), full: round(out.full), chromeFreezes: seen.freezes, chromeFrozen: round(seen.frozen ?? 0),
       upRepeated: total(sender, 'resent'), upKeysAsked: total(sender, 'plis'), keys: seen.keys, downRepeated: stats.packetsRetransmitted, downNacks: seen.nacks, downKeysAsked: seen.plis,
       concealed: round(100 * (sound.concealed - heard.concealed) / Math.max(sound.samples - heard.samples, 1), 1), data: x === sub ? checks.data : undefined, width: seen.width,
     };
     const ms = v => v === null ? 'never' : v + ' s';
-    console.log(`summary ${x.name}: fps ${result.fps}, ${result.kbps} kbit/s, first picture ${ms(result.first)}, freezes ${result.freezes} for ${result.frozen} s (longest ${result.longest})${result.stuck ? ' STUCK' : ''}`
+    console.log(`summary ${x.name}: fps ${result.fps}, ${result.kbps} kbit/s, first picture ${ms(result.first)}, delay ${result.delay} ms, 1% over ${result.late} ms, freezes ${result.freezes} for ${result.frozen} s (longest ${result.longest})${result.stuck ? ' STUCK' : ''}`
       + (ended === undefined ? '' : `, back after ${ms(result.recover)}, full size after ${ms(result.full)}`)
       + `, repeated ${result.upRepeated} up ${result.downRepeated} down, key frames asked ${result.upKeysAsked} up ${result.downKeysAsked} down, sound concealed ${result.concealed}%`);
     if (opt.json === '1') console.log('RESULT ' + JSON.stringify(result));

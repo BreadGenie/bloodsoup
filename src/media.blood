@@ -251,6 +251,7 @@ pub fn Control.close_consumer(mut c: Control, k: u64, now: u64) {
             if o.rtx_ssrc != 0 { c.engine.transports[t].spent.push(o.rtx_ssrc) }
         }
     }
+    c.engine.forget_waiting(k)
     c.engine.consumers[k].outs = []
     c.engine.consumers[k].request = []
     c.engine.consumers[k].live = false

@@ -1,4 +1,7 @@
 /// SRTP and SRTCP (RFC 3711), with AES-GCM (RFC 7714) or AES-CM and HMAC-SHA1.
+///
+/// OpenSSL does the ciphers. Here is what must be right for them to protect anything: which key and
+/// nonce a packet gets, what is authenticated, and which packets were seen before.
 namespace soup
 
 /// The longest tag any suite adds to a packet, for sizing buffers. A key's own is [[Srtp.tag]].
@@ -27,568 +30,92 @@ pub fn Suite.master_len(s: Suite) -> u64 {
     match s { .Aes256Gcm => 44, .Aes128Gcm => 28, .AesCmSha1_80 => 30, .AesCmSha1_32 => 30 }
 }
 
-/// `x` times 2 in AES's field, without branching on `x`.
-@overflow(wrap)
-priv fn xtime(x: u8) -> u8 { (x << 1) ^ ((x >> 7) * 0x1b) }
+/// `soup_key` in `native/crypt.c`. `.None` is one that has been freed.
+@repr(C)
+struct NativeKey { opaque: u8 }
 
-@overflow(wrap)
-priv fn gf_mul(a: u8, b: u8) -> u8 {
-    let p: u8 = 0
-    let x = a
-    for i in 0..8u8 {
-        p = p ^ (x * ((b >> i) & 1))
-        x = xtime(x)
-    }
-    p
-}
-
-/// AES S-box computed as inverse then affine map, so there is no secret-indexed table.
-priv fn sbox(x: u8) -> u8 {
-    let r: u8 = 1
-    let sq = x
-    // x^254 = x^2 * x^4 * ... * x^128
-    for _ in 0..7 {
-        sq = gf_mul(sq, sq)
-        r = gf_mul(r, sq)
-    }
-    r ^ r.rotate_left(1) ^ r.rotate_left(2) ^ r.rotate_left(3) ^ r.rotate_left(4) ^ 0x63
-}
-
-/// Expands `key` into round keys and returns the number of rounds.
-priv fn aes_expand(key: [u8], mut w: [u8; 240]) -> u64 requires key.len == 16 || key.len == 32 {
-    let nk = key.len / 4
-    let rounds = nk + 6
-    for i in 0..key.len { w[i] = key[i] }
-    let rcon: u8 = 1
-    for i in nk..4 * (rounds + 1) {
-        let t: [u8; 4] = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]]
-        if i % nk == 0 {
-            let first = t[0]
-            t[0] = sbox(t[1]) ^ rcon
-            t[1] = sbox(t[2])
-            t[2] = sbox(t[3])
-            t[3] = sbox(first)
-            rcon = xtime(rcon)
-        } else if nk > 6 && i % nk == 4 {
-            for j in 0..4 { t[j] = sbox(t[j]) }
-        }
-        for j in 0..4 { w[4 * i + j] = w[4 * (i - nk) + j] ^ t[j] }
-    }
-    rounds
-}
-
-/// Encrypts one block. Slow and constant-time; used only to derive session keys.
-pub fn aes_block(key: [u8], input: [u8; 16]) -> [u8; 16] requires key.len == 16 || key.len == 32 {
-    let w: [u8; 240] = [0; 240]
-    let rounds = aes_expand(key, mut w)
-    let s: [u8; 16] = [0; 16]
-    for i in 0..16 { s[i] = input[i] ^ w[i] }
-    for round in 1..rounds + 1 {
-        let n: [u8; 16] = [0; 16]
-        for c in 0..4 {
-            for r in 0..4 { n[4 * c + r] = sbox(s[4 * ((c + r) % 4) + r]) }
-        }
-        if round < rounds {
-            for c in 0..4 {
-                let a: [u8; 4] = [n[4 * c], n[4 * c + 1], n[4 * c + 2], n[4 * c + 3]]
-                let all = a[0] ^ a[1] ^ a[2] ^ a[3]
-                for r in 0..4 { n[4 * c + r] = a[r] ^ all ^ xtime(a[r] ^ a[(r + 1) % 4]) }
-            }
-        }
-        for i in 0..16 { s[i] = n[i] ^ w[16 * round + i] }
-    }
-    std.mem.volatile_zero(mut w)
-    s
-}
-
-/// The S-box of 32 bytes at a time, on bit planes: `q[b]` holds bit `b` of every byte. Boyar and
-/// Peralta's circuit (IACR 2011/332), which is constant-time. Leaves out the final XOR with 0x63.
-@inline(always)
-priv fn aes_sub_planes(mut q: [simd<u8, 32>; 8]) {
-    let x0 = q[7]; let x1 = q[6]; let x2 = q[5]; let x3 = q[4]
-    let x4 = q[3]; let x5 = q[2]; let x6 = q[1]; let x7 = q[0]
-    let y14 = x3 ^ x5; let y13 = x0 ^ x6; let y9 = x0 ^ x3; let y8 = x0 ^ x5
-    let t0 = x1 ^ x2; let y1 = t0 ^ x7; let y4 = y1 ^ x3; let y12 = y13 ^ y14
-    let y2 = y1 ^ x0; let y5 = y1 ^ x6; let y3 = y5 ^ y8; let t1 = x4 ^ y12
-    let y15 = t1 ^ x5; let y20 = t1 ^ x1; let y6 = y15 ^ x7; let y10 = y15 ^ t0
-    let y11 = y20 ^ y9; let y7 = x7 ^ y11; let y17 = y10 ^ y11; let y19 = y10 ^ y8
-    let y16 = t0 ^ y11; let y21 = y13 ^ y16; let y18 = x0 ^ y16
-
-    let t2 = y12 & y15; let t3 = y3 & y6; let t4 = t3 ^ t2; let t5 = y4 & x7
-    let t6 = t5 ^ t2; let t7 = y13 & y16; let t8 = y5 & y1; let t9 = t8 ^ t7
-    let t10 = y2 & y7; let t11 = t10 ^ t7; let t12 = y9 & y11; let t13 = y14 & y17
-    let t14 = t13 ^ t12; let t15 = y8 & y10; let t16 = t15 ^ t12; let t17 = t4 ^ t14
-    let t18 = t6 ^ t16; let t19 = t9 ^ t14; let t20 = t11 ^ t16; let t21 = t17 ^ y20
-    let t22 = t18 ^ y19; let t23 = t19 ^ y21; let t24 = t20 ^ y18; let t25 = t21 ^ t22
-    let t26 = t21 & t23; let t27 = t24 ^ t26; let t28 = t25 & t27; let t29 = t28 ^ t22
-    let t30 = t23 ^ t24; let t31 = t22 ^ t26; let t32 = t31 & t30; let t33 = t32 ^ t24
-    let t34 = t23 ^ t33; let t35 = t27 ^ t33; let t36 = t24 & t35; let t37 = t36 ^ t34
-    let t38 = t27 ^ t36; let t39 = t29 & t38; let t40 = t25 ^ t39; let t41 = t40 ^ t37
-    let t42 = t29 ^ t33; let t43 = t29 ^ t40; let t44 = t33 ^ t37; let t45 = t42 ^ t41
-    let z0 = t44 & y15; let z1 = t37 & y6; let z2 = t33 & x7; let z3 = t43 & y16
-    let z4 = t40 & y1; let z5 = t29 & y7; let z6 = t42 & y11; let z7 = t45 & y17
-    let z8 = t41 & y10; let z9 = t44 & y12; let z10 = t37 & y3; let z11 = t33 & y4
-    let z12 = t43 & y13; let z13 = t40 & y5; let z14 = t29 & y2; let z15 = t42 & y9
-    let z16 = t45 & y14; let z17 = t41 & y8
-
-    let t46 = z15 ^ z16; let t47 = z10 ^ z11; let t48 = z5 ^ z13; let t49 = z9 ^ z10
-    let t50 = z2 ^ z12; let t51 = z2 ^ z5; let t52 = z7 ^ z8; let t53 = z0 ^ z3
-    let t54 = z6 ^ z7; let t55 = z16 ^ z17; let t56 = z12 ^ t48; let t57 = t50 ^ t53
-    let t58 = z4 ^ t46; let t59 = z3 ^ t54; let t60 = t46 ^ t57; let t61 = z14 ^ t57
-    let t62 = t52 ^ t58; let t63 = t49 ^ t58; let t64 = z4 ^ t59; let t65 = t61 ^ t62
-    let t66 = z1 ^ t63; let t67 = t64 ^ t65
-    q[0] = t48 ^ t60
-    q[1] = t56 ^ t62
-    q[2] = t47 ^ t65
-    q[3] = t51 ^ t66
-    q[4] = t53 ^ t66
-    q[5] = t55 ^ t67
-    q[6] = t64 ^ q[4]
-    q[7] = t59 ^ t63
-}
-
-/// ShiftRows, then ShiftRows followed by moving each column up one row, then up two rows alone.
-const AES_ROWS: [u8; 32] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11, 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11]
-const AES_ROWS_UP1: [u8; 32] = [5, 10, 15, 0, 9, 14, 3, 4, 13, 2, 7, 8, 1, 6, 11, 12, 5, 10, 15, 0, 9, 14, 3, 4, 13, 2, 7, 8, 1, 6, 11, 12]
-const AES_UP2: [u8; 32] = [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]
-
-/// Swaps the bits of `q[a]` above `m` with the bits of `q[b]` under it, `n` places apart.
-@inline(always)
-priv fn aes_swap_bits(mut q: [simd<u8, 32>; 8], a: u64, b: u64, n: u8, m: u8) {
-    let by = std.simd.u8x32.splat(n)
-    let t = ((q[a] >> by) ^ q[b]) & std.simd.u8x32.splat(m)
-    q[b] = q[b] ^ t
-    q[a] = q[a] ^ (t << by)
-}
-
-const AES_BATCH: u64 = 256
-
-/// AES-128 in counter mode as SRTP uses it, 16 blocks at a time.
-///
-/// Blood has AES instructions only inside `std.crypto`'s GCM, whose counter cannot start where
-/// SRTP's does. This works on bit planes instead: `q[b]` holds bit `b` of 256 bytes, where bit `k`
-/// of byte `p` in half `h` belongs to byte `p` of block `2k + h`.
-pub struct AesCm {
-    /// Bit planes of the 11 round keys. The S-box's 0x63 is folded into all but the first.
-    priv planes: [u8; 2816]
-}
-
-pub fn AesCm.new(key: [u8]) -> AesCm requires key.len == 16 {
-    let w: [u8; 240] = [0; 240]
-    let _ = aes_expand(key, mut w)
-    let c = AesCm { planes: [0; 2816] }
-    for i in 0..176u64 {
-        let x = if i < 16 { w[i] } else { w[i] ^ 0x63 }
-        for b in 0..8u64 {
-            let plane = if (x >> b.to_u8()) & 1 != 0 { 0xffu8 } else { 0 }
-            let at = 256 * (i / 16) + 32 * b + i % 16
-            c.planes[at] = plane
-            c.planes[at + 16] = plane
-        }
-    }
-    std.mem.volatile_zero(mut w)
-    c
-}
-
-/// Encrypts the 16 counter blocks from `iv`, whose last four bits must be zero, and XORs them with
-/// the batch at `at`.
-priv fn AesCm.batch(c: AesCm, iv: [u8; 16], src: [u8], mut dst: [u8], at: u64)
-    requires src.len >= AES_BATCH && dst.len >= AES_BATCH && at <= src.len - AES_BATCH && at <= dst.len - AES_BATCH {
-    let one = std.simd.u8x32.splat(1)
-    let zero = std.simd.u8x32.splat(0)
-    let both: [u8; 32] = [0; 32]
-    let half = std.simd.u8x16.load(iv, 0)
-    std.simd.u8x16.store(half, mut both, 0)
-    std.simd.u8x16.store(half, mut both, 16)
-    let v = std.simd.u8x32.load(both, 0)
-    let q: [simd<u8, 32>; 8] = [zero; 8]
-    for b in 0..8u64 {
-        let bit = (v >> std.simd.u8x32.splat(b.to_u8())) & one
-        q[b] = std.simd.u8x32.wrapping_sub(zero, bit) ^ std.simd.u8x32.load(c.planes, 32 * b)
-    }
-    // Number the blocks 0 to 15 in the low bits of the last byte.
-    q[0] = q[0] ^ std.simd.u8x32.load(AES_COUNT, 0)
-    q[1] = q[1] ^ std.simd.u8x32.load(AES_COUNT, 32)
-    q[2] = q[2] ^ std.simd.u8x32.load(AES_COUNT, 64)
-    q[3] = q[3] ^ std.simd.u8x32.load(AES_COUNT, 96)
-
-    let rows = std.simd.u8x32.load(AES_ROWS, 0)
-    let rows_up1 = std.simd.u8x32.load(AES_ROWS_UP1, 0)
-    let up2 = std.simd.u8x32.load(AES_UP2, 0)
-    for r in 1..10u64 {
-        aes_sub_planes(mut q)
-        // Each output byte is 2(x ^ x1) ^ x1 ^ x2 ^ x3, for xn the byte n rows below.
-        let x1 = q
-        let d = q
-        for b in 0..8u64 {
-            x1[b] = std.simd.u8x32.swizzle(q[b], rows_up1)
-            d[b] = std.simd.u8x32.swizzle(q[b], rows) ^ x1[b]
-        }
-        for b in 0..8u64 {
-            q[b] = x1[b] ^ std.simd.u8x32.swizzle(d[b], up2) ^ std.simd.u8x32.load(c.planes, 256 * r + 32 * b)
-        }
-        q[0] = q[0] ^ d[7]
-        q[1] = q[1] ^ d[0] ^ d[7]
-        q[2] = q[2] ^ d[1]
-        q[3] = q[3] ^ d[2] ^ d[7]
-        q[4] = q[4] ^ d[3] ^ d[7]
-        q[5] = q[5] ^ d[4]
-        q[6] = q[6] ^ d[5]
-        q[7] = q[7] ^ d[6]
-    }
-    aes_sub_planes(mut q)
-    for b in 0..8u64 {
-        q[b] = std.simd.u8x32.swizzle(q[b], rows) ^ std.simd.u8x32.load(c.planes, 2560 + 32 * b)
-    }
-    // Transpose each 8 by 8 bits, after which q[k] holds blocks 2k and 2k + 1.
-    for i in 0..4u64 { aes_swap_bits(mut q, 2 * i, 2 * i + 1, 1, 0x55) }
-    for i in 0..4u64 { aes_swap_bits(mut q, i + (i & 2), i + (i & 2) + 2, 2, 0x33) }
-    for i in 0..4u64 { aes_swap_bits(mut q, i, i + 4, 4, 0x0f) }
-    for b in 0..8u64 {
-        std.simd.u8x32.store(q[b] ^ std.simd.u8x32.load(src, at + 32 * b), mut dst, at + 32 * b)
-    }
-}
-
-/// Bits 0 to 3 of the block numbers 0 to 15, in the last byte of each block.
-const AES_COUNT: [u8; 128] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xcc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xcc,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0,
-]
-
-/// XORs `src` into `dst` with the keystream that starts at `iv`, whose last two bytes count blocks
-/// and must be zero.
-pub fn AesCm.xor(c: AesCm, iv: [u8; 16], src: [u8], mut dst: [u8]) requires dst.len == src.len && src.len <= 1 << 20 {
-    let ctr = iv
-    let at: u64 = 0
-    while src.len - at >= AES_BATCH {
-        ctr[14] = (at >> 12).to_u8()
-        ctr[15] = ((at >> 4) & 0xf0).to_u8()
-        c.batch(ctr, src, mut dst, at)
-        at += AES_BATCH
-    }
-    if at < src.len {
-        ctr[14] = (at >> 12).to_u8()
-        ctr[15] = ((at >> 4) & 0xf0).to_u8()
-        let tail: [u8; 256] = [0; 256]
-        let out: [u8; 256] = [0; 256]
-        let n = src.len - at
-        let _ = std.slice.copy_bytes(mut tail[..n], src[at..])
-        c.batch(ctr, tail, mut out, 0)
-        let _ = std.slice.copy_bytes(mut dst[at..], out[..n])
-    }
-}
-
-const SHA1_START: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0]
-const SHA1_LANES: u64 = 8
-
-/// Alternates the low, then the high, two words of `a` and `b` in each half.
-@inline(always)
-priv fn sha1_zip_low(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
-    std.simd.u32x8.from_array([
-        std.simd.u32x8.lane(a, 0), std.simd.u32x8.lane(b, 0), std.simd.u32x8.lane(a, 1), std.simd.u32x8.lane(b, 1),
-        std.simd.u32x8.lane(a, 4), std.simd.u32x8.lane(b, 4), std.simd.u32x8.lane(a, 5), std.simd.u32x8.lane(b, 5),
-    ])
-}
-
-@inline(always)
-priv fn sha1_zip_high(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
-    std.simd.u32x8.from_array([
-        std.simd.u32x8.lane(a, 2), std.simd.u32x8.lane(b, 2), std.simd.u32x8.lane(a, 3), std.simd.u32x8.lane(b, 3),
-        std.simd.u32x8.lane(a, 6), std.simd.u32x8.lane(b, 6), std.simd.u32x8.lane(a, 7), std.simd.u32x8.lane(b, 7),
-    ])
-}
-
-/// Reverses the bytes of each word.
-const SHA1_WORDS: [u8; 32] = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]
-
-/// Four big-endian words from each of two places, as the halves of one vector.
-@inline(always)
-priv fn sha1_load(buf: [u8], a: u64, b: u64) -> simd<u32, 8> {
-    let t: [u8; 32] = [0; 32]
-    std.simd.u8x16.store(std.simd.u8x16.load(buf, a), mut t, 0)
-    std.simd.u8x16.store(std.simd.u8x16.load(buf, b), mut t, 16)
-    std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), std.simd.u8x32.load(SHA1_WORDS, 0)), mut t, 0)
-    std.simd.u32x8.load(t, 0)
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn sha1_round(part: u64, a: simd<u32, 8>, mut b: simd<u32, 8>, c: simd<u32, 8>, d: simd<u32, 8>, mut e: simd<u32, 8>, w: simd<u32, 8>) {
-    let f = if part == 0 { d ^ (b & (c ^ d)) } else if part == 2 { (b & c) ^ (d & (b ^ c)) } else { b ^ c ^ d }
-    e = e + w + f + std.simd.u32x8.rotate_left(a, 5)
-    b = std.simd.u32x8.rotate_left(b, 30)
-}
-
-/// The message word of round `i` plus the round constant.
-@inline(always)
-@overflow(wrap)
-priv fn sha1_word(mut w: [simd<u32, 8>; 16], i: u64, k: simd<u32, 8>) -> simd<u32, 8> {
-    if i >= 16 {
-        w[i & 15] = std.simd.u32x8.rotate_left(w[i & 15] ^ w[(i + 2) & 15] ^ w[(i + 8) & 15] ^ w[(i + 13) & 15], 1)
-    }
-    w[i & 15] + k
-}
-
-/// Rounds `i` to `i + 5`, after which the five words are back in their places.
-@inline(always)
-priv fn sha1_five(
-    i: u64, mut w: [simd<u32, 8>; 16], k: simd<u32, 8>,
-    mut a: simd<u32, 8>, mut b: simd<u32, 8>, mut c: simd<u32, 8>, mut d: simd<u32, 8>, mut e: simd<u32, 8>,
-) {
-    sha1_round(i / 20, a, mut b, c, d, mut e, sha1_word(mut w, i, k))
-    sha1_round(i / 20, e, mut a, b, c, mut d, sha1_word(mut w, i + 1, k))
-    sha1_round(i / 20, d, mut e, a, b, mut c, sha1_word(mut w, i + 2, k))
-    sha1_round(i / 20, c, mut d, e, a, mut b, sha1_word(mut w, i + 3, k))
-    sha1_round(i / 20, b, mut c, d, e, mut a, sha1_word(mut w, i + 4, k))
-}
-
-/// Runs SHA-1's compression on eight blocks of `buf` at once, one for each of eight messages.
-@overflow(wrap)
-priv fn sha1_blocks8(mut h: [simd<u32, 8>; 5], buf: [u8], at: [u64; 8]) {
-    let w: [simd<u32, 8>; 16] = [std.simd.u32x8.splat(0); 16]
-    for g in 0..4u64 {
-        let r0 = sha1_load(buf, at[0] + 16 * g, at[4] + 16 * g)
-        let r1 = sha1_load(buf, at[1] + 16 * g, at[5] + 16 * g)
-        let r2 = sha1_load(buf, at[2] + 16 * g, at[6] + 16 * g)
-        let r3 = sha1_load(buf, at[3] + 16 * g, at[7] + 16 * g)
-        let a = sha1_zip_low(r0, r2)
-        let b = sha1_zip_low(r1, r3)
-        let c = sha1_zip_high(r0, r2)
-        let d = sha1_zip_high(r1, r3)
-        w[4 * g] = sha1_zip_low(a, b)
-        w[4 * g + 1] = sha1_zip_high(a, b)
-        w[4 * g + 2] = sha1_zip_low(c, d)
-        w[4 * g + 3] = sha1_zip_high(c, d)
-    }
-    let a = h[0]; let b = h[1]; let c = h[2]; let d = h[3]; let e = h[4]
-    // Written out because a loop here is a quarter slower.
-    let k0 = std.simd.u32x8.splat(0x5a82_7999)
-    sha1_five(0, mut w, k0, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(5, mut w, k0, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(10, mut w, k0, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(15, mut w, k0, mut a, mut b, mut c, mut d, mut e)
-    let k1 = std.simd.u32x8.splat(0x6ed9_eba1)
-    sha1_five(20, mut w, k1, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(25, mut w, k1, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(30, mut w, k1, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(35, mut w, k1, mut a, mut b, mut c, mut d, mut e)
-    let k2 = std.simd.u32x8.splat(0x8f1b_bcdc)
-    sha1_five(40, mut w, k2, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(45, mut w, k2, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(50, mut w, k2, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(55, mut w, k2, mut a, mut b, mut c, mut d, mut e)
-    let k3 = std.simd.u32x8.splat(0xca62_c1d6)
-    sha1_five(60, mut w, k3, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(65, mut w, k3, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(70, mut w, k3, mut a, mut b, mut c, mut d, mut e)
-    sha1_five(75, mut w, k3, mut a, mut b, mut c, mut d, mut e)
-    h[0] = h[0] + a; h[1] = h[1] + b; h[2] = h[2] + c; h[3] = h[3] + d; h[4] = h[4] + e
-}
-
-/// HMAC-SHA1 with the key's two blocks already absorbed.
-struct HmacSha1 {
-    inner: std.crypto.Sha1
-    outer: std.crypto.Sha1
-    /// The same two states as words, for [[HmacSha1.sign8]].
-    inner_words: [u32; 5]
-    outer_words: [u32; 5]
-}
-
-fn HmacSha1.new(key: [u8]) -> HmacSha1 {
-    if key.len > 64 { return HmacSha1.new(std.crypto.sha1(key)) }
-    let pads: [u8; 128] = [0; 128]
-    for i in 0..64u64 {
-        let x: u8 = if i < key.len { key[i] } else { 0 }
-        pads[i] = x ^ 0x36
-        pads[64 + i] = x ^ 0x5c
-    }
-    let m = HmacSha1 { inner: std.crypto.Sha1.new(), outer: std.crypto.Sha1.new(), inner_words: [0; 5], outer_words: [0; 5] }
-    m.inner.update(pads[..64])
-    m.outer.update(pads[64..])
-    let h = sha1_spread(SHA1_START)
-    sha1_blocks8(mut h, pads, [0, 64, 0, 0, 0, 0, 0, 0])
-    for i in 0..5u64 {
-        m.inner_words[i] = std.simd.u32x8.lane(h[i], 0)
-        m.outer_words[i] = std.simd.u32x8.lane(h[i], 1)
-    }
-    std.mem.volatile_zero(mut pads)
-    m
-}
-
-@inline(always)
-priv fn sha1_spread(h: [u32; 5]) -> [simd<u32, 8>; 5] {
-    let out: [simd<u32, 8>; 5] = [std.simd.u32x8.splat(0); 5]
-    for i in 0..5u64 { out[i] = std.simd.u32x8.splat(h[i]) }
-    out
-}
-
-/// The digest of `a`, `b` and `c` in a row.
-fn HmacSha1.sign(m: HmacSha1, a: [u8], b: [u8], c: [u8]) -> [u8; 20] {
-    let h = m.inner
-    h.update(a)
-    h.update(b)
-    h.update(c)
-    let digest: [u8; 20] = [0; 20]
-    h.finish_into(mut digest)
-    let o = m.outer
-    o.update(digest)
-    o.finish_into(mut digest)
-    digest
-}
-
-/// Signs up to eight packets at once, whatever their lengths, and writes `tag` bytes after each.
-priv fn HmacSha1.sign8(m: HmacSha1, mut buf: [u8], packets: [Unsigned], tag: u64) requires packets.len <= SHA1_LANES && tag <= 20 {
-    // What follows each packet's last whole block: its other bytes, its rollover counter and
-    // SHA-1's padding, in one block or two.
-    let ends: [u8; 1024] = [0; 1024]
-    let whole: [u64; 8] = [0; 8]
-    let total: [u64; 8] = [0; 8]
-    let at: [u64; 8] = [0; 8]
-    let common: u64 = 1 << 32
-    let longest: u64 = 0
-    for j in 0..packets.len {
-        let p = packets[j]
-        let len = p.len.to_u64()
-        at[j] = p.at.to_u64()
-        whole[j] = len / 64
-        let rest = len % 64
-        total[j] = whole[j] + if rest + 13 <= 64 { 1 } else { 2 }
-        let end = 128 * j
-        let _ = std.slice.copy_bytes(mut ends[end..end + rest], buf[at[j] + len - rest..at[j] + len])
-        std.bytes.store_u32_be_slice(mut ends, end + rest, p.roc)
-        ends[end + rest + 4] = 0x80
-        std.bytes.store_u64_be_slice(mut ends, end + 64 * (total[j] - whole[j]) - 8, 8 * (64 + len + 4))
-        common = std.num.min(common, whole[j])
-        longest = std.num.max(longest, total[j])
-    }
-    for j in packets.len..SHA1_LANES { at[j] = at[0] }
-
-    let h = sha1_spread(m.inner_words)
-    for _ in 0..common {
-        sha1_blocks8(mut h, buf, at)
-        for j in 0..SHA1_LANES { at[j] += 64 }
-    }
-    let lanes: [u64; 8] = [0, 64, 128, 192, 256, 320, 384, 448]
-    let block: [u8; 512] = [0; 512]
-    let last: [u8; 512] = [0; 512]
-    for b in common..longest {
-        for j in 0..packets.len {
-            let to = 64 * j
-            if b < whole[j] {
-                let from_ = packets[j].at.to_u64() + 64 * b
-                let _ = std.slice.copy_bytes(mut block[to..to + 64], buf[from_..from_ + 64])
-            } else if b < total[j] {
-                let from_ = 128 * j + 64 * (b - whole[j])
-                let _ = std.slice.copy_bytes(mut block[to..to + 64], ends[from_..from_ + 64])
-            }
-        }
-        sha1_blocks8(mut h, block, lanes)
-        for j in 0..packets.len {
-            if b + 1 != total[j] { continue }
-            for i in 0..5u64 { std.bytes.store_u32_be_slice(mut last, 64 * j + 4 * i, std.simd.u32x8.lane(h[i], j)) }
-            last[64 * j + 20] = 0x80
-            std.bytes.store_u64_be_slice(mut last, 64 * j + 56, 8 * (64 + 20))
-        }
-    }
-    h = sha1_spread(m.outer_words)
-    sha1_blocks8(mut h, last, lanes)
-    for j in 0..packets.len {
-        let digest: [u8; 20] = [0; 20]
-        for i in 0..5u64 { std.bytes.store_u32_be_slice(mut digest, 4 * i, std.simd.u32x8.lane(h[i], j)) }
-        let end = packets[j].at.to_u64() + packets[j].len.to_u64()
-        let _ = std.slice.copy_bytes(mut buf[end..end + tag], digest[..tag])
-    }
-}
-
-/// The keys for one of RTP and RTCP.
-struct CmKey {
-    cipher: AesCm
-    mac: HmacSha1
-    salt: [u8; 16]
-}
-
-struct CmKeys { rtp: CmKey, rtcp: CmKey }
-
-enum SrtpKeys {
-    Gcm { rtp: std.crypto.AesGcmKey, rtcp: std.crypto.AesGcmKey, rtp_salt: [u8; 12], rtcp_salt: [u8; 12] }
-    /// Boxed because bit planes make it 6 KB.
-    Cm { keys: Box<CmKeys> }
+/// Ciphers. What they return depends on nothing but their arguments.
+pub extern service Crypt {
+    fn key_new(key: [u8], mac: [u8], opens: i32) -> Option<std.ffi.MutPtr<NativeKey>> = "soup_key_new"
+    fn key_free(k: Option<std.ffi.MutPtr<NativeKey>>) = "soup_key_free"
+    fn seal(k: Option<std.ffi.MutPtr<NativeKey>>, @ptr nonce: [u8], head: [u8], plain: [u8], mut out: [u8]) -> i32 = "soup_key_seal"
+    fn open(k: Option<std.ffi.MutPtr<NativeKey>>, @ptr nonce: [u8], head: [u8], sealed: [u8], mut out: [u8]) -> i32 = "soup_key_open"
+    fn xor(k: Option<std.ffi.MutPtr<NativeKey>>, @ptr iv: [u8], src: [u8], mut out: [u8]) -> i32 = "soup_key_xor"
+    fn sign(k: Option<std.ffi.MutPtr<NativeKey>>, a: [u8], b: [u8], c: [u8], @ptr mut out: [u8]) -> i32 = "soup_key_sign"
+    fn keystream(key: [u8], @ptr iv: [u8], mut out: [u8]) -> i32 = "soup_keystream"
 }
 
 /// SRTCP keeps the long tag in the suite that shortens SRTP's.
 const CM_RTCP_TAG: u64 = 10
 
-/// One direction of an SRTP session: every SSRC in it shares these keys.
+/// Which way a session's packets go.
+@derive(Copy, Eq)
+pub enum Way { Out, In }
+
+/// One direction of an SRTP session: every SSRC in it shares these keys. Blood has no destructors,
+/// so call [[Srtp.free]] when it goes. A `Cell` holds each pointer so that this cannot be cloned.
 pub struct Srtp {
     /// Bytes this suite adds to an RTP packet.
     pub tag: u64
-    priv keys: SrtpKeys
+    priv gcm: bool
+    priv rtp: std.cell.Cell<Option<std.ffi.MutPtr<NativeKey>>>
+    priv rtcp: std.cell.Cell<Option<std.ffi.MutPtr<NativeKey>>>
+    /// AES-GCM uses the first 12 bytes.
+    priv rtp_salt: [u8; 16]
+    priv rtcp_salt: [u8; 16]
 }
 
 /// RFC 3711's key derivation, for a key derivation rate of zero.
-pub fn srtp_derive(key: [u8], salt: [u8], label: u8, mut out: [u8])
+pub fn srtp_derive(key: [u8], salt: [u8], label: u8, mut out: [u8]) -> bool needs { Crypt }
     requires (key.len == 16 || key.len == 32) && salt.len <= 14 && out.len <= 4096 {
     let iv: [u8; 16] = [0; 16]
     for i in 0..salt.len { iv[i] = salt[i] }
     iv[7] = iv[7] ^ label
-    let at: u64 = 0
-    while at < out.len {
-        iv[15] = (at / 16).to_u8()
-        let block = aes_block(key, iv)
-        for i in 0..16 {
-            if at + i < out.len { out[at + i] = block[i] }
-        }
-        at += 16
-    }
+    Crypt.keystream(key, iv, mut out) == 0
 }
 
-priv fn CmKey.derive(key: [u8], salt: [u8], label: u8) -> CmKey requires key.len == 16 && salt.len == 14 {
-    let k: [u8; 16] = [0; 16]
+/// The key for packets of RTP, whose labels start at 0, or RTCP, whose labels start at 3.
+priv fn srtp_key(key: [u8], salt: [u8], label: u8, gcm: bool, way: Way, mut session_salt: [u8; 16]) -> Option<std.ffi.MutPtr<NativeKey>> needs { Crypt } {
+    let k: [u8; 32] = [0; 32]
     let auth: [u8; 20] = [0; 20]
-    srtp_derive(key, salt, label, mut k)
-    srtp_derive(key, salt, label + 1, mut auth)
-    let c = CmKey { cipher: AesCm.new(k), mac: HmacSha1.new(auth), salt: [0; 16] }
-    srtp_derive(key, salt, label + 2, mut c.salt[..14])
+    let ok = srtp_derive(key, salt, label, mut k[..key.len]) && srtp_derive(key, salt, label + 1, mut auth)
+        && srtp_derive(key, salt, label + 2, mut session_salt[..salt.len])
+    let made: Option<std.ffi.MutPtr<NativeKey>> = .None
+    if ok { made = Crypt.key_new(k[..key.len], if gcm { auth[..0] } else { auth[..] }, if way == .In { 1 } else { 0 }) }
     std.mem.volatile_zero(mut k)
     std.mem.volatile_zero(mut auth)
-    c
+    made
 }
 
-/// Keys for AES-GCM, choosing AES-128 or AES-256 by the length of `master`.
-pub fn Srtp.new(master: [u8]) -> Srtp fails { std.crypto.AeadError } {
-    Srtp.with_suite(if master.len == 28 { .Aes128Gcm } else { .Aes256Gcm }, master)?
-}
-
-/// `master` is the master key followed by the master salt.
-pub fn Srtp.with_suite(suite: Suite, master: [u8]) -> Srtp fails { std.crypto.AeadError } {
-    if master.len != suite.master_len() { fail std.crypto.AeadError.InvalidKeyLength }
-    if suite is .AesCmSha1_80 | .AesCmSha1_32 {
-        let key = master[..16]
-        let salt = master[16..]
-        let keys = CmKeys { rtp: CmKey.derive(key, salt, 0), rtcp: CmKey.derive(key, salt, 3) }
-        return Srtp { tag: if suite is .AesCmSha1_80 { 10 } else { 4 }, keys: .Cm { keys: Box.new(move keys) } }
+/// `master` is the master key followed by the master salt. `.None` if it is not as long as `suite`
+/// wants, or memory is short.
+pub fn Srtp.new(suite: Suite, master: [u8], way: Way) -> Option<Srtp> needs { Crypt } {
+    if master.len != suite.master_len() { return .None }
+    let gcm = suite is .Aes128Gcm | .Aes256Gcm
+    let cut = master.len - if gcm { 12 } else { 14 }
+    let k = Srtp {
+        tag: match suite { .AesCmSha1_80 => 10, .AesCmSha1_32 => 4, _ => TAG }, gcm,
+        rtp: std.cell.Cell.new(.None), rtcp: std.cell.Cell.new(.None), rtp_salt: [0; 16], rtcp_salt: [0; 16],
     }
-    let klen = master.len - 12
-    let key = master[..klen]
-    let salt = master[klen..]
-    let k: [u8; 32] = [0; 32]
-    let rtp_salt: [u8; 12] = [0; 12]
-    let rtcp_salt: [u8; 12] = [0; 12]
-    srtp_derive(key, salt, 0, mut k[..klen])
-    let rtp = std.crypto.AesGcmKey.new(k[..klen])?
-    srtp_derive(key, salt, 2, mut rtp_salt)
-    srtp_derive(key, salt, 3, mut k[..klen])
-    let rtcp = std.crypto.AesGcmKey.new(k[..klen])?
-    srtp_derive(key, salt, 5, mut rtcp_salt)
-    std.mem.volatile_zero(mut k)
-    Srtp { tag: 16, keys: .Gcm { rtp, rtcp, rtp_salt, rtcp_salt } }
+    k.rtp.set(srtp_key(master[..cut], master[cut..], 0, gcm, way, mut k.rtp_salt))
+    k.rtcp.set(srtp_key(master[..cut], master[cut..], 3, gcm, way, mut k.rtcp_salt))
+    if k.rtp.get() is .None || k.rtcp.get() is .None {
+        k.free()
+        return .None
+    }
+    .Some(move k)
+}
+
+/// Gives the keys back. A freed session seals and opens nothing.
+pub fn Srtp.free(k: Srtp) needs { Crypt } {
+    Crypt.key_free(k.rtp.replace(.None))
+    Crypt.key_free(k.rtcp.replace(.None))
 }
 
 @inline
-priv fn nonce_of(salt: [u8; 12], ssrc: u32, index: u64) -> [u8; 12] {
-    let n = salt
+priv fn nonce_of(salt: [u8; 16], ssrc: u32, index: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut n, salt[..12])
     n[2] = n[2] ^ (ssrc >> 24).to_u8()
     n[3] = n[3] ^ (ssrc >> 16).to_u8()
     n[4] = n[4] ^ (ssrc >> 8).to_u8()
@@ -602,13 +129,13 @@ priv fn nonce_of(salt: [u8; 12], ssrc: u32, index: u64) -> [u8; 12] {
     n
 }
 
-/// XORs `src` into `dst` with the keystream of one packet.
+/// The counter block AES-CM starts a packet at.
 @inline
-priv fn CmKey.xor(k: CmKey, ssrc: u32, index: u64, src: [u8], mut dst: [u8]) {
-    let iv = k.salt
+priv fn counter_of(salt: [u8; 16], ssrc: u32, index: u64) -> [u8; 16] {
+    let iv = salt
     for i in 0..4u64 { iv[4 + i] = iv[4 + i] ^ (ssrc >> (24 - 8 * i).to_u32()).to_u8() }
     for i in 0..6u64 { iv[8 + i] = iv[8 + i] ^ (index >> (40 - 8 * i)).to_u8() }
-    k.cipher.xor(iv, src, mut dst)
+    iv
 }
 
 /// The rollover counter as the four bytes RFC 3711 authenticates after a packet.
@@ -619,153 +146,94 @@ priv fn srtp_roc_bytes(index: u64) -> [u8; 4] {
 
 /// Encrypts `plain` into `out` (payload then tag), authenticating `header`. `index` is the
 /// 48-bit ROC and sequence number, which must never repeat for an SSRC.
-@inline
-pub fn Srtp.seal_rtp(k: Srtp, header: [u8], ssrc: u32, index: u64, plain: [u8], mut out: [u8]) -> bool
+pub fn Srtp.seal_rtp(k: Srtp, header: [u8], ssrc: u32, index: u64, plain: [u8], mut out: [u8]) -> bool needs { Crypt }
     requires out.len >= k.tag && out.len - k.tag == plain.len {
-    let ok = k.encrypt_rtp(header, ssrc, index, plain, mut out)
-    if k.keys is .Cm { keys } {
-        let digest = keys.view().rtp.mac.sign(header, out[..plain.len], srtp_roc_bytes(index))
-        let _ = std.slice.copy_bytes(mut out[plain.len..], digest[..k.tag])
-    }
-    ok
-}
-
-/// A packet from [[Srtp.encrypt_rtp]] that may still lack its tag.
-@derive(Copy)
-pub struct Unsigned {
-    /// Where its header starts in the buffer.
-    pub at: u32
-    /// Bytes of header and payload. Its tag goes right after them.
-    pub len: u32
-    /// The upper 32 bits of its index.
-    pub roc: u32
-}
-
-/// The first half of [[Srtp.seal_rtp]], for sealing several packets into one buffer: follow it with
-/// one [[Srtp.sign_rtp]] for all of them. HMAC-SHA1 costs a third as much eight packets at a
-/// time. AES-GCM writes its tag here and leaves nothing to sign.
-@inline
-pub fn Srtp.encrypt_rtp(k: Srtp, header: [u8], ssrc: u32, index: u64, plain: [u8], mut out: [u8]) -> bool
-    requires out.len >= k.tag && out.len - k.tag == plain.len {
-    let ok = true
-    match k.keys {
-        .Gcm { rtp, rtp_salt, .. } => rtp.seal_into(nonce_of(rtp_salt, ssrc, index), header, plain, mut out) catch { _ => ok = false },
-        .Cm { keys } => keys.view().rtp.xor(ssrc, index, plain, mut out[..plain.len]),
-    }
-    ok
-}
-
-/// Whether [[Srtp.encrypt_rtp]] leaves out the tag.
-@inline
-pub fn Srtp.signs_apart(k: Srtp) -> bool { k.keys is .Cm { .. } }
-
-/// Writes the tags [[Srtp.encrypt_rtp]] left out.
-pub fn Srtp.sign_rtp(k: Srtp, mut buf: [u8], packets: [Unsigned]) {
-    if k.keys is .Cm { keys } {
-        let i: u64 = 0
-        // Eight lanes cost as much as two or three packets one by one.
-        while packets.len - i >= 3 {
-            let n = std.num.min(packets.len - i, SHA1_LANES)
-            keys.view().rtp.mac.sign8(mut buf, packets[i..i + n], k.tag)
-            i += n
-        }
-        for p in packets[i..] {
-            let at = p.at.to_u64()
-            let end = at + p.len.to_u64()
-            let digest = keys.view().rtp.mac.sign(buf[at..end], srtp_roc_bytes(p.roc.to_u64() << 16), "")
-            let _ = std.slice.copy_bytes(mut buf[end..end + k.tag], digest[..k.tag])
-        }
-    }
-}
-
-/// Appends the authenticated payload to `out`, or returns false and leaves it alone.
-@inline
-pub fn Srtp.open_rtp(k: Srtp, header: [u8], ssrc: u32, index: u64, sealed: [u8], mut out: std.bytes.Bytes) -> bool {
-    if sealed.len < k.tag { return false }
-    match k.keys {
-        .Gcm { rtp, rtp_salt, .. } => {
-            let ok = true
-            rtp.open(nonce_of(rtp_salt, ssrc, index), header, sealed, mut out) catch { _ => ok = false }
-            ok
-        },
-        .Cm { keys } => {
-            let n = sealed.len - k.tag
-            let digest = keys.view().rtp.mac.sign(header, sealed[..n], srtp_roc_bytes(index))
-            if !std.crypto.ct_eq(digest[..k.tag], sealed[n..]) { return false }
-            let start = out.len()
-            out.resize(start + n, 0)
-            keys.view().rtp.xor(ssrc, index, sealed[..n], mut out.slice_mut(start, start + n))
-            true
-        },
-    }
-}
-
-/// Seals a whole compound RTCP packet, appending it to `out`.
-pub fn Srtp.seal_rtcp(k: Srtp, index: u32, packet: [u8], mut out: std.bytes.Bytes) -> bool requires packet.len >= 8 {
-    let ssrc = std.bytes.load_u32_be(packet, 4)
-    let word = index | 0x8000_0000
-    let start = out.len()
-    out.push_bytes(packet[..8])
-    match k.keys {
-        .Gcm { rtcp, rtcp_salt, .. } => {
-            let aad: [u8; 12] = [0; 12]
-            for i in 0..8 { aad[i] = packet[i] }
-            std.bytes.store_u32_be_slice(mut aad, 8, word)
-            let ok = true
-            rtcp.seal(nonce_of(rtcp_salt, ssrc, index.to_u64()), aad, packet[8..], mut out) catch { _ => ok = false }
-            if !ok {
-                out.truncate(start)
-                return false
-            }
-            out.push_u32_be(word)
-        },
-        .Cm { keys } => {
-            let end = start + packet.len
-            out.resize(end, 0)
-            keys.view().rtcp.xor(ssrc, index.to_u64(), packet[8..], mut out.slice_mut(start + 8, end))
-            out.push_u32_be(word)
-            let digest = keys.view().rtcp.mac.sign(out.view_range(start, end + 4), "", "")
-            out.push_bytes(digest[..CM_RTCP_TAG])
-        },
-    }
+    if k.gcm { return Crypt.seal(k.rtp.get(), nonce_of(k.rtp_salt, ssrc, index), header, plain, mut out) == 0 }
+    let digest: [u8; 20] = [0; 20]
+    if Crypt.xor(k.rtp.get(), counter_of(k.rtp_salt, ssrc, index), plain, mut out[..plain.len]) != 0 { return false }
+    if Crypt.sign(k.rtp.get(), header, out[..plain.len], srtp_roc_bytes(index), mut digest) != 0 { return false }
+    let _ = std.slice.copy_bytes(mut out[plain.len..], digest[..k.tag])
     true
 }
 
+/// Appends the authenticated payload to `out`, or returns false and leaves it alone.
+pub fn Srtp.open_rtp(k: Srtp, header: [u8], ssrc: u32, index: u64, sealed: [u8], mut out: std.bytes.Bytes) -> bool needs { Crypt } {
+    if sealed.len < k.tag { return false }
+    let n = sealed.len - k.tag
+    let start = out.len()
+    let ok = false
+    if k.gcm {
+        out.resize(start + n, 0)
+        ok = Crypt.open(k.rtp.get(), nonce_of(k.rtp_salt, ssrc, index), header, sealed, mut out.slice_mut(start, start + n)) == 0
+    } else {
+        let digest: [u8; 20] = [0; 20]
+        if Crypt.sign(k.rtp.get(), header, sealed[..n], srtp_roc_bytes(index), mut digest) != 0 { return false }
+        if !std.crypto.ct_eq(digest[..k.tag], sealed[n..]) { return false }
+        out.resize(start + n, 0)
+        ok = Crypt.xor(k.rtp.get(), counter_of(k.rtp_salt, ssrc, index), sealed[..n], mut out.slice_mut(start, start + n)) == 0
+    }
+    if !ok { out.truncate(start) }
+    ok
+}
+
+/// Seals a whole compound RTCP packet, appending it to `out`, or returns false and leaves that alone.
+pub fn Srtp.seal_rtcp(k: Srtp, index: u32, packet: [u8], mut out: std.bytes.Bytes) -> bool needs { Crypt } requires packet.len >= 8 {
+    let ssrc = std.bytes.load_u32_be(packet, 4)
+    let word = index | 0x8000_0000
+    let start = out.len()
+    let end = start + packet.len
+    out.push_bytes(packet[..8])
+    let ok = false
+    if k.gcm {
+        let aad: [u8; 12] = [0; 12]
+        for i in 0..8 { aad[i] = packet[i] }
+        std.bytes.store_u32_be_slice(mut aad, 8, word)
+        out.resize(end + TAG, 0)
+        ok = Crypt.seal(k.rtcp.get(), nonce_of(k.rtcp_salt, ssrc, index.to_u64()), aad, packet[8..], mut out.slice_mut(start + 8, end + TAG)) == 0
+        out.push_u32_be(word)
+    } else {
+        let digest: [u8; 20] = [0; 20]
+        out.resize(end, 0)
+        ok = Crypt.xor(k.rtcp.get(), counter_of(k.rtcp_salt, ssrc, index.to_u64()), packet[8..], mut out.slice_mut(start + 8, end)) == 0
+        out.push_u32_be(word)
+        ok = ok && Crypt.sign(k.rtcp.get(), out.view_range(start, end + 4), "", "", mut digest) == 0
+        out.push_bytes(digest[..CM_RTCP_TAG])
+    }
+    if !ok { out.truncate(start) }
+    ok
+}
+
 /// Opens SRTCP into `out`, returning its 31-bit index.
-pub fn Srtp.open_rtcp(k: Srtp, data: [u8], mut out: std.bytes.Bytes) -> Option<u32> {
+pub fn Srtp.open_rtcp(k: Srtp, data: [u8], mut out: std.bytes.Bytes) -> Option<u32> needs { Crypt } {
     // The index comes after the tag in AES-GCM and before it otherwise.
-    let gcm = k.keys is .Gcm { .. }
-    let tail: u64 = if gcm { TAG + 4 } else { 4 + CM_RTCP_TAG }
+    let tail: u64 = if k.gcm { TAG + 4 } else { 4 + CM_RTCP_TAG }
     if data.len < 8 + tail { return .None }
-    let word = std.bytes.load_u32_be(data, if gcm { data.len - 4 } else { data.len - tail })
+    let word = std.bytes.load_u32_be(data, if k.gcm { data.len - 4 } else { data.len - tail })
     if word >> 31 == 0 { return .None }
     let index = word & 0x7fff_ffff
     let ssrc = std.bytes.load_u32_be(data, 4)
     let start = out.len()
-    match k.keys {
-        .Gcm { rtcp, rtcp_salt, .. } => {
-            let aad: [u8; 12] = [0; 12]
-            for i in 0..8 { aad[i] = data[i] }
-            std.bytes.store_u32_be_slice(mut aad, 8, word)
-            out.push_bytes(data[..8])
-            let ok = true
-            rtcp.open(nonce_of(rtcp_salt, ssrc, index.to_u64()), aad, data[8..data.len - 4], mut out) catch { _ => ok = false }
-            if !ok {
-                out.truncate(start)
-                return .None
-            }
-        },
-        .Cm { keys } => {
-            let signed = data.len - CM_RTCP_TAG
-            let digest = keys.view().rtcp.mac.sign(data[..signed], "", "")
-            if !std.crypto.ct_eq(digest[..CM_RTCP_TAG], data[signed..]) { return .None }
-            let n = signed - 4
-            out.push_bytes(data[..8])
-            out.resize(start + n, 0)
-            keys.view().rtcp.xor(ssrc, index.to_u64(), data[8..n], mut out.slice_mut(start + 8, start + n))
-        },
+    let n = data.len - tail
+    let ok = false
+    if k.gcm {
+        let aad: [u8; 12] = [0; 12]
+        for i in 0..8 { aad[i] = data[i] }
+        std.bytes.store_u32_be_slice(mut aad, 8, word)
+        out.push_bytes(data[..8])
+        out.resize(start + n, 0)
+        ok = Crypt.open(k.rtcp.get(), nonce_of(k.rtcp_salt, ssrc, index.to_u64()), aad, data[8..data.len - 4], mut out.slice_mut(start + 8, start + n)) == 0
+    } else {
+        let digest: [u8; 20] = [0; 20]
+        let signed = data.len - CM_RTCP_TAG
+        if Crypt.sign(k.rtcp.get(), data[..signed], "", "", mut digest) != 0 { return .None }
+        if !std.crypto.ct_eq(digest[..CM_RTCP_TAG], data[signed..]) { return .None }
+        out.push_bytes(data[..8])
+        out.resize(start + n, 0)
+        ok = Crypt.xor(k.rtcp.get(), counter_of(k.rtcp_salt, ssrc, index.to_u64()), data[8..n], mut out.slice_mut(start + 8, start + n)) == 0
     }
-    .Some(index)
+    if ok { return .Some(index) }
+    out.truncate(start)
+    .None
 }
 
 /// How far behind the newest packet one may be. RFC 3711 asks for 64, which a video stream sends in a

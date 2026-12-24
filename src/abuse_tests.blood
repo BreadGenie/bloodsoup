@@ -1,0 +1,194 @@
+/// Whole rooms under abuse, for each codec: peers send damaged packets and reports while members
+/// come, go and take each other's places.
+namespace soup
+
+const ABUSE_FORMATS: [MediaFormat; 6] = [.Opus, .Vp8, .Vp9, .H264, .Av1, .Other]
+
+/// A subscriber in slot `i` with a stream `ssrc`, in the way of a random kind of consumer.
+priv fn abuse_consumer(mut e: Engine, i: u64, ssrc: u32, format: MediaFormat, mut rng: std.rand.Rng) {
+    let c = e.consumers[i].clone()
+    let shape = [TYPE_SIMPLE, TYPE_SIMULCAST, TYPE_SVC, TYPE_PIPE][rng.below(4)]
+    let rtx = rng.below(2) == 0
+    c.live = true
+    c.shape = shape
+    c.paused = false
+    c.codecs = [(101, if rtx { 102 } else { 255 })]
+    c.repeats = rng.below(4) != 0
+    c.twcc_id = if rng.below(2) == 0 { 5 } else { 0 }
+    c.time_id = if rng.below(2) == 0 { 3 } else { 0 }
+    c.outs = []
+    let t = i + 1
+    e.transports[t].outs.clear()
+    let choice: Choice = if shape == TYPE_SIMULCAST { .Streams } else if shape == TYPE_SVC { .Layers } else { .All }
+    for o in 0..if shape == TYPE_PIPE { 3u64 } else { 1 } {
+        let own = ssrc + o.to_u32()
+        let sel = Selector.new(choice, format, 3, 3, 3, 90_000, first_seq(own))
+        c.outs.push(Out.new(own, if rtx { own + 100_000 } else { 0 }, move sel))
+        let _ = add_route(mut e.transports[t].outs, Route { ssrc: own, producer: i.to_u32(), stream: o.to_u16(), rtx: false })
+    }
+    let estimated = c.twcc_id != 0
+    e.consumers[i] = c
+    if estimated && e.transports[t].bwe.is_empty() {
+        e.transports[t].limits.bwe = true
+        e.transports[t].estimate()
+    }
+}
+
+priv fn abuse_room(format: MediaFormat, mut rng: std.rand.Rng) -> Engine needs { Crypt } fails { std.Malformed } {
+    let e = test_room(4, true)?
+    for t in 0..5u64 {
+        e.transports[t].send_with(.None)
+        e.transports[t].receive_with(.None)
+        e.transports[t].srtp = false
+    }
+    e.producers[0].shape = TYPE_SIMULCAST
+    e.producers[0].rtx_pts[97] = 96
+    e.producers[0].streams = []
+    e.producers[0].feeds = []
+    for uri in 0..EXT_COUNT { e.producers[0].params.exts[uri + 1] = uri.to_u8() + 1 }
+    e.transports[0].routes.clear()
+    for s in 0..3u32 {
+        e.producers[0].streams.push(Stream.new(7 + s, 17 + s, 70 + s))
+        e.producers[0].feeds.push(Feed.new(format, 3, 3))
+        let _ = add_route(mut e.transports[0].routes, Route { ssrc: 7 + s, producer: 0, stream: s.to_u16(), rtx: false })
+        let _ = add_route(mut e.transports[0].routes, Route { ssrc: 17 + s, producer: 0, stream: s.to_u16(), rtx: true })
+    }
+    for i in 0..4u64 { abuse_consumer(mut e, i, 900 + 10 * i.to_u32(), format, mut rng) }
+    e
+}
+
+/// A packet that is mostly right: extensions of any kind and length, and a payload that begins like
+/// `format` sometimes does.
+priv fn abuse_packet(s: u64, seq: u64, ts: u32, format: MediaFormat, mut rng: std.rand.Rng) -> Vec<u8> {
+    let b: Vec<u8> = [if rng.below(3) == 0 { 0x80 } else { 0x90 }, 96 | if rng.below(3) == 0 { 0x80 } else { 0u8 }, (seq >> 8).to_u8(), seq.to_u8()]
+    for i in 0..4u32 { b.push((ts >> (24 - 8 * i)).to_u8()) }
+    for x in [0u8, 0, 0, 7 + s.to_u8()] { b.push(x) }
+    if b[0] == 0x90 {
+        let two = rng.below(3) == 0
+        let block: Vec<u8> = []
+        for _ in 0..rng.below(4) {
+            let id = 1 + rng.below(EXT_COUNT + 1).to_u8()
+            let n = if two { rng.below(60) } else { 1 + rng.below(16) }
+            if two {
+                block.push(id)
+                block.push(n.to_u8())
+            } else {
+                block.push((id << 4) | (n - 1).to_u8())
+            }
+            for _ in 0..n { block.push(rng.next().to_u8()) }
+        }
+        while block.len() % 4 != 0 { block.push(0) }
+        for x in [if two { 0x10u8 } else { 0xbe }, if two { 0u8 } else { 0xde }, 0u8, (block.len() / 4).to_u8()] { b.push(x) }
+        for x in block { b.push(x) }
+    }
+    let heads: [[u8; 6]; 6] = [
+        [0x78, 1, 2, 3, 4, 5], [0x90, 0xe0, 0x80, seq.to_u8(), 1, 0x20], [0xba, 0x80 | (seq >> 8).to_u8() & 0x7f, seq.to_u8(), 0x31, 9, 0x10],
+        [0x7c, 0x85, 0x88, 0x80, 0, 1], [0x18, 0x0a, 0x0b, 0, 0, 0], [1, 2, 3, 4, 5, 6],
+    ]
+    let k = match format { .Opus => 0u64, .Vp8 => 1, .Vp9 => 2, .H264 => 3, .Av1 => 4, .Other => 5 }
+    for x in heads[k] { b.push(if rng.below(8) == 0 { rng.next().to_u8() } else { x }) }
+    for _ in 0..rng.below(60) { b.push(rng.next().to_u8()) }
+    b
+}
+
+priv fn abuse_harm(mut b: Vec<u8>, mut rng: std.rand.Rng) {
+    if b.len() == 0 { return }
+    for _ in 0..1 + rng.below(3) { b[rng.below(b.len())] = rng.next().to_u8() }
+    if rng.below(3) == 0 { b.truncate(rng.below(b.len() + 1)) }
+}
+
+/// What a subscriber may send back.
+priv fn abuse_report(ssrc: u32, top: u64, mut rng: std.rand.Rng) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_empty_rr(mut out, 1)
+    let lost: Vec<u64> = []
+    for i in 0..rng.below(40) { lost.push((top + i).saturating_sub(rng.below(60))) }
+    lost.sort_by { a, b => a.cmp(b) }
+    if lost.len() > 0 { put_nack(mut out, 1, ssrc, lost) }
+    if rng.below(3) == 0 { put_pli(mut out, 1, ssrc) }
+    let b = out.view_of().to_vec()
+    if rng.below(3) == 0 { abuse_harm(mut b, mut rng) }
+    b
+}
+
+/// Checks that everything in `tx` is for somebody who is there, counts the media and the resends in
+/// `seen`, and forgets it.
+priv fn abuse_file(e: Engine, mut tx: Tx, mut seen: [u64; 2]) -> bool {
+    let ok = true
+    for run in tx.runs {
+        let t = run.fd.to_u64()
+        let at = run.off.to_u64()
+        let end = at + run.len.to_u64()
+        while at < end {
+            let b = tx.buf[at..std.num.min(at + run.seg.to_u64(), end)]
+            at += run.seg.to_u64()
+            if t == 0 || is_rtcp(b) { continue }
+            let ssrc = std.bytes.load_u32_be(b, 8)
+            let mine = ssrc == PROBE_SSRC
+            for o in e.consumers[t - 1].outs {
+                if ssrc == o.ssrc { seen[0] += 1 }
+                if ssrc == o.rtx_ssrc { seen[1] += 1 }
+                mine = mine || ssrc == o.ssrc || ssrc == o.rtx_ssrc
+            }
+            ok = ok && mine && e.consumers[t - 1].live && rtp_parse(b) is .Some(_)
+        }
+    }
+    tx.clear()
+    ok
+}
+
+priv fn abuse_run(format: MediaFormat, mut rng: std.rand.Rng) needs { Crypt } fails { std.Malformed } {
+    let e = abuse_room(format, mut rng)?
+    let tx = Tx.new()
+    let seen: [u64; 2] = [0, 0]
+    let seqs: [u64; 3] = [10, 65_500, 32_760]
+    let fresh: u32 = 5000
+    let now: u64 = 1_000_000
+    for step in 0..1500u64 {
+        now += rng.below(20_000)
+        for s in 0..3u64 {
+            for _ in 0..rng.below(4) {
+                let b = abuse_packet(s, seqs[s] & 0xffff, (step * 3000).to_u32(), format, mut rng)
+                if rng.below(10) == 0 { abuse_harm(mut b, mut rng) }
+                if rng.below(12) != 0 { e.receive(0, test_addr(1000), b, now, mut tx) }
+                seqs[s] += if rng.below(200) == 0 { rng.below(3000) } else { 1 }
+            }
+        }
+        test_deliver(mut e, mut tx)
+        let i = rng.below(4)
+        match rng.below(40) {
+            0 => {
+                // Leaves, and another takes the slot, sometimes under the same SSRC.
+                let ssrc = if rng.below(2) == 0 { e.consumers[i].outs[0].ssrc } else { fresh }
+                fresh += 10
+                assert abuse_file(e, mut tx, mut seen)
+                e.forget_waiting(i)
+                abuse_consumer(mut e, i, ssrc, format, mut rng)
+            }
+            1 => {
+                e.consumers[i].paused = !e.consumers[i].paused
+                if e.consumers[i].paused { e.halt(i) } else { e.restart(i, now) }
+            }
+            2 => e.transports[i + 1].remote = if e.transports[i + 1].remote.is_set() { Addr.none() } else { test_addr(1001 + i.to_u16()) }
+            3 => { for s in 0..3u64 { e.producers[0].streams[s].log.slim() } }
+            k if k < 20 => {
+                let o = rng.below(e.consumers[i].outs.len())
+                let b = abuse_report(e.consumers[i].outs[o].ssrc, e.consumers[i].outs[o].sel.top_out, mut rng)
+                e.receive(i + 1, test_addr(1001 + i.to_u16()), b, now, mut tx)
+            }
+            _ => {}
+        }
+        e.tick(now, mut tx)
+        assert abuse_file(e, mut tx, mut seen)
+        e.events.clear()
+    }
+    assert seen[0] > 1000
+    assert seen[1] > 10
+}
+
+test "a room survives whatever its peers send while members come and go" (seed: u64) {
+    provide { Crypt } {
+        let rng = std.rand.seeded(seed)
+        for format in ABUSE_FORMATS { abuse_run(format, mut rng)? }
+    }
+}

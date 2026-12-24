@@ -22,7 +22,7 @@ test "the log grows with bitrate and keeps every packet inside the retention tim
     for i in 0..3000u64 {
         payload[0] = i.to_u8()
         payload[999] = (i >> 8).to_u8()
-        l.put(65000 + i, h, 96, payload, b"\x10\x01", (0, 0), PacketInfo.none(), i * 1000)
+        l.put(65000 + i, h, 96, payload, b"\x10\x01", (0, 0), PacketInfo.none(), i * 1000, true)
     }
     assert l.bytes.len() > small
     for i in 2010..3000u64 {
@@ -45,13 +45,91 @@ test "the log keeps packets for as long as its farthest receiver may ask for the
         let now = 1_000_000 + i * 2000
         if i % 500 == 0 && i < 3000 { l.keep_for(600_000, now) }
         if i % 500 == 250 { l.keep_for(20_000, now) }
-        l.put(i, h, 96, payload, [], (0, 0), PacketInfo.none(), now)
+        l.put(i, h, 96, payload, [], (0, 0), PacketInfo.none(), now, true)
         if i == 4000 { assert l.find(i - 1040) is .Some(_) }
         // No more than what a report may claim.
         if i == 1000 { l.keep_for(1 << 40, now) }
     }
     // The far one has left, and the memory stays as it is.
     assert l.bytes.len() <= 1 << 21 && l.retain == LOG_RETAIN_US
+}
+
+/// Stores packet `i`, whose bytes tell its number.
+priv fn log_packet(mut l: Log, i: u64, size: u64, now: u64, grows: bool) {
+    let h = Rtp { ssrc: 1, ts: 0, seq: 0, pt: 96, marker: false, padded: false, ext: 0, ext_len: 0, ext_two_byte: false, payload: 12 }
+    let payload: Vec<u8> = Vec.filled(size, (i * 7).to_u8())
+    l.put(i, h, 96, payload, [], (0, 0), PacketInfo.none(), now, grows)
+}
+
+/// Whether packet `i` is there and what it was.
+priv fn log_has(l: Log, i: u64) -> bool {
+    let .Some(e) = l.find(i) else { return false }
+    let at = e.pos % l.bytes.len() + HEADROOM
+    let ok = true
+    for x in l.bytes[at..at + e.len.to_u64()] { ok = ok && x == (i * 7).to_u8() }
+    ok
+}
+
+test "a log gives a spike's memory back, and still has the last second" {
+    let l = Log.new()
+    let i: u64 = 0
+    let now: u64 = 1_000_000
+    // Ten seconds of 16 Mbit/s, then 160 kbit/s.
+    for _ in 0..20_000u64 {
+        log_packet(mut l, i, 1000, now, true)
+        i += 1
+        now += 500
+        if i % 2000 == 0 { l.slim() }
+    }
+    let big = l.size()
+    assert big > 2_000_000
+    for n in 1..1601u64 {
+        log_packet(mut l, i, 1000, now, true)
+        i += 1
+        now += 50_000
+        if n % 20 == 0 {
+            l.slim()
+            for back in 1..20u64 { assert log_has(l, i - back) }
+        }
+        // Not at the first quiet moment.
+        if n == 9 * 20 { assert l.size() == big }
+    }
+    assert l.size() < 150_000
+    // And it grows again.
+    for _ in 0..4000u64 {
+        log_packet(mut l, i, 1000, now, true)
+        i += 1
+        now += 500
+    }
+    for back in 1..2000u64 { assert log_has(l, i - back) }
+}
+
+test "whatever a log is fed, what it finds is what was stored" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let l = Log.new()
+    let i: u64 = 0
+    let now: u64 = 1_000_000
+    for _ in 0..60u64 {
+        let size = 1 + rng.below(1400)
+        let gap = 1 + rng.below(40_000)
+        let grows = rng.below(4) != 0
+        for _ in 0..rng.below(300) {
+            log_packet(mut l, i, 1 + rng.below(size), now, grows)
+            i += 1 + if rng.below(20) == 0 { rng.below(50) } else { 0 }
+            now += gap
+            if rng.below(30) == 0 { l.slim() }
+        }
+        for back in 1..std.num.min(i, 3000) {
+            if l.find(i - back) is .Some(_) { assert log_has(l, i - back) }
+        }
+    }
+}
+
+test "a log that may not grow keeps the newest packets it has room for" {
+    let l = Log.new()
+    let size = l.size()
+    for i in 0..5000u64 { log_packet(mut l, i, 1000, 1_000_000 + i * 100, false) }
+    assert l.size() == size && log_has(l, 4999) && log_has(l, 4990) && l.find(4900) is .None
 }
 
 test "nack round trips" {
