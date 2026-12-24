@@ -442,6 +442,16 @@ test "svc ends pictures at the layer it forwards and climbs only at key frames" 
     }
 }
 
+test "the clock for reports runs on when the lowest layer is left out" {
+    for ksvc in [false, true] {
+        let r = Rig.new(.Layers, .Vp9, 1, 3, 3)
+        let wire: Vec<RigWire> = []
+        for k in 0..30u64 { r.senders[0].vp9(k == 0, 3, ksvc, 1000 + k * 33_333, mut wire) }
+        r.arrive_all(mut wire)
+        assert r.s.last_ts == r.sent[r.sent.len() - 1].ts && r.s.last_us == 1000 + 29 * 33_333
+    }
+}
+
 /// The picture and spatial layer of the `i`th packet sent.
 priv fn Rig.part(r: Rig, i: u64) -> (u64, u8) {
     let k = r.sent[i].seq - r.senders[0].first

@@ -760,13 +760,12 @@ priv fn Selector.advance(mut s: Selector, feeds: [Feed], seq: u64, ts: u32, d: P
         if d.pid_at != 0 { s.out_pid = d.pid.wrapping_add(s.now.pid) }
         if d.tl0_at != 0 { s.out_tl0 = d.tl0.wrapping_add(s.now.tl0) }
         if d.has(PKT_DD) { s.out_frame = d.frame.wrapping_add(s.now.frame) }
-        if new_picture {
-            // Codecs that reorder pictures send timestamps that go back and forth.
-            let out_ts = ts.wrapping_add(s.now.ts)
-            if begin || out_ts.wrapping_sub(s.last_ts) < 0x8000_0000 {
-                s.last_ts = out_ts
-                s.last_us = at
-            }
+        // Not only at a picture's first packet, which may be of a layer that is left out. Codecs that
+        // reorder pictures send timestamps that go back and forth.
+        let out_ts = ts.wrapping_add(s.now.ts)
+        if begin || (out_ts != s.last_ts && out_ts.wrapping_sub(s.last_ts) < 0x8000_0000) {
+            s.last_ts = out_ts
+            s.last_us = at
         }
     } else {
         s.open = false
