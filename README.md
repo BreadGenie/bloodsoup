@@ -1,23 +1,30 @@
+<div align="center">
+
 <img src="assets/icon.svg" width="64" height="64" alt="">
+<h1>bloodsoup</h1>
 
-# bloodsoup
+</div>
 
-A drop-in replacement for [mediasoup](https://mediasoup.org)'s worker, written in [Blood](https://blood-lang.org). Your application, mediasoup's Node library and your clients stay as they are. Only the process that moves the media changes:
+bloodsoup is a drop-in replacement for [mediasoup](https://mediasoup.org)'s media worker, written in [Blood](https://blood-lang.org). It used less CPU and memory in our loopback tests. Your app, mediasoup's Node library and your clients stay the same.
+
+> [!WARNING]
+> Blood is pre-alpha. Nobody has audited bloodsoup's cryptography. Use it only for calls you can afford to lose.
+
+[Build the worker](#build), then start your app with it from the repo root.
 
 ```sh
 MEDIASOUP_WORKER_BIN=$PWD/build/bloodsoup-worker node your-app.js
 ```
 
-or, for one worker, `mediasoup.createWorker({ workerBin: "…/bloodsoup-worker" })`.
+To switch just one worker, use `mediasoup.createWorker({ workerBin: "…/bloodsoup-worker" })`.
 
-> [!WARNING]
-> Young software on a pre-alpha language, with cryptography nobody has audited. Try it on calls you can afford to lose.
+bloodsoup has only run on Linux x86-64. It compiles for ARM64 but has never run there. mediasoup's Rust crate links its worker into the app, so it can't use this binary.
 
 ## Results
 
-The same Node library, traffic and load generator, with only the worker swapped. CPU is what the worker used per packet that arrived.
+We ran the same traffic through mediasoup 3.32.1 on loopback with AES-GCM, changing only the worker. We divided each worker's CPU time by the number of packets received.
 
-| Publishers × subscribers | mediasoup | bloodsoup | CPU | Memory |
+| Publishers × subscribers | mediasoup | bloodsoup | CPU reduction | Memory (mediasoup → bloodsoup) |
 | --- | --- | --- | --- | --- |
 | 4 × 4, video | 44.3 µs | 15.6 µs | 2.8× less | 19.2 → 6.3 MB |
 | 10 × 10, video | 36.1 µs | 11.3 µs | 3.2× less | 42.3 → 7.6 MB |
@@ -26,32 +33,33 @@ The same Node library, traffic and load generator, with only the worker swapped.
 | 20 × 30, video | 18.1 µs, lost 23% | 8.7 µs, lost none | 2.1× less | 127 → 11.5 MB |
 | 1 × 300, video | 21.7 µs, lost 43% | 6.2 µs, lost none | 3.5× less | 119 → 11.9 MB |
 
-An idle worker takes 5.0 MB instead of 11.2 MB. The binary is 1.2 MB instead of 9.7 MB, but uses the system's OpenSSL, where mediasoup brings its own.
+These are medians of seven rounds, alternating workers on a busy machine with 8 virtual cores. Trust the ratios more than the times. With a dedicated core, mediasoup would lose fewer packets.
 
-Medians of seven rounds, taking turns, on loopback with AES-GCM, against mediasoup 3.32.1. The machine has 8 virtual cores and had other work to do, so trust the ratios more than the times. With a core to itself, mediasoup would lose fewer packets.
+bloodsoup uses 5.0 MB at idle versus mediasoup's 11.2 MB. Its binary is 1.2 MB versus 9.7 MB. bloodsoup uses the system's OpenSSL for DTLS. mediasoup ships its own.
 
-## What works
+## How it works
 
-Everything mediasoup's Node library offers. Its own test suite, from versions 3.32.2 and 3.34.1, passes in full against bloodsoup: 215 of 215 and 216 of 216.
+bloodsoup reads the packets already waiting on a socket and stores them once per stream. It then sends each subscriber's packets together using UDP segmentation offload (GSO). It never waits for a batch to fill.
+
+[Design and benchmark method](docs/design.md)
+
+## Compatibility
+
+bloodsoup passed all of mediasoup's Node tests for 3.32.2 (215 of 215) and 3.34.1 (216 of 216).
 
 - WebRTC, plain, pipe and direct transports, and `WebRtcServer`, over UDP and TCP, IPv4 and IPv6
 - Simulcast and SVC for VP8, VP9, H.264 and AV1, and bandwidth estimation both ways
 - SRTP with AES-GCM and AES-CM, DTLS 1.2, ICE-lite, SCTP data channels
 - Audio level and active speaker observers, stats, dumps and trace events
 
-Real calls between Chromium and Firefox pages are checked with `tools/browser.cjs`, also over bad networks.
-
-It does not do these:
-
-- **Run anywhere but Linux.** Only x86-64 has been tried. It compiles for ARM64 too, but has never run there.
-- **Replace the worker of mediasoup's Rust crate,** which links it in instead of starting a process.
+The workers differ in how they pick video layers, pace packets and recover from loss. See [differences from mediasoup](docs/design.md#differences-from-mediasoup).
 
 ## Build
 
 Needs Blood 0.0.19, Clang 16 or newer, `ld.lld`, and OpenSSL 3 with its headers.
 
 ```sh
-. tools/env.sh     # finds the three on most machines
+. tools/env.sh
 blood test
 blood build soup.main -o build/bloodsoup-worker
 ```
@@ -64,20 +72,19 @@ blood build soup.main -o build/bloodsoup-worker
 # mediasoup's own tests. MEDIASOUP_SRC is a checkout of it with generated FlatBuffers code.
 MEDIASOUP_SRC=path/to/mediasoup tools/upstream.sh
 
-# Attacks from every side while a call runs, and minutes of opening and closing everything.
+# Test a call under attack, then check for leaks.
 node tools/hostile.cjs $MS/mediasoup build/bloodsoup-worker 60
 node tools/soak.cjs $MS/mediasoup build/bloodsoup-worker 10
 
-# A call between two real browser pages. $MS also needs mediasoup-client, esbuild and playwright.
+# A call between two Chromium pages; add browser=firefox for Firefox. $MS also needs
+# mediasoup-client, esbuild and playwright.
 node tools/browser.cjs $MS build/bloodsoup-worker codec=vp9 mode=svc
 
-# CPU and memory next to mediasoup's worker, five rounds each.
+# Compare CPU and memory over five rounds per worker.
 clang -O2 -o build/load bench/load.c -lcrypto -lpthread
 node bench/run.cjs $MS/mediasoup "$PWD/build/load" room 5 \
   mediasoup=$MS/mediasoup/worker/out/Release/mediasoup-worker bloodsoup="$PWD/build/bloodsoup-worker"
 ```
-
-[How it works, and how it was measured](docs/design.md).
 
 ## License
 
