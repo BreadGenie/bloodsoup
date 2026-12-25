@@ -90,5 +90,6 @@ When the kernel refuses a GSO send, that one span goes out packet by packet, and
 - In the four smaller scenarios neither worker loses packets. In the two big ones mediasoup does, so its figure there also holds the work for packets that never arrived.
 - Each round waits for the last worker to exit. Before that fix, leftovers from an overloaded worker reached the next round's sockets and looked like corruption.
 - Probes count as received packets.
+- CPU time leaves out what the kernel does in soft interrupts, most of it handing packets on. With the core full on the M4 that was 21–31% of the core for mediasoup and 31–45% for bloodsoup, so the CPU ratios flatter bloodsoup somewhat. The search for the most subscribers (`room/max`) does not depend on it.
 - `CORE=7` keeps every worker on core 7 and the rest of the benchmark off it. Use it where cores differ in speed.
 - `src/engine_speed_tests.blood` times the engine alone, without the kernel. Its head says how to run it.

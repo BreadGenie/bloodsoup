@@ -4,6 +4,7 @@
 // Usage: load <publishers> <subscribers> [own address] [worker's address]
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <linux/sock_diag.h>
 #include <openssl/evp.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -17,17 +18,17 @@
 #include <unistd.h>
 
 #define SAMPLE 16
-#define SINKS 2
+#define SINKS_MOST 8
 typedef struct { uint8_t k[16], salt[12]; EVP_CIPHER_CTX *ctx; } key;
 typedef struct { int fd; struct sockaddr_in to; key k; uint32_t ssrc, ts; uint64_t seq; uint8_t pt; } pub;
 typedef struct { uint32_t ssrc; uint64_t top; } track;
 typedef struct { int fd; key k; track t[64]; int nt; } sub;
 
 static struct in_addr here, there;
-static pub *pubs; static sub *subs; static int npub, nsub;
+static pub *pubs; static sub *subs; static int npub, nsub, sinks;
 static atomic_int stop, measuring;
 static atomic_ullong got, bytes, good, bad;
-static uint32_t *lat[SINKS]; static size_t nlat[SINKS];
+static uint32_t *lat[SINKS_MOST]; static size_t nlat[SINKS_MOST];
 #define LAT_MAX (1 << 21)
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
@@ -85,7 +86,7 @@ static void check(int id, sub *s, uint8_t *b, int n) {
 
 static void *sink(void *arg) {
     int id = (int)(intptr_t)arg, ep = epoll_create1(0);
-    for (int i = id; i < nsub; i += SINKS) { struct epoll_event e = {.events = EPOLLIN, .data.ptr = &subs[i]}; epoll_ctl(ep, EPOLL_CTL_ADD, subs[i].fd, &e); }
+    for (int i = id; i < nsub; i += sinks) { struct epoll_event e = {.events = EPOLLIN, .data.ptr = &subs[i]}; epoll_ctl(ep, EPOLL_CTL_ADD, subs[i].fd, &e); }
     static __thread uint8_t buf[64][2048]; struct mmsghdr m[64]; struct iovec iov[64]; uint64_t n = id;
     for (int i = 0; i < 64; i++) { iov[i] = (struct iovec){buf[i], 2048}; m[i] = (struct mmsghdr){.msg_hdr = {.msg_iov = &iov[i], .msg_iovlen = 1}}; }
     while (!stop) {
@@ -129,12 +130,21 @@ static int frame(pub *p, int from, int to, int per, int size) {
     int n = sendmmsg(p->fd, m + from, to - from, 0); return n < 0 ? 0 : n;
 }
 
+// What subscribers' sockets lost because this program was too slow. The worker is not to blame for it.
+static unsigned long long overrun(void) {
+    unsigned long long n = 0;
+    for (int i = 0; i < nsub; i++) { uint32_t m[SK_MEMINFO_VARS] = {0}; socklen_t l = sizeof m; if (!getsockopt(subs[i].fd, SOL_SOCKET, SO_MEMINFO, m, &l)) n += m[SK_MEMINFO_DROPS]; }
+    return n;
+}
+
 static int cmp(const void *a, const void *b) { uint32_t x = *(uint32_t *)a, y = *(uint32_t *)b; return (x > y) - (x < y); }
 
 int main(int argc, char **argv) {
     if (argc < 3 || argc > 5) return 2;
     if (!inet_aton(argc > 3 ? argv[3] : "127.0.0.1", &here) || !inet_aton(argc > 4 ? argv[4] : "127.0.0.1", &there)) return 2;
     npub = atoi(argv[1]); nsub = atoi(argv[2]); pubs = calloc(npub, sizeof *pubs); subs = calloc(nsub, sizeof *subs);
+    // Enough threads that the worker is what gives in first.
+    sinks = nsub / 32 < 2 ? 2 : nsub / 32 > SINKS_MOST ? SINKS_MOST : nsub / 32;
     setvbuf(stdout, NULL, _IOLBF, 0); int port;
     printf("ports"); for (int i = 0; i < npub; i++) { pubs[i].fd = udp(&port); printf(" %d", port); }
     for (int i = 0; i < nsub; i++) { subs[i].fd = udp(&port); printf(" %d", port); } printf("\n");
@@ -147,8 +157,8 @@ int main(int argc, char **argv) {
         } else if (sscanf(line, "sub %d %63s", &i, hex) == 2) set_key(&subs[i].k, hex, 0);
         else if (sscanf(line, "run %d %d %d %d %d", &fps, &per, &size, &secs, &burst) == 5) break;
     }
-    pthread_t th[SINKS];
-    for (int i = 0; i < SINKS; i++) { lat[i] = malloc(LAT_MAX * 4); pthread_create(&th[i], NULL, sink, (void *)(intptr_t)i); }
+    pthread_t th[SINKS_MOST];
+    for (int i = 0; i < sinks; i++) { lat[i] = malloc(LAT_MAX * 4); pthread_create(&th[i], NULL, sink, (void *)(intptr_t)i); }
     int parts = burst ? 1 : per;
     uint64_t start = now_ns(), step = 1000000000ull / fps / npub / parts, sent = 0, warm = start + 1500000000ull, end = warm + secs * 1000000000ull;
     for (uint64_t i = 0;; i++) {
@@ -159,8 +169,10 @@ int main(int argc, char **argv) {
         int part = i / npub % parts, n = frame(&pubs[i % npub], part, burst ? per : part + 1, per, size); if (measuring) sent += n;
     }
     printf("end\n"); usleep(300000); measuring = 0; stop = 1;
-    for (int i = 0; i < SINKS; i++) pthread_join(th[i], NULL);
-    size_t n = nlat[0] + nlat[1]; uint32_t *all = malloc(n * 4 + 4); memcpy(all, lat[0], nlat[0] * 4); memcpy(all + nlat[0], lat[1], nlat[1] * 4); qsort(all, n, 4, cmp);
-    printf("{\"sent\":%llu,\"got\":%llu,\"bytes\":%llu,\"good\":%llu,\"bad\":%llu,\"p50\":%u,\"p99\":%u}\n", (unsigned long long)sent, (unsigned long long)got,
-        (unsigned long long)bytes, (unsigned long long)good, (unsigned long long)bad, n ? all[n / 2] : 0, n ? all[n * 99 / 100] : 0);
+    for (int i = 0; i < sinks; i++) pthread_join(th[i], NULL);
+    size_t n = 0; for (int i = 0; i < sinks; i++) n += nlat[i];
+    uint32_t *all = malloc(n * 4 + 4), *at = all; for (int i = 0; i < sinks; i++) { memcpy(at, lat[i], nlat[i] * 4); at += nlat[i]; }
+    qsort(all, n, 4, cmp);
+    printf("{\"sent\":%llu,\"got\":%llu,\"bytes\":%llu,\"good\":%llu,\"bad\":%llu,\"overrun\":%llu,\"p50\":%u,\"p99\":%u}\n", (unsigned long long)sent, (unsigned long long)got,
+        (unsigned long long)bytes, (unsigned long long)good, (unsigned long long)bad, overrun(), n ? all[n / 2] : 0, n ? all[n * 99 / 100] : 0);
 }

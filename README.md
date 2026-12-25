@@ -73,7 +73,21 @@ The same M4 on Wi-Fi, with the traffic coming from and going to a Raspberry Pi 5
 | 10 × 10, audio | 4.02 → 2.64 µs | 1.5× less | | |
 | 1 × 60, video | 3.53 → 2.39 µs | 1.5× less | 2.35 → 1.16 µs | 2.0× less |
 
-These are medians of five rounds against mediasoup 3.34.1. Neither worker lost a packet. Delay was that of the Wi-Fi, 2 ms at the median and 5–13 ms for the slowest 1%, with no steady difference between the two. This is one Wi-Fi card at light load, at most 6% of a core. Wired server cards and full load are still unmeasured.
+These are medians of five rounds against mediasoup 3.34.1. Neither worker lost a packet. Delay was that of the Wi-Fi, 2 ms at the median and 5–13 ms for the slowest 1%, with no steady difference between the two. This is one Wi-Fi card at light load, at most 6% of a core. Wired server cards are still unmeasured.
+
+### At full load
+
+How many subscribers one M4 core serves before 1 packet in 1000 is lost or the slowest 1% take 50 ms, over loopback:
+
+| Publishers | mediasoup | bloodsoup | | Memory there |
+| --- | --- | --- | --- | --- |
+| 10, video | 280 | 920 | 3.3× more | 624 → 62 MB |
+| 10, audio | 620 | 3,120 | 5× more | 592 → 189 MB |
+| 1, video | 960 | 3,360 | 3.5× more | 497 → 79 MB |
+
+A busy bloodsoup finds more packets waiting and sends them together, so it saves more than at light load. Each figure is the best of three searches against mediasoup 3.34.1. Other programs disturbed some of them, two of the three for audio, where the lowest were 390 and 2,480.
+
+Over the Wi-Fi link both workers stopped at about 90 subscribers for video and 270 for audio, because the network was full, not the core.
 
 bloodsoup uses 5.0 MB at idle versus mediasoup's 11.2 MB. Its binary is 1.1 MB versus 9.7 MB. bloodsoup uses the system's OpenSSL for DTLS and SRTP. mediasoup ships its own.
 

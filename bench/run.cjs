@@ -2,6 +2,8 @@
 // Usage: node run.cjs <mediasoup dir> <load> <scenario> <rounds> <name=worker>...
 // Packets come one at a time, about as browsers pace them. `<scenario>:burst` sends each frame at
 // once, which is the best case for a worker that batches.
+// `<scenario>/<n>` has n subscribers instead. `<scenario>/max` looks for the most a worker can serve,
+// <rounds> times: fewer than 1 packet in 1000 lost, and 99% of them there within 50 ms.
 // CORE=n keeps every worker on that core and all else here off it. Needed where cores differ in speed.
 // LINK=<worker's address>,<load's address> sends the traffic over a network. <load> may be a command, to
 // start it on the other machine: LINK=10.0.0.1,10.0.0.2 node run.cjs <dir> 'ssh other ./load' room 5 ...
@@ -20,8 +22,9 @@ const SCENARIOS = {
   'big-room': [20, 30, 30, 4, 1150],
   'big-broadcast': [1, 300, 30, 9, 1150],
 };
-const [name, arrival] = scenario.split(':');
-const [P, S, FPS, PER, SIZE] = SCENARIOS[name];
+const [shape, arrival] = scenario.split(':');
+const [name, many] = shape.split('/');
+const [P, usual, FPS, PER, SIZE] = SCENARIOS[name];
 const SECONDS = 6;
 const [HERE, THERE] = (process.env.LINK ?? '127.0.0.1,127.0.0.1').split(',');
 const suite = 'AEAD_AES_128_GCM';
@@ -41,7 +44,7 @@ if (CORE !== undefined) {
 const rss = pid => Number(/VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))[1]);
 const anon = pid => Number(/RssAnon:\s+(\d+)/.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))[1]);
 
-async function once(workerBin) {
+async function once(workerBin, S) {
   const t0 = process.hrtime.bigint();
   const worker = await mediasoup.createWorker({ workerBin, logLevel: 'none' });
   const boot = Number(process.hrtime.bigint() - t0) / 1e6;
@@ -86,14 +89,49 @@ async function once(workerBin) {
   await gone;
   return {
     ns: (b - a) / r.got, core: (b - a) / (SECONDS * 1e7), kpps: r.got / SECONDS / 1000,
-    loss: 100 * (1 - r.got / (r.sent * S)), bad: r.bad, good: r.good, p50: r.p50, p99: r.p99, idle, busy, heap, boot,
+    loss: 100 * (1 - r.got / (r.sent * S)), bad: r.bad, overrun: r.overrun, good: r.good, p50: r.p50, p99: r.p99, idle, busy, heap, boot,
   };
 }
 
+async function most(workerBin) {
+  let best = { S: 0 }, failed;
+  const holds = async S => {
+    // Twice, because a busy moment of the machine is not the worker's limit.
+    for (let i = 0; i < 2; i++) {
+      const x = { S, ...await once(workerBin, S) };
+      const ok = x.loss < 0.1 && x.p99 < 50_000;
+      console.log(`  ${S}: core ${x.core.toFixed(0)}%, ${x.kpps.toFixed(0)}k packets/s, lost ${x.loss.toFixed(2)}%, 99% within ${(x.p99 / 1000).toFixed(1)} ms, load overran ${x.overrun}${ok ? '' : ', too many'}`);
+      if (ok) { best = x; return true; }
+      failed = x;
+    }
+    return false;
+  };
+  let S = usual;
+  while (await holds(S)) S *= 2;
+  for (let low = best.S, high = S; high - low > Math.max(1, low / 20);) {
+    const mid = (low + high) >> 1;
+    if (await holds(mid)) low = mid; else high = mid;
+  }
+  return { subscribers: best.S, kpps: best.kpps, core: best.core, busy: best.busy, p99: best.p99, 'core past it': failed.core, 'load overran': failed.overrun };
+}
+
 (async () => {
+  if (many === 'max') {
+    const all = Object.fromEntries(workers.map(w => [w.split('=')[0], []]));
+    for (let i = 0; i < Number(rounds); i++) {
+      for (const w of workers) { const [name, bin] = w.split('='); console.log(name); all[name].push(await most(bin)); }
+    }
+    console.log(`${scenario}: ${P} publishers, ${FPS} fps, ${PER} packets/frame`);
+    for (const [name, xs] of Object.entries(all)) {
+      console.log(name);
+      console.table(xs.map(x => Object.fromEntries(Object.entries(x).map(([k, v]) => [k, Math.round(v)]))));
+    }
+    process.exit(0);
+  }
+  const S = Number(many ?? usual);
   const all = Object.fromEntries(workers.map(w => [w.split('=')[0], []]));
   for (let i = 0; i < Number(rounds); i++) {
-    for (const w of workers) { const [name, bin] = w.split('='); all[name].push(await once(bin)); }
+    for (const w of workers) { const [name, bin] = w.split('='); all[name].push(await once(bin, S)); }
   }
   const median = (xs, k) => xs.map(x => x[k]).sort((a, b) => a - b)[xs.length >> 1];
   console.log(`${scenario}: ${P} publishers x ${S} subscribers, ${FPS} fps, ${PER} packets/frame, median of ${rounds}`);
