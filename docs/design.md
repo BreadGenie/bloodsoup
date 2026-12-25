@@ -83,10 +83,12 @@ When the kernel refuses a GSO send, that one span goes out packet by packet, and
 
 ## How it was measured
 
-`bench/run.cjs` drives both workers through mediasoup's Node library, so only the binary differs. `bench/load.c` sends SRTP video and receives it on real sockets, one packet at a time as browsers do. With `:burst` after a scenario's name it sends each frame at once, which is the best case for bloodsoup. It authenticates one packet in 16 and checks its contents. CPU time comes from `/proc/<pid>/stat`, divided by packets received.
+`bench/run.cjs` drives both workers through mediasoup's Node library, so only the binary differs. `bench/load.c` sends SRTP video and receives it on real sockets, one packet at a time as browsers do. With `:burst` after a scenario's name it sends each frame at once, which is the best case for bloodsoup. It authenticates one packet in 16 and checks its contents. CPU time is what the scheduler counted for the worker's threads, in nanoseconds, divided by packets received. The x86-64 figures in the README were taken from `/proc/<pid>/stat`, which counts in steps of 10 ms.
 
-- Loopback charges some receive work to the sender, for both workers. A real network card will give different absolute numbers.
+- Loopback charges some receive work to the sender, for both workers. Over Wi-Fi the gain was larger for packets that come one at a time and smaller for whole frames.
+- `LINK=` sends the traffic over a network, with the load on another machine. The head of `bench/run.cjs` shows how.
 - In the four smaller scenarios neither worker loses packets. In the two big ones mediasoup does, so its figure there also holds the work for packets that never arrived.
 - Each round waits for the last worker to exit. Before that fix, leftovers from an overloaded worker reached the next round's sockets and looked like corruption.
 - Probes count as received packets.
-- `blood bench -k engine` times the engine alone, without the kernel.
+- `CORE=7` keeps every worker on core 7 and the rest of the benchmark off it. Use it where cores differ in speed.
+- `src/engine_speed_tests.blood` times the engine alone, without the kernel. Its head says how to run it.

@@ -1,6 +1,7 @@
 // SRTP load generator and sink. Publishers send VP8-shaped frames, packet by packet over the whole
 // frame time as browsers pace them, or each frame at once; subscribers count every packet
 // and authenticate one in SAMPLE, checking its contents and timing.
+// Usage: load <publishers> <subscribers> [own address] [worker's address]
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <openssl/evp.h>
@@ -22,6 +23,7 @@ typedef struct { int fd; struct sockaddr_in to; key k; uint32_t ssrc, ts; uint64
 typedef struct { uint32_t ssrc; uint64_t top; } track;
 typedef struct { int fd; key k; track t[64]; int nt; } sub;
 
+static struct in_addr here, there;
 static pub *pubs; static sub *subs; static int npub, nsub;
 static atomic_int stop, measuring;
 static atomic_ullong got, bytes, good, bad;
@@ -101,7 +103,7 @@ static void *sink(void *arg) {
 }
 
 static int udp(int *port) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0), b = 4 << 20; struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t l = sizeof a;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0), b = 4 << 20; struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr = here}; socklen_t l = sizeof a;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &b, sizeof b); setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &b, sizeof b);
     if (bind(fd, (void *)&a, l)) { perror("bind"); exit(1); }
     getsockname(fd, (void *)&a, &l); *port = ntohs(a.sin_port); return fd;
@@ -130,7 +132,8 @@ static int frame(pub *p, int from, int to, int per, int size) {
 static int cmp(const void *a, const void *b) { uint32_t x = *(uint32_t *)a, y = *(uint32_t *)b; return (x > y) - (x < y); }
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc < 3 || argc > 5) return 2;
+    if (!inet_aton(argc > 3 ? argv[3] : "127.0.0.1", &here) || !inet_aton(argc > 4 ? argv[4] : "127.0.0.1", &there)) return 2;
     npub = atoi(argv[1]); nsub = atoi(argv[2]); pubs = calloc(npub, sizeof *pubs); subs = calloc(nsub, sizeof *subs);
     setvbuf(stdout, NULL, _IOLBF, 0); int port;
     printf("ports"); for (int i = 0; i < npub; i++) { pubs[i].fd = udp(&port); printf(" %d", port); }
@@ -139,7 +142,7 @@ int main(int argc, char **argv) {
     while (fgets(line, sizeof line, stdin)) {
         int i, pt; char hex[64]; unsigned ssrc;
         if (sscanf(line, "pub %d %d %63s %u %d", &i, &port, hex, &ssrc, &pt) == 5) {
-            pubs[i].to = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+            pubs[i].to = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(port), .sin_addr = there};
             pubs[i].ssrc = ssrc; pubs[i].pt = pt; pubs[i].seq = 1000 + i; set_key(&pubs[i].k, hex, 1);
         } else if (sscanf(line, "sub %d %63s", &i, hex) == 2) set_key(&subs[i].k, hex, 0);
         else if (sscanf(line, "run %d %d %d %d %d", &fps, &per, &size, &secs, &burst) == 5) break;

@@ -2,8 +2,12 @@
 // Usage: node run.cjs <mediasoup dir> <load> <scenario> <rounds> <name=worker>...
 // Packets come one at a time, about as browsers pace them. `<scenario>:burst` sends each frame at
 // once, which is the best case for a worker that batches.
-const { spawn } = require('node:child_process');
-const { readFileSync } = require('node:fs');
+// CORE=n keeps every worker on that core and all else here off it. Needed where cores differ in speed.
+// LINK=<worker's address>,<load's address> sends the traffic over a network. <load> may be a command, to
+// start it on the other machine: LINK=10.0.0.1,10.0.0.2 node run.cjs <dir> 'ssh other ./load' room 5 ...
+const { spawn, execFileSync } = require('node:child_process');
+const { readFileSync, readdirSync } = require('node:fs');
+const os = require('node:os');
 const readline = require('node:readline');
 const [, , dir, load, scenario, rounds, ...workers] = process.argv;
 const mediasoup = require(dir);
@@ -19,13 +23,21 @@ const SCENARIOS = {
 const [name, arrival] = scenario.split(':');
 const [P, S, FPS, PER, SIZE] = SCENARIOS[name];
 const SECONDS = 6;
+const [HERE, THERE] = (process.env.LINK ?? '127.0.0.1,127.0.0.1').split(',');
 const suite = 'AEAD_AES_128_GCM';
 const hex = b64 => Buffer.from(b64, 'base64').toString('hex');
-const cpu = pid => {
-  // Fields 14 and 15 of stat, counted after the parenthesised name; 10 ms ticks.
-  const f = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ');
-  return [Number(f[11]) * 10, Number(f[12]) * 10];
-};
+// Nanoseconds each thread has run, from the scheduler. The ticks in stat are 10 ms, too coarse for a
+// worker that is mostly idle.
+const cpu = pid => readdirSync(`/proc/${pid}/task`)
+  .reduce((ns, t) => ns + Number(readFileSync(`/proc/${pid}/task/${t}/schedstat`, 'utf8').split(' ')[0]), 0);
+const pin = (pid, cores) => execFileSync('taskset', ['-acp', String(cores), String(pid)], { stdio: ['ignore', 'ignore', 'inherit'] });
+const CORE = process.env.CORE;
+if (CORE !== undefined) {
+  const others = os.cpus().map((_, i) => i).filter(i => i !== Number(CORE));
+  if (others.length !== os.cpus().length - 1) throw new Error(`no core ${CORE}`);
+  // What this process starts inherits it.
+  pin(process.pid, others);
+}
 const rss = pid => Number(/VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))[1]);
 const anon = pid => Number(/RssAnon:\s+(\d+)/.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))[1]);
 
@@ -33,17 +45,19 @@ async function once(workerBin) {
   const t0 = process.hrtime.bigint();
   const worker = await mediasoup.createWorker({ workerBin, logLevel: 'none' });
   const boot = Number(process.hrtime.bigint() - t0) / 1e6;
+  if (CORE !== undefined) pin(worker.pid, CORE);
   const idle = rss(worker.pid);
   const router = await worker.createRouter({ mediaCodecs: [{ kind: 'video', mimeType: 'video/VP8', clockRate: 90000 }] });
-  const gen = spawn(load, [P, S], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const [command, ...args] = load.split(' ');
+  const gen = spawn(command, [...args, P, S, THERE, HERE], { stdio: ['pipe', 'pipe', 'inherit'] });
   const lines = readline.createInterface({ input: gen.stdout })[Symbol.asyncIterator]();
   const next = async () => (await lines.next()).value;
   const ports = (await next()).split(' ').slice(1).map(Number);
-  const listenInfo = { protocol: 'udp', ip: '127.0.0.1' };
+  const listenInfo = { protocol: 'udp', ip: HERE };
   const open = async port => {
     const t = await router.createPlainTransport({ listenInfo, enableSrtp: true, srtpCryptoSuite: suite });
     const key = require('node:crypto').randomBytes(28).toString('base64');
-    await t.connect({ ip: '127.0.0.1', port, srtpParameters: { cryptoSuite: suite, keyBase64: key } });
+    await t.connect({ ip: THERE, port, srtpParameters: { cryptoSuite: suite, keyBase64: key } });
     return [t, key];
   };
   const producers = [];
@@ -70,9 +84,8 @@ async function once(workerBin) {
   const gone = new Promise(resolve => worker.on('subprocessclose', resolve));
   worker.close();
   await gone;
-  const user = b[0] - a[0], sys = b[1] - a[1];
   return {
-    ns: ((user + sys) * 1e6) / r.got, user: (user * 1e6) / r.got, sys: (sys * 1e6) / r.got, kpps: r.got / SECONDS / 1000,
+    ns: (b - a) / r.got, core: (b - a) / (SECONDS * 1e7), kpps: r.got / SECONDS / 1000,
     loss: 100 * (1 - r.got / (r.sent * S)), bad: r.bad, good: r.good, p50: r.p50, p99: r.p99, idle, busy, heap, boot,
   };
 }
@@ -86,7 +99,7 @@ async function once(workerBin) {
   console.log(`${scenario}: ${P} publishers x ${S} subscribers, ${FPS} fps, ${PER} packets/frame, median of ${rounds}`);
   const rows = {};
   for (const [name, xs] of Object.entries(all)) {
-    rows[name] = Object.fromEntries(['ns', 'user', 'sys', 'kpps', 'loss', 'bad', 'good', 'p50', 'p99', 'idle', 'busy', 'heap', 'boot'].map(k => [k, Number(median(xs, k).toFixed(k === 'loss' ? 2 : 0))]));
+    rows[name] = Object.fromEntries(['ns', 'core', 'kpps', 'loss', 'bad', 'good', 'p50', 'p99', 'idle', 'busy', 'heap', 'boot'].map(k => [k, Number(median(xs, k).toFixed(k === 'loss' ? 2 : k === 'core' ? 1 : 0))]));
   }
   console.table(rows);
   console.log('raw ns/packet', JSON.stringify(Object.fromEntries(Object.entries(all).map(([n, xs]) => [n, xs.map(x => Math.round(x.ns))]))));

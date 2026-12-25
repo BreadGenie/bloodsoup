@@ -18,7 +18,7 @@ MEDIASOUP_WORKER_BIN=$PWD/build/bloodsoup-worker node your-app.js
 
 To switch just one worker, use `mediasoup.createWorker({ workerBin: "…/bloodsoup-worker" })`.
 
-bloodsoup runs on Linux x86-64 and ARM64. On ARM64 it has passed the tests, but its speed there has not been measured and no browser has called through it. mediasoup's Rust crate links its worker into the app, so it can't use this binary.
+bloodsoup runs on Linux x86-64 and ARM64. On ARM64 it has passed the tests, but no browser has called through it. mediasoup's Rust crate links its worker into the app, so it can't use this binary.
 
 ## Results
 
@@ -45,7 +45,35 @@ bloodsoup saves the most when a whole video frame arrives at once, as from anoth
 | 20 × 30 | 16.2 µs, lost 14% | 9.1 µs, lost none | 1.8× less |
 | 1 × 300 | 18.0 µs, lost 31% | 6.4 µs, lost none | 2.8× less |
 
-These are medians of seven rounds, alternating workers on a shared machine with 8 virtual cores. Trust the ratios more than the times. With a dedicated core, mediasoup would lose fewer packets. Nothing here was measured on a real network card.
+These are medians of seven rounds, alternating workers on a shared x86-64 machine with 8 virtual cores. Trust the ratios more than the times. With a dedicated core, mediasoup would lose fewer packets. Both tables are from loopback.
+
+### On ARM64
+
+The same traffic on an Apple M4 running Linux, against mediasoup 3.34.1:
+
+| Publishers × subscribers | One at a time | CPU reduction | Whole frames at once | CPU reduction |
+| --- | --- | --- | --- | --- |
+| 4 × 4, video | 3.18 → 2.55 µs | 1.2× less | 2.58 → 1.10 µs | 2.3× less |
+| 10 × 10, video | 2.71 → 2.12 µs | 1.3× less | 2.46 → 0.90 µs | 2.7× less |
+| 10 × 10, audio | 2.34 → 1.70 µs | 1.4× less | | |
+| 1 × 60, video | 2.49 → 2.00 µs | 1.2× less | 2.38 → 0.65 µs | 3.6× less |
+| 20 × 30, video | 2.52 → 2.18 µs | 1.2× less | 2.33 → 0.74 µs | 3.1× less |
+| 1 × 300, video | 2.24 → 2.11 µs | 1.1× less | 1.93 → 0.67 µs | 2.9× less |
+
+All cells read mediasoup → bloodsoup. These are medians of five rounds, seven for 1 × 300 one at a time, where an earlier run of five showed a gain of only 1%. Every worker ran on the same fast core. No worker used more than a fifth of it and none lost packets, so this does not show where either reaches its limit. The slowest 1% of packets took about as long or less with bloodsoup, except one at a time in 4 × 4: 50 → 81 µs. bloodsoup used 9–16 MB under load, mediasoup 19–136 MB.
+
+### Over a real network
+
+The same M4 on Wi-Fi, with the traffic coming from and going to a Raspberry Pi 5 on wired gigabit:
+
+| Publishers × subscribers | One at a time | CPU reduction | Whole frames at once | CPU reduction |
+| --- | --- | --- | --- | --- |
+| 4 × 4, video | 3.85 → 2.82 µs | 1.4× less | 3.14 → 1.91 µs | 1.6× less |
+| 10 × 10, video | 2.90 → 1.95 µs | 1.5× less | 2.58 → 1.41 µs | 1.8× less |
+| 10 × 10, audio | 4.02 → 2.64 µs | 1.5× less | | |
+| 1 × 60, video | 3.53 → 2.39 µs | 1.5× less | 2.35 → 1.16 µs | 2.0× less |
+
+These are medians of five rounds against mediasoup 3.34.1. Neither worker lost a packet. Delay was that of the Wi-Fi, 2 ms at the median and 5–13 ms for the slowest 1%, with no steady difference between the two. This is one Wi-Fi card at light load, at most 6% of a core. Wired server cards and full load are still unmeasured.
 
 bloodsoup uses 5.0 MB at idle versus mediasoup's 11.2 MB. Its binary is 1.1 MB versus 9.7 MB. bloodsoup uses the system's OpenSSL for DTLS and SRTP. mediasoup ships its own.
 

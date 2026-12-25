@@ -11,7 +11,7 @@ blood test src/sctp.blood   # one file's tests
 blood check                 # types and ownership
 blood build soup.main -o build/bloodsoup-worker
 tools/upstream.sh           # mediasoup's own Node tests, against our worker
-blood bench -k engine       # the engine's speed, without the kernel
+BLOOD_NO_VERDICT_CACHE=1 blood test --release -k "engine speed" --show-output   # without the kernel
 ```
 
 These take `$MS`, a `node_modules` directory with `mediasoup` in it (`browser.cjs` also needs `mediasoup-client`, `esbuild` and `playwright`):

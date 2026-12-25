@@ -1,36 +1,68 @@
-/// Speed of the engine alone, without the kernel: `blood bench -k engine`.
+/// Speed of the engine alone, without the kernel:
+///
+///     BLOOD_NO_VERDICT_CACHE=1 blood test --release -k "engine speed" --show-output
+///
+/// Tests, because `blood bench` passes over functions that need a service, as sealing packets does.
+/// Short, so that they can run with all the others and not go stale.
 namespace soup
 
-/// Sends `batch` packets of `size` bytes to `subscribers` per step.
-priv fn bench_room(mut b: std.perf.Bencher, suite: Suite, subscribers: u64, batch: u64, size: u64) -> u64 needs { Crypt } {
-    let e = test_room_of(suite, subscribers, true) catch { _ => return 0 }
-    let k = test_key_of(suite) catch { _ => return 0 }
+const SPEED_ROUNDS: u64 = 15
+const SPEED_ROUND_US: u64 = 20_000
+
+test "engine speed: broadcast" {
+    provide { Io, Crypt, std.sys.Host } { speed_of("100 subscribers, GCM", .Aes128Gcm, 100, 8, 1100)? }
+}
+
+test "engine speed: broadcast with AES-CM" {
+    provide { Io, Crypt, std.sys.Host } { speed_of("100 subscribers, AES-CM", .AesCmSha1_80, 100, 8, 1100)? }
+}
+
+test "engine speed: call" {
+    provide { Io, Crypt, std.sys.Host } { speed_of("one subscriber, GCM", .Aes128Gcm, 1, 1, 1100)? }
+}
+
+test "engine speed: audio" {
+    provide { Io, Crypt, std.sys.Host } { speed_of("100 subscribers, GCM, small packets", .Aes128Gcm, 100, 1, 100)? }
+}
+
+/// Sends `batch` packets of `size` bytes to `subscribers` per step. Prints the best round, the one least
+/// disturbed by whatever else runs, and the median.
+priv fn speed_of(name: str, suite: Suite, subscribers: u64, batch: u64, size: u64) needs { Io, Crypt, std.sys.Stdio } fails { std.Malformed } {
+    let e = test_room_of(suite, subscribers, true)?
+    let k = test_key_of(suite)?
     let packets: Vec<Vec<u8>> = []
     for seq in 0..4_000u64 { packets.push(test_packet(k, seq, size)) }
     let tx = Tx.new()
     let next: u64 = 0
     let now: u64 = 1_000_000
-    let sent: u64 = 0
-    while b.step() {
-        if next + batch > packets.len() {
-            // Numbers must not repeat, so the stream is forgotten and starts over.
-            e.producers[0].streams[0] = Stream.new(7, 0, 70)
-            for c in 0..subscribers { e.consumers[c].outs[0].sel.pause() }
-            next = 0
+    let rounds: Vec<u64> = []
+    for _ in 0..SPEED_ROUNDS {
+        let before = tx.packets
+        let start = Io.now_us()
+        let spent: u64 = 0
+        while spent < SPEED_ROUND_US {
+            // The clock is read seldom, or it would show in the smallest scenario.
+            for _ in 0..16u64 {
+                if next + batch > packets.len() {
+                    // Numbers must not repeat, so the stream is forgotten and starts over.
+                    e.producers[0].streams[0] = Stream.new(7, 0, 70)
+                    for c in 0..subscribers { e.consumers[c].outs[0].sel.pause() }
+                    next = 0
+                }
+                for i in next..next + batch { e.receive(0, test_addr(1000), packets[i], now, mut tx) }
+                for i in 0..e.plan() {
+                    e.send_to(i, now, mut tx)
+                    tx.clear()
+                }
+                e.finish()
+                next += batch
+                now += 1000
+            }
+            spent = Io.now_us() - start
         }
-        for i in next..next + batch { e.receive(0, test_addr(1000), packets[i], now, mut tx) }
-        for i in 0..e.plan() {
-            e.send_to(i, now, mut tx)
-            tx.clear()
-        }
-        e.finish()
-        next += batch
-        now += 1000
+        assert tx.packets > before
+        rounds.push(spent * 1000 / (tx.packets - before))
     }
-    tx.packets
+    rounds.sort()
+    std.sys.Stdio.eprintln("${name}: best ${rounds[0]} ns, median ${rounds[SPEED_ROUNDS / 2]} ns per packet sent")
 }
-
-pub fn bench_engine_broadcast(mut b: std.perf.Bencher) -> u64 needs { Crypt } { bench_room(mut b, .Aes128Gcm, 100, 8, 1100) }
-pub fn bench_engine_broadcast_cm(mut b: std.perf.Bencher) -> u64 needs { Crypt } { bench_room(mut b, .AesCmSha1_80, 100, 8, 1100) }
-pub fn bench_engine_call(mut b: std.perf.Bencher) -> u64 needs { Crypt } { bench_room(mut b, .Aes128Gcm, 1, 1, 1100) }
-pub fn bench_engine_audio(mut b: std.perf.Bencher) -> u64 needs { Crypt } { bench_room(mut b, .Aes128Gcm, 100, 1, 100) }
